@@ -219,4 +219,6 @@ KazamaSuichiku（上游）· fork 适配由 yangdi 完成
 
 ## 许可证
 
-Houdini-Agent 自有代码采用 [GNU 通用公共许可证](LICENSE) 第 3 版，或由你选择的任何后续版本（`GPL-3.0-or-later`）。第三方组件保留各自的许可证。此前已按 MIT 分发的副本仍可依原许可使用。
+Houdini-Agent 自有代码采用 [GNU 通用公共许可证](LICENSE) 第 3 版，或由你选择的任何后续版本（`GPL-3.0-or-later`）。第三方组件保留各自的许可证。
+
+**此前按 MIT 分发的版本：** 对于本 fork 截至提交 `fc5ee1793e68b7c8676d10e8280cdaeba9b09d55`（含）已按 MIT 分发的版本，维护者现就其本人的贡献追加 `GPL-3.0-or-later` 授权。接收者可任选其一使用这些贡献（`MIT OR GPL-3.0-or-later`），已持有的副本同样适用。原有 MIT 权利不变。追加授权不改变其他贡献者作品或第三方组件的许可；请保留其原有许可证和版权声明。

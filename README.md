@@ -312,4 +312,6 @@ KazamaSuichiku (upstream) · fork adaptations by yangdi
 
 ## License
 
-Houdini-Agent's own code is licensed under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version (`GPL-3.0-or-later`). Third-party components retain their respective licenses. This change does not revoke the MIT license for copies previously distributed under it.
+Houdini-Agent's own code is licensed under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version (`GPL-3.0-or-later`). Third-party components retain their respective licenses.
+
+**Earlier MIT versions:** For versions of this fork distributed under MIT through commit `fc5ee1793e68b7c8676d10e8280cdaeba9b09d55` (inclusive), the maintainer also licenses their contributions under `GPL-3.0-or-later`. Recipients of those versions may use those contributions under either license (`MIT OR GPL-3.0-or-later`), including in copies they already hold. Existing MIT rights remain unchanged. This additional grant does not relicense other contributors' work or third-party components; retain their original license and copyright notices.
