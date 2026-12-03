@@ -23,13 +23,32 @@ class AnthropicRequestAdapter:
     def convert_messages(self, messages: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
         system_text = ""
         anthropic_msgs: List[Dict[str, Any]] = []
+        seen_non_system = False
 
         for msg in messages:
             role = msg.get("role", "")
 
             if role == "system":
-                system_text += (("\n\n" if system_text else "") + (msg.get("content", "") or ""))
+                text = str(msg.get("content", "") or "")
+                if not seen_non_system:
+                    # 仅前导 system 消息放入顶层 system 字段，保持前缀缓存稳定
+                    if text:
+                        system_text += (("\n\n" if system_text else "") + text)
+                elif text.strip():
+                    # 非前导 system（如动态 RAG / 记忆 / 提醒）追加到尾部 user 消息，避免打穿 system 前缀缓存
+                    tagged = f"<retrieved_context>\n{text.strip()}\n</retrieved_context>"
+                    if anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
+                        last_content = anthropic_msgs[-1]["content"]
+                        if isinstance(last_content, list):
+                            last_content.append({"type": "text", "text": "\n\n" + tagged})
+                        else:
+                            sep = "\n\n" if str(last_content or "").strip() else ""
+                            anthropic_msgs[-1]["content"] = f"{last_content or ''}{sep}{tagged}"
+                    else:
+                        anthropic_msgs.append({"role": "user", "content": tagged})
                 continue
+
+            seen_non_system = True
 
             if role == "user":
                 content = msg.get("content", "")
@@ -63,6 +82,21 @@ class AnthropicRequestAdapter:
 
             if role == "assistant":
                 content_blocks: List[Dict[str, Any]] = []
+                for tb in (msg.get("thinking_blocks") or []):
+                    if not isinstance(tb, dict):
+                        continue
+                    tb_type = tb.get("type")
+                    if tb_type == "thinking" and tb.get("signature"):
+                        content_blocks.append({
+                            "type": "thinking",
+                            "thinking": str(tb.get("thinking") or ""),
+                            "signature": str(tb.get("signature")),
+                        })
+                    elif tb_type == "redacted_thinking" and tb.get("data"):
+                        content_blocks.append({
+                            "type": "redacted_thinking",
+                            "data": str(tb.get("data")),
+                        })
                 text = msg.get("content")
                 if text:
                     content_blocks.append({"type": "text", "text": str(text)})
@@ -164,14 +198,29 @@ class AnthropicRequestAdapter:
             payload["stream"] = True
 
         resolved_temperature = payload_temperature(model, temperature)
-        if resolved_temperature is not None:
+        if enable_thinking:
+            # Anthropic 要求启用 thinking 时 temperature 必须为 1（不能传 0.17 等自定义值）
+            if resolved_temperature != 1:
+                payload["temperature"] = 1.0
+            else:
+                payload["temperature"] = resolved_temperature
+        elif resolved_temperature is not None:
             payload["temperature"] = resolved_temperature
 
         if system_text:
             payload["system"] = system_text
 
         if enable_thinking:
-            payload["thinking"] = {"type": "enabled", "budget_tokens": min(resolved_max_tokens, 10000)}
+            if (provider or "").lower() == "kimi_coding":
+                budget_tokens = min(resolved_max_tokens, 10000)
+            else:
+                # Anthropic 原生协议要求 max_tokens > budget_tokens（且 budget_tokens >= 1024）
+                if resolved_max_tokens <= 1024:
+                    budget_tokens = 1024
+                    payload["max_tokens"] = budget_tokens + 1024
+                else:
+                    budget_tokens = min(10000, max(1024, resolved_max_tokens - 1024))
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
 
         if tools:
             payload["tools"] = self.convert_tools(tools)
@@ -179,7 +228,71 @@ class AnthropicRequestAdapter:
             if tool_choice_payload:
                 payload["tool_choice"] = tool_choice_payload
 
+        self._apply_anthropic_cache_control(payload)
+
         return payload
+
+    @staticmethod
+    def _apply_anthropic_cache_control(payload: Dict[str, Any]) -> None:
+        """为 Anthropic Messages API 挂载 prompt caching 断点（最多 4 个 ephemeral 断点）。
+
+        1. system 块（缓存系统提示词）
+        2. tools[-1]（缓存全部工具定义）
+        3. messages[-1] 最后一个非 thinking / 非空内容块
+        4. messages[-3]（若对话 >= 3 条，提供滑动命中锚点）
+        """
+        ephemeral = {"type": "ephemeral"}
+
+        # 1. System prompt breakpoint
+        sys_val = payload.get("system")
+        if isinstance(sys_val, str) and sys_val.strip():
+            payload["system"] = [{
+                "type": "text",
+                "text": sys_val,
+                "cache_control": dict(ephemeral),
+            }]
+        elif isinstance(sys_val, list) and sys_val:
+            last_sys = sys_val[-1]
+            if isinstance(last_sys, dict) and last_sys.get("type") == "text" and last_sys.get("text"):
+                last_sys["cache_control"] = dict(ephemeral)
+
+        # 2. Tools breakpoint
+        tools_val = payload.get("tools")
+        if isinstance(tools_val, list) and tools_val:
+            last_tool = tools_val[-1]
+            if isinstance(last_tool, dict):
+                last_tool["cache_control"] = dict(ephemeral)
+
+        # 3 & 4. Conversation history breakpoints (skip thinking / empty text blocks)
+        def _mark_msg(msg: dict) -> bool:
+            content = msg.get("content")
+            if isinstance(content, str):
+                if not content.strip():
+                    return False
+                msg["content"] = [{
+                    "type": "text",
+                    "text": content,
+                    "cache_control": dict(ephemeral),
+                }]
+                return True
+            if isinstance(content, list):
+                for blk in reversed(content):
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type", "")
+                    if btype in ("thinking", "redacted_thinking"):
+                        continue
+                    if btype == "text" and not str(blk.get("text") or "").strip():
+                        continue
+                    blk["cache_control"] = dict(ephemeral)
+                    return True
+            return False
+
+        msgs = payload.get("messages")
+        if isinstance(msgs, list) and msgs:
+            _mark_msg(msgs[-1])
+            if len(msgs) >= 3:
+                _mark_msg(msgs[-3])
 
     @staticmethod
     def convert_tool_choice(tool_choice: str) -> Optional[Dict[str, str]]:
@@ -206,10 +319,23 @@ class AnthropicRequestAdapter:
     def normalize_response(self, response_obj: Dict[str, Any], parse_usage: Callable[[dict], Dict[str, Any]]) -> Dict[str, Any]:
         content_text = ""
         tool_calls_list = []
+        thinking_blocks = []
         for block in response_obj.get("content", []):
-            if block.get("type") == "text":
+            btype = block.get("type")
+            if btype == "text":
                 content_text += block.get("text", "")
-            elif block.get("type") == "tool_use":
+            elif btype == "thinking" and block.get("signature"):
+                thinking_blocks.append({
+                    "type": "thinking",
+                    "thinking": str(block.get("thinking") or ""),
+                    "signature": str(block.get("signature")),
+                })
+            elif btype == "redacted_thinking" and block.get("data"):
+                thinking_blocks.append({
+                    "type": "redacted_thinking",
+                    "data": str(block.get("data")),
+                })
+            elif btype == "tool_use":
                 tool_calls_list.append({
                     "id": block.get("id", ""),
                     "type": "function",
@@ -222,7 +348,7 @@ class AnthropicRequestAdapter:
         stop_reason = response_obj.get("stop_reason", "end_turn")
         finish = self.normalize_stop_reason(stop_reason)
 
-        return {
+        result = {
             "ok": True,
             "content": content_text or None,
             "tool_calls": tool_calls_list or None,
@@ -230,6 +356,9 @@ class AnthropicRequestAdapter:
             "usage": parse_usage(response_obj.get("usage", {})),
             "raw": response_obj,
         }
+        if thinking_blocks:
+            result["thinking_blocks"] = thinking_blocks
+        return result
 
     @staticmethod
     def normalize_stop_reason(stop_reason: Optional[str]) -> str:
@@ -248,6 +377,7 @@ class AnthropicStreamEventParser:
         self._enable_thinking = enable_thinking
         self._content_blocks: Dict[int, Dict[str, Any]] = {}
         self._tool_args_acc: Dict[int, str] = {}
+        self._raw_usage: Dict[str, Any] = {}
         self._pending_usage: Dict[str, Any] = {}
         self._last_stop_reason: Optional[str] = None
         self._got_thinking = False
@@ -273,18 +403,23 @@ class AnthropicStreamEventParser:
         if ev_type == "message_start":
             msg = data.get("message", {})
             usage = msg.get("usage", {})
-            if usage:
-                self._pending_usage = self._parse_usage(usage)
+            if isinstance(usage, dict) and usage:
+                self._raw_usage = dict(usage)
+                self._pending_usage = self._parse_usage(self._raw_usage)
 
         elif ev_type == "content_block_start":
             idx = data.get("index", 0)
             block = data.get("content_block", {})
+            btype = block.get("type", "text")
             self._content_blocks[idx] = {
-                "type": block.get("type", "text"),
+                "type": btype,
                 "id": block.get("id", ""),
                 "name": block.get("name", ""),
+                "thinking": str(block.get("thinking") or "") if btype == "thinking" else "",
+                "signature": str(block.get("signature") or "") if btype == "thinking" else "",
+                "data": str(block.get("data") or "") if btype == "redacted_thinking" else "",
             }
-            if block.get("type") == "tool_use":
+            if btype == "tool_use":
                 self._tool_args_acc[idx] = ""
 
         elif ev_type == "content_block_delta":
@@ -302,8 +437,19 @@ class AnthropicStreamEventParser:
                 thinking = delta.get("thinking", "")
                 if thinking:
                     self._got_thinking = True
+                    if idx in self._content_blocks:
+                        self._content_blocks[idx]["thinking"] = (
+                            self._content_blocks[idx].get("thinking", "") + thinking
+                        )
                     if self._enable_thinking:
                         results.append({"type": "thinking", "content": thinking})
+
+            elif delta_type == "signature_delta":
+                signature = delta.get("signature", "")
+                if signature and idx in self._content_blocks:
+                    self._content_blocks[idx]["signature"] = (
+                        self._content_blocks[idx].get("signature", "") + signature
+                    )
 
             elif delta_type == "input_json_delta":
                 partial = delta.get("partial_json", "")
@@ -322,7 +468,8 @@ class AnthropicStreamEventParser:
         elif ev_type == "content_block_stop":
             idx = data.get("index", 0)
             block_info = self._content_blocks.get(idx, {})
-            if block_info.get("type") == "tool_use":
+            btype = block_info.get("type")
+            if btype == "tool_use":
                 results.append({
                     "type": "tool_call",
                     "tool_call": {
@@ -334,16 +481,50 @@ class AnthropicStreamEventParser:
                         },
                     },
                 })
+            elif btype == "thinking" and block_info.get("signature"):
+                results.append({
+                    "type": "thinking_block",
+                    "block": {
+                        "type": "thinking",
+                        "thinking": block_info.get("thinking", ""),
+                        "signature": block_info.get("signature", ""),
+                    },
+                })
+            elif btype == "redacted_thinking" and block_info.get("data"):
+                results.append({
+                    "type": "thinking_block",
+                    "block": {
+                        "type": "redacted_thinking",
+                        "data": block_info.get("data", ""),
+                    },
+                })
 
         elif ev_type == "message_delta":
             delta = data.get("delta", {})
             self._last_stop_reason = delta.get("stop_reason")
             usage = data.get("usage", {})
-            if usage:
-                parsed = self._parse_usage(usage)
-                for key, value in parsed.items():
-                    if isinstance(value, (int, float)):
-                        self._pending_usage[key] = self._pending_usage.get(key, 0) + value
+            if isinstance(usage, dict) and usage:
+                # Anthropic message_delta.usage 是累计总数而非增量，取较大值合并后再统一解析，避免 2x 重复计数
+                for key, value in usage.items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        prev = self._raw_usage.get(key)
+                        if isinstance(prev, (int, float)) and not isinstance(prev, bool):
+                            self._raw_usage[key] = max(prev, value)
+                        else:
+                            self._raw_usage[key] = value
+                    elif isinstance(value, dict):
+                        prev = self._raw_usage.get(key)
+                        merged_sub = dict(prev) if isinstance(prev, dict) else {}
+                        for sk, sv in value.items():
+                            if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                                sprev = merged_sub.get(sk)
+                                merged_sub[sk] = max(sprev, sv) if isinstance(sprev, (int, float)) and not isinstance(sprev, bool) else sv
+                            else:
+                                merged_sub[sk] = sv
+                        self._raw_usage[key] = merged_sub
+                    elif value is not None:
+                        self._raw_usage[key] = value
+                self._pending_usage = self._parse_usage(self._raw_usage)
 
         elif ev_type == "message_stop":
             results.append({

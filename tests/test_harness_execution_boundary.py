@@ -120,7 +120,6 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._cache_dir = cache_dir.name
         tab._session_id = "test-session"
         tab._agent_session_id = None
-        tab._harness_v2_enabled = True
         tab._tool_policy_engine = HarnessToolPolicyEngine()
         tab._harness_state = None
         tab._plan_mode = False

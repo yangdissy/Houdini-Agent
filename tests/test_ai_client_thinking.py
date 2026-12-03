@@ -22,6 +22,146 @@ def _call(tool_name, args=None):
 
 
 class AIClientThinkingHintTest(unittest.TestCase):
+    def test_of3d_responses_stream_preserves_tool_history(self):
+        client = AIClient.__new__(AIClient)
+        client._get_api_key = lambda provider: "test-key"
+        client._fit_messages_to_request_body_budget = lambda messages, tools: (messages, 0)
+        payloads = []
+
+        class StreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, **kwargs):
+                for event in (
+                    {"type": "response.output_item.added", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "call_next", "name": "test", "arguments": ""}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "{}"},
+                    {"type": "response.output_item.done", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "call_next", "name": "test", "arguments": "{}"}},
+                    {"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 4}}},
+                ):
+                    yield ("data: " + json.dumps(event) + "\n\n").encode("utf-8")
+
+        def capture_post(url, **kwargs):
+            self.assertEqual(url, AIClient.OF3D_API_URL)
+            payloads.append(kwargs["json"])
+            return StreamResponse()
+
+        client._http_session = mock.Mock(post=capture_post)
+        client._max_retries = 1
+        client._chunk_timeout = 10
+        client._stop_event = threading.Event()
+        events = list(client.chat_stream(
+            messages=[{"role": "user", "content": "test"},
+                      {"role": "assistant", "content": None, "tool_calls": [
+                          {"id": "call_prev", "type": "function", "function": {"name": "test", "arguments": "{}"}}]},
+                      {"role": "tool", "tool_call_id": "call_prev", "content": "result"}],
+            model="gpt-6.1-sol", provider="of3d",
+            tools=[{"type": "function", "function": {"name": "test", "parameters": {"type": "object"}}}],
+        ))
+        self.assertEqual(payloads[0]["model"], "gpt-6.1-sol")
+        self.assertNotIn("messages", payloads[0])
+        self.assertEqual(payloads[0]["input"][1]["call_id"], "call_prev")
+        self.assertEqual(payloads[0]["input"][2], {
+            "type": "function_call_output", "call_id": "call_prev", "output": "result"})
+        self.assertEqual(payloads[0]["tools"][0]["name"], "test")
+        self.assertEqual(events[-2]["tool_call"]["id"], "call_next")
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-1]["usage"]["prompt_tokens"], 10)
+
+    def test_of3d_stream_reports_gateway_error_event_without_type(self):
+        client = AIClient.__new__(AIClient)
+        client._get_api_key = lambda provider: "test-key"
+        client._fit_messages_to_request_body_budget = lambda messages, tools: (messages, 0)
+        client._max_retries = 1
+        client._chunk_timeout = 10
+        client._stop_event = threading.Event()
+
+        class StreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, **kwargs):
+                yield b'event: error\ndata: {"error": {"message": "model_endpoint_mismatch"}}\n\n'
+
+        client._http_session = mock.Mock(post=lambda *args, **kwargs: StreamResponse())
+        events = list(client.chat_stream([{"role": "user", "content": "test"}],
+                                         model="gpt-6-sol", provider="of3d"))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "error")
+        self.assertIn("model_endpoint_mismatch", events[0]["error"])
+
+    def test_of3d_responses_preserves_reasoning_and_rejects_incomplete(self):
+        client = AIClient.__new__(AIClient)
+        client._get_api_key = lambda provider: "test-key"
+        client._fit_messages_to_request_body_budget = lambda messages, tools: (messages, 0)
+        client._max_retries = 1
+        client._chunk_timeout = 10
+        client._stop_event = threading.Event()
+        reasoning = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "encrypted"}
+
+        class StreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, **kwargs):
+                for event in (
+                    {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                    {"type": "response.incomplete", "response": {
+                        "incomplete_details": {"reason": "max_output_tokens"}}},
+                ):
+                    yield ("event: " + event["type"] + "\n" +
+                           "data: " + json.dumps(event) + "\n\n").encode("utf-8")
+
+        client._http_session = mock.Mock(post=lambda *args, **kwargs: StreamResponse())
+        events = list(client.chat_stream([{"role": "user", "content": "test"}],
+                                         model="gpt-6-sol", provider="of3d"))
+        self.assertEqual(events[0], {"type": "response_item", "item": reasoning})
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("max_output_tokens", events[-1]["error"])
+        self.assertEqual(client._of3d_response_input([{
+            "role": "assistant", "content": None, "response_items": [reasoning],
+            "tool_calls": [{"id": "call_1", "function": {"name": "test", "arguments": "{}"}}]
+        }])[0], reasoning)
+
+    def test_of3d_nonstream_uses_responses_and_returns_chat_shape(self):
+        client = AIClient.__new__(AIClient)
+        client._get_api_key = lambda provider: "test-key"
+        client._max_retries = 1
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {
+            "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "ok"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "test", "arguments": "{}"}],
+            "usage": {"input_tokens": 7, "output_tokens": 2}}
+        client._http_session = mock.Mock(post=mock.Mock(return_value=response))
+        result = client.chat([{"role": "user", "content": "test"}],
+                             model="gpt-6-sol", provider="of3d")
+        payload = client._http_session.post.call_args.kwargs["json"]
+        self.assertEqual(client._http_session.post.call_args.args[0], AIClient.OF3D_API_URL)
+        self.assertNotIn("messages", payload)
+        self.assertEqual(payload["input"], [{"role": "user", "content": "test"}])
+        self.assertEqual(result["content"], "ok")
+        self.assertEqual(result["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(result["usage"]["prompt_tokens"], 7)
+
     def test_stream_retries_false_missing_write_tool_claim(self):
         tool = {
             "type": "function",
@@ -172,6 +312,44 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertIn("**get_usd_prim_info**", '\n'.join(second_prompts))
         self.assertEqual(sum(prompt.count("## 可用工具") for prompt in second_prompts), 1)
 
+    def test_json_discovery_does_not_finish_before_using_loaded_tool(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        schemas = [{"type": "function", "function": {"name": name, "description": name, "parameters": {}}}
+                   for name in ("search_tool_contracts", "get_usd_prim_info")]
+        registry.register_core_tools(schemas)
+        exposure = ToolExposureState(registry, schemas[:1])
+        responses = iter([
+            '```json\n{"tool":"search_tool_contracts","args":{"query":"get_usd_prim_info","load":true}}\n```',
+            "请回复继续，我再读取目标。",
+            '```json\n{"tool":"get_usd_prim_info","args":{}}\n```',
+            "Complete.",
+        ])
+        calls = []
+        client = self._loop_client([])
+        client._tool_executor = lambda name, **args: (
+            exposure.load(args["query"]) if name == "search_tool_contracts"
+            else calls.append(name) or {"success": True, "result": "inspected"}
+        )
+        client._get_streaming_tool_executor.return_value = StreamingToolExecutor(
+            lambda name, args: client._tool_executor(name, **args), lambda args: {}, lambda args: {},
+        )
+        client.chat_stream = lambda **kwargs: iter([
+            {"type": "content", "content": next(responses)}, {"type": "done", "usage": {}},
+        ])
+
+        result = client.agent_loop_json_mode(
+            messages=[{"role": "user", "content": "inspect USD"}], tools_override=schemas[:1],
+            tool_exposure=exposure, model="test-model", provider="test-provider",
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, ["get_usd_prim_info"])
+        self.assertIn("Complete.", result["content"])
+
     def test_native_discovery_does_not_finish_before_using_loaded_tool(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
@@ -277,6 +455,26 @@ class AIClientThinkingHintTest(unittest.TestCase):
         client._ensure_context_within_budget = lambda messages, tools, limit: None
         client.chat_stream = mock.Mock(side_effect=[iter(stream) for stream in streams])
         return client
+
+    def test_agent_loop_preserves_of3d_reasoning_with_tool_call(self):
+        reasoning = {"type": "reasoning", "id": "rs_1", "summary": [],
+                     "encrypted_content": "encrypted"}
+        client = self._loop_client([
+            [{"type": "response_item", "item": reasoning},
+             {"type": "tool_call", "tool_call": {"id": "call_1", "type": "function",
+              "function": {"name": "inspect_node", "arguments": "{}"}}},
+             {"type": "done", "usage": {}}],
+            [{"type": "content", "content": "Complete."}, {"type": "done", "usage": {}}],
+        ])
+        result = client.agent_loop_stream(
+            messages=[{"role": "user", "content": "inspect"}], model="gpt-6-sol",
+            provider="of3d", tools_override=[{"type": "function", "function": {"name": "inspect_node"}}],
+        )
+        self.assertTrue(result["ok"])
+        next_messages = client.chat_stream.call_args_list[1].kwargs["messages"]
+        self.assertIn(reasoning, AIClient._of3d_response_input(next_messages))
+        self.assertTrue(any(item.get("type") == "function_call_output"
+                            for item in AIClient._of3d_response_input(next_messages)))
 
     def test_agent_loop_rechecks_once_after_tools_before_finishing(self):
         client = self._loop_client([
@@ -572,6 +770,26 @@ class AIClientThinkingHintTest(unittest.TestCase):
             mock.call(5), mock.call(10), mock.call(15),
         ])
         client._get_streaming_tool_executor.return_value.execute_round.assert_not_called()
+
+    def test_of3d_reasoning_tool_incompatibility_does_not_retry(self):
+        errors = (
+            "HTTP 400: Function tools with reasoning_effort are not supported for "
+            "gpt-6.1-sol in /v1/chat/completions. To use function tools, use "
+            "/v1/responses or set reasoning_effort to 'none'.",
+            "HTTP 400: Unsupported value: 'reasoning_effort' does not support "
+            "'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.",
+        )
+        for error in errors:
+            with self.subTest(error=error):
+                client = self._loop_client([[{"type": "error", "error": error}]])
+                result = client.agent_loop_stream(
+                    messages=[{"role": "user", "content": "inspect"}],
+                    model="gpt-6.1-sol", provider="of3d",
+                    tools_override=[{"type": "function", "function": {"name": "inspect"}}],
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], error)
+                self.assertEqual(client.chat_stream.call_count, 1)
 
     def test_tool_call_limit_stops_before_executing_and_pairs_every_call(self):
         client = self._loop_client([
@@ -1060,6 +1278,21 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertIn("health=unknown", compressed)
         self.assertIn("freshness=unknown", compressed)
         self.assertIn("restore_succeeded=false", compressed)
+
+    def test_unwritable_parameter_compression_preserves_bounded_recovery_fields(self):
+        client = object.__new__(AIClient)
+        compressed = client._compress_tool_result("set_node_parameter", {
+            "success": False, "error": "参数当前不可写", "error_code": "parameter_disabled",
+            "data": {"parameter_disabled": True, "parameter_locked": False,
+                     "nearest_editable_ancestor": "/obj/FX",
+                     "private_value": "do-not-leak"},
+        })
+
+        self.assertIn("error_code=parameter_disabled", compressed)
+        self.assertIn("parameter_disabled=true", compressed)
+        self.assertIn("nearest_editable_ancestor=/obj/FX", compressed)
+        self.assertNotIn("private_value", compressed)
+        self.assertNotIn("do-not-leak", compressed)
 
     def test_json_execution_profile_uses_tool_registry(self):
         registry_profile = {

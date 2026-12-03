@@ -847,7 +847,7 @@ class HoudiniMCP:
                 if errs:
                     errors = list(errs)
             except Exception:
-                pass
+                errors = None
             data["errors"] = errors
             
             # 输入输出连接（重要，必须读取）
@@ -877,12 +877,13 @@ class HoudiniMCP:
             
             # 只读取非默认参数（部分上下文）
             params = {}
+            unread_parameters = []
             for parm in node.parms():
+                parm_name = "<unknown>"
                 try:
+                    parm_name = parm.name()
                     if parm.isHidden() or parm.isDisabled():
                         continue
-                    
-                    parm_name = parm.name()
                     
                     # 检查是否为默认值
                     is_default = False
@@ -901,15 +902,18 @@ class HoudiniMCP:
                             value = round(value, 6)
                         elif isinstance(value, tuple):
                             value = tuple(round(v, 6) if isinstance(v, float) else v for v in value)
+                        value = self._jsonable_value(value)
                         
                         params[parm_name] = {
                             "value": value,
                             "is_default": False
                         }
                 except Exception:
-                    continue
+                    unread_parameters.append(parm_name)
             
             data["parameters"] = params
+            if unread_parameters:
+                data["unread_parameters"] = unread_parameters
             data["parameter_count"] = len(node.parms())
             data["child_count"] = len(node.children()) if hasattr(node, "children") else 0
             try:
@@ -977,6 +981,9 @@ class HoudiniMCP:
             result["parameters"] = {name: value for name, value in param_items}
             result["parameters_truncated"] = len(params) > len(param_items)
             result["non_default_parameter_count"] = len(params)
+            if data.get("unread_parameters"):
+                result["unread_parameters"] = data["unread_parameters"][:max_params]
+                result["unread_parameter_count"] = len(data["unread_parameters"])
 
         return True, result
 
@@ -1010,7 +1017,9 @@ class HoudiniMCP:
             lines.append(f"状态: {', '.join(status)}")
         
         # 错误（重要上下文）
-        if data['errors']:
+        if data['errors'] is None:
+            lines.append("错误状态未知：读取失败")
+        elif data['errors']:
             lines.append("")
             lines.append("### 错误:")
             for err in data['errors']:
@@ -1040,8 +1049,10 @@ class HoudiniMCP:
                 else:
                     value_str = str(value)
                 lines.append(f"- {name} = {value_str}")
-        else:
+        elif not data.get('unread_parameters'):
             lines.append("（所有参数均为默认值）")
+        if data.get('unread_parameters'):
+            lines.append("未能读取的参数: " + ", ".join(data['unread_parameters']))
         
         return True, "\n".join(lines)
     
@@ -5790,7 +5801,7 @@ class HoudiniMCP:
         """Dry-run 预览布局：返回当前位置和计划位置，不实际移动节点。"""
         if hou is None:
             return False, {"error": "未检测到 Houdini API"}
-        from .hou_core import plan_node_layout, snapshot_node_layout
+        from .hou_core import plan_node_layout, snapshot_layout_context, snapshot_node_layout
         parent = hou.node(parent_path) if parent_path else self._current_network()
         if parent is None:
             return False, {"error": "未找到目标网络"}
@@ -5811,8 +5822,10 @@ class HoudiniMCP:
 
         # 计算目标位置（纯 Python，不移动节点）
         node_ids, edges, original_positions = snapshot_node_layout(nodes)
+        obstacles, external_edges = snapshot_layout_context(nodes)
         plan = plan_node_layout(
             node_ids, edges, original_positions, method=method, spacing=spacing,
+            obstacles=obstacles, external_edges=external_edges,
         )
         planned = plan["positions"]
 
@@ -7110,8 +7123,21 @@ class HoudiniMCP:
                 failure = {"success": False, "error": result["error"]}
                 # 透传错误分类（skill_not_found / params_invalid / runtime_error 等），
                 # 上层 harness / agent 可据此做针对性重试或换路径
-                if "error_kind" in result:
-                    failure["error_kind"] = result["error_kind"]
+                for key in ("error_kind", "error_code", "parameter"):
+                    if key in result:
+                        failure[key] = result[key]
+                if result.get("error_kind") == "params_invalid" and _list_skills is not None:
+                    try:
+                        matches = [info for info in _list_skills() if info.get("name") == skill_name]
+                        if matches:
+                            definitions = matches[0].get("parameters", {})
+                            options = [
+                                f"{name} ({definition.get('type', 'string')}{', required' if definition.get('required') else ''})"
+                                for name, definition in definitions.items()
+                            ]
+                            failure["error"] += f"\n可用 Skill 参数: {', '.join(options)}"
+                    except Exception:
+                        pass
                 return failure
 
             # 格式化输出
@@ -7569,6 +7595,7 @@ class HoudiniMCP:
         # 视口截图
         "capture_viewport": "_tool_capture_viewport",
         "visual_review": "_tool_visual_review",
+        "capture_network": "_tool_capture_network",
     }
 
     @contextlib.contextmanager
@@ -7660,7 +7687,7 @@ class HoudiniMCP:
         'connect_nodes',
     })
 
-    def _append_usage_hint(self, tool_name: str, error_msg: str) -> str:
+    def _append_usage_hint(self, tool_name: str, error_msg: str, error_code: str = "") -> str:
         """在错误消息末尾附加工具的正确调用方式，以及查阅文档的建议"""
         parts = [error_msg]
 
@@ -7677,7 +7704,11 @@ class HoudiniMCP:
             parts.append(f"正确调用方式: {usage}")
 
         # 节点创建/参数设置类工具出错 → 强烈建议查阅文档再重试
-        if tool_name in self._DOC_CHECK_TOOLS:
+        if tool_name == "set_node_parameter" and error_code in {
+            "parameter_locked", "parameter_disabled", "node_inside_locked_hda",
+        }:
+            parts.append("该参数或节点当前不可直接修改；请确认启用条件或使用可编辑的公开控制入口，不要重复尝试参数名。")
+        elif tool_name in self._DOC_CHECK_TOOLS:
             parts.append(
                 "⚠️ 请不要盲目重试！先通过以下方式确认正确信息再重新调用:\n"
                 "  1. search_node_types(keyword=\"...\") — 搜索正确的节点类型名\n"
@@ -7751,7 +7782,7 @@ class HoudiniMCP:
                 result = handler(arguments)
             # 工具返回失败时，自动附加用法提示
             if not result.get("success") and result.get("error"):
-                result["error"] = self._append_usage_hint(tool_name, result["error"])
+                result["error"] = self._append_usage_hint(tool_name, result["error"], result.get("error_code", ""))
             # ★ Hook: on_after_tool — 通知插件工具执行完成
             try:
                 from ..hooks import get_hook_manager as _ghm
@@ -8123,6 +8154,7 @@ class HoudiniMCP:
         if framing == "current":
             return evidence, None
 
+        restore_state = None
         try:
             viewer = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.SceneViewer)
             if viewer is None:
@@ -8139,6 +8171,7 @@ class HoudiniMCP:
                     "failure_stage": "frame",
                 }, None
             camera_state = viewport.defaultCamera().stash()
+            restore_state = (viewport, camera_state)
             if framing == "all":
                 viewport.frameAll()
             else:
@@ -8155,13 +8188,13 @@ class HoudiniMCP:
                 viewport.frameBoundingBox(bbox)
             viewport.draw()
             evidence["framed"] = True
-            return evidence, (viewport, camera_state)
+            return evidence, restore_state
         except Exception as exc:
             return {
                 "success": False,
                 "error": f"视口 framing 失败: {exc}",
                 "failure_stage": "frame",
-            }, None
+            }, restore_state
 
     def _tool_capture_viewport(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """截取当前 Houdini 3D 视口的快照，返回 base64 编码的图片。"""
@@ -8214,6 +8247,166 @@ class HoudiniMCP:
             traceback.print_exc()
             return {"success": False, "error": f"视口截图失败: {str(e)}"}
 
+    def _tool_capture_network(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """截取网络编辑器画面，分两次主线程调用：先框选目标节点，再以 _stage="grab" 抓图并恢复视图。"""
+        from . import hou_core
+
+        if hou is None:
+            return {"success": False, "error": "Houdini 环境不可用"}
+        if args.get("_stage") == "grab":
+            return self._grab_framed_network()
+
+        node_paths = args.get("node_paths")
+        if isinstance(node_paths, str):
+            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
+        network_path = str(args.get("network_path") or "").strip()
+        output_path = str(args.get("output_path") or "").strip()
+
+        try:
+            editor = next((
+                tab for tab in hou.ui.curDesktop().paneTabs()
+                if tab.type() == hou.paneTabType.NetworkEditor and tab.isCurrentTab()
+            ), None)
+            if editor is None:
+                return {"success": False, "error": "找不到可见的网络编辑器面板"}
+
+            if node_paths:
+                nodes = [hou.node(path) for path in node_paths]
+                missing = [path for path, node in zip(node_paths, nodes) if node is None]
+                if missing:
+                    return {"success": False, "error": f"节点不存在: {', '.join(missing)}"}
+                network = nodes[0].parent()
+                if any(node.parent() != network for node in nodes):
+                    return {"success": False, "error": "node_paths 必须位于同一个网络内"}
+            else:
+                network = hou.node(network_path) if network_path else editor.pwd()
+                if network is None:
+                    return {"success": False, "error": f"网络 '{network_path}' 不存在"}
+                nodes = list(network.children())
+                if not nodes:
+                    return {"success": False, "error": f"{network.path()} 下没有子节点"}
+
+            positions = [node.position() for node in nodes]
+            # 节点名画在节点右侧，右边界按估算的标签宽度留出
+            bounds = hou.BoundingRect(
+                min(pos[0] for pos in positions) - 1.0,
+                min(pos[1] for pos in positions) - 1.0,
+                max(
+                    pos[0] + hou_core._estimated_width(node.path())
+                    for pos, node in zip(positions, nodes)
+                ) + 1.0,
+                max(pos[1] for pos in positions) + 1.5,
+            )
+
+            window = hou.qt.mainWindow()
+            rect = editor.qtScreenGeometry()
+            origin = window.mapFromGlobal(rect.topLeft())
+            if not window.rect().contains(origin):
+                return {
+                    "success": False,
+                    "error": "网络编辑器不在 Houdini 主窗口内（浮动面板），无法截图",
+                }
+
+            def grab():
+                return window.screen().grabWindow(
+                    window.winId(), origin.x(), origin.y(), rect.width(), rect.height(),
+                )
+
+            state = {
+                "editor": editor, "grab": grab, "before": grab().toImage(),
+                "network": network, "node_count": len(nodes), "output_path": output_path,
+                "original_network": editor.pwd(), "view_bounds": None, "bounds": bounds,
+            }
+            try:
+                if state["original_network"] != network:
+                    editor.setPwd(network)
+                state["view_bounds"] = editor.visibleBounds()
+                editor.setVisibleBounds(bounds)
+            except Exception:
+                self._restore_network_view(state)
+                raise
+            self._network_capture = state
+            return {
+                "success": True,
+                "result": "已框选目标节点，等待网络编辑器重绘后抓图",
+                "_capture_pending": True,
+            }
+        except Exception as e:
+            return {"success": False, "error": f"网络截图失败: {e}"}
+
+    @staticmethod
+    def _restore_network_view(state: Dict[str, Any]) -> None:
+        try:
+            if state["view_bounds"] is not None:
+                state["editor"].setVisibleBounds(state["view_bounds"])
+            if state["original_network"] != state["network"]:
+                state["editor"].setPwd(state["original_network"])
+        except Exception:
+            pass
+
+    def _grab_framed_network(self) -> Dict[str, Any]:
+        import base64
+        import tempfile
+
+        state = getattr(self, "_network_capture", None)
+        self._network_capture = None
+        if state is None:
+            return {"success": False, "error": "没有待完成的网络截图"}
+        network = state["network"]
+        try:
+            try:
+                pixmap = state["grab"]()
+                shown_bounds = state["editor"].visibleBounds()
+            finally:
+                self._restore_network_view(state)
+            # 抓的是屏幕像素：画面没重绘时拿到的是框选前的旧图，不能交给模型
+            if pixmap.toImage() == state["before"]:
+                return {
+                    "success": False,
+                    "error": (
+                        "框选目标节点后网络编辑器画面没有变化，已放弃截图以免返回旧画面"
+                        f"（视图范围：框选前 {state['view_bounds']}，请求 {state['bounds']}，"
+                        f"抓图时 {shown_bounds}）"
+                    ),
+                    "failure_stage": "refresh",
+                }
+
+            if pixmap.width() > 1920:
+                from houdini_agent.qt_compat import QtCore
+                pixmap = pixmap.scaledToWidth(1920, QtCore.Qt.SmoothTransformation)
+            with tempfile.TemporaryDirectory(prefix="houdini_network_") as tmp_dir:
+                tmp_file = os.path.join(tmp_dir, "capture.png")
+                if not pixmap.save(tmp_file, "PNG"):
+                    return {"success": False, "error": "网络截图编码失败", "failure_stage": "file"}
+                with open(tmp_file, "rb") as f:
+                    img_bytes = f.read()
+
+            message = (
+                f"已截取网络编辑器: {network.path()}, 框选 {state['node_count']} 个节点, "
+                f"{pixmap.width()}x{pixmap.height()}, size={len(img_bytes) / 1024:.1f}KB"
+            )
+            if state["output_path"]:
+                saved_path = hou.text.expandString(state["output_path"])
+                os.makedirs(os.path.dirname(saved_path) or ".", exist_ok=True)
+                with open(saved_path, "wb") as f:
+                    f.write(img_bytes)
+                message += f"\n截图已保存到: {saved_path}"
+            return {
+                "success": True,
+                "result": message,
+                "_viewport_image": base64.b64encode(img_bytes).decode("utf-8"),
+                "_image_media_type": "image/png",
+                "_image_prompt": (
+                    "[network editor screenshot attached]\n"
+                    f"Network: {network.path()} ({state['node_count']} nodes framed)\n"
+                    "Judge the node layout from the image: overlapping nodes or labels, wires that "
+                    "cross or pass behind nodes, nodes placed far from what they connect to, and "
+                    "network boxes or sticky notes covering nodes. Report only what is visible."
+                ),
+            }
+        except Exception as e:
+            return {"success": False, "error": f"网络截图失败: {e}"}
+
     def _tool_visual_review(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Capture the current viewport and attach a bounded review contract."""
         review_type = str(args.get("review_type") or "").strip().lower()
@@ -8227,6 +8420,7 @@ class HoudiniMCP:
         target_path = str(args.get("target_path") or "").strip()
         visual_goal = str(args.get("visual_goal") or "").strip()
         framing = str(args.get("framing") or "").strip().lower()
+        default_target_framing = not framing and review_type == "geometry" and bool(target_path)
         if not framing:
             framing = "target" if review_type == "geometry" and target_path else "current"
         if framing not in {"current", "target", "all"}:
@@ -8240,24 +8434,50 @@ class HoudiniMCP:
             if key in args
         }
         preparation, restore_state = self._prepare_visual_review_target(target_path, framing)
-        if preparation is not None and preparation.get("success") is False:
-            return preparation
+        if (default_target_framing and preparation is not None
+                and preparation.get("failure_stage") == "frame"
+                and preparation.get("error") == "当前视口正在使用相机，拒绝自动 framing 以免改变相机构图"):
+            framing = "current"
+            preparation = {
+                "target_path": target_path, "framing": "current", "freshness": "fresh",
+                "requested_framing": "target", "fallback_reason": "camera_view_preserved",
+                "target_visibility": "unknown",
+            }
         try:
-            result = self._tool_capture_viewport(capture_args)
+            if preparation is not None and preparation.get("success") is False:
+                result = preparation
+            else:
+                result = self._tool_capture_viewport(capture_args)
+        except Exception as exc:
+            result = {"success": False, "failure_stage": "capture", "error": str(exc)}
         finally:
             if restore_state is not None:
                 viewport, camera_state = restore_state
                 try:
                     viewport.setDefaultCamera(camera_state)
                     viewport.draw()
-                except Exception:
-                    pass
+                    restore_error = None
+                except Exception as exc:
+                    restore_error = str(exc)
+        if restore_state is not None:
+            result["restore_succeeded"] = restore_error is None
+            if restore_error is not None:
+                captured = bool(result.get("success"))
+                prior_error = result.get("error") or ("截图成功" if captured else "截图失败")
+                result.update(success=False, capture_succeeded=captured,
+                              failure_stage=result.get("failure_stage") or "restore",
+                              error=f"{prior_error}；视口恢复失败: {restore_error}")
         if not result.get("success"):
             return result
 
         goal_text = visual_goal or (
             "No explicit art-direction goal was provided; assess only general readability "
             "and obvious visual defects."
+        )
+        visibility_note = (
+            "The current camera view may not show the target. If it cannot be identified, "
+            "report unable_to_assess; do not infer target alignment.\n"
+            if (preparation or {}).get("target_visibility") == "unknown" else ""
         )
         result.update({
             "review_type": review_type,
@@ -8273,6 +8493,8 @@ class HoudiniMCP:
             "limitations": [
                 "A viewport image does not prove geometry freshness, network health, or resolved material bindings.",
                 "The review uses the current viewport, camera, lighting, and display settings without changing them.",
+                                *(["Current camera framing does not establish that the target is visible; report unable_to_assess if it cannot be identified."]
+                                    if (preparation or {}).get("target_visibility") == "unknown" else []),
             ],
             "recommended_checks": [
                 "Use verify_network or the smallest relevant read-only tool for technical validation.",
@@ -8283,6 +8505,7 @@ class HoudiniMCP:
                 f"Review type: {review_type}\n"
                 f"Target: {target_path or 'current viewport'}\n"
                 f"Visual goal: {goal_text}\n"
+                f"{visibility_note}"
                 "Evaluate shape readability, composition, material response, lighting, camera/framing, "
                 "scale, and obvious visual artifacts only where visible. Return visual_status as pass, "
                 "concerns, or unable_to_assess; list observations, evidence, limitations, target alignment, "

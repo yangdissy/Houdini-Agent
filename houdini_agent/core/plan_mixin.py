@@ -75,7 +75,8 @@ class PlanMixin:
         )
         if plan and status != 'rejected' and not already_projected and hasattr(self, '_renderPlanViewer'):
             self._active_plan_viewer = None
-            self._renderPlanViewer.emit(plan)
+            self.__dict__.setdefault('_pending_plan_viewer_queue', queue.Queue()).put(plan)
+            self._renderPlanViewer.emit()
         elif not plan or status == 'rejected':
             self._active_plan_viewer = None
             self._projected_plan_key = None
@@ -216,7 +217,8 @@ class PlanMixin:
             if self.client.is_stop_requested():
                 outcome = {"status": "cancelled"}
             else:
-                self._askQuestionRequest.emit(request)
+                self.__dict__.setdefault('_pending_ask_question_queue', queue.Queue()).put(request)
+                self._askQuestionRequest.emit()
                 deadline = time.monotonic() + 300.0
                 while True:
                     if self.client.is_stop_requested() or self._session_id != request["session_id"]:
@@ -255,9 +257,18 @@ class PlanMixin:
             request["active"].clear()
             self._finishAskQuestionRequest.emit(request_id, status)
 
-    @QtCore.Slot(dict)
-    def _on_render_ask_question(self, request: dict):
+    @QtCore.Slot()
+    def _on_render_ask_question(self, request=None):
         """主线程：在聊天流中插入 AskQuestionCard"""
+        if request is None:
+            pending_q = getattr(self, '_pending_ask_question_queue', None)
+            if pending_q is not None:
+                try:
+                    request = pending_q.get_nowait()
+                except Exception:
+                    request = None
+            if request is None:
+                request = getattr(self, '_plan_question_request', None)
         if not request or not request["active"].is_set():
             return
         result_queue = request["queue"]
@@ -381,12 +392,23 @@ class PlanMixin:
         except Exception as e:
             print(f"[Plan] Update streaming card error: {e}")
 
-    def _on_render_plan_viewer(self, plan_data: dict):
+    @QtCore.Slot()
+    def _on_render_plan_viewer(self, plan_data=None):
         """主线程：将流式 Plan 卡片原地升级为完整交互卡片。
 
         如果流式卡片已存在 → finalize_with_data 原地补充完整数据。
         如果不存在（边缘情况）→ 创建新卡片。
         """
+        if plan_data is None:
+            pending_q = getattr(self, '_pending_plan_viewer_queue', None)
+            if pending_q is None:
+                return
+            try:
+                plan_data = pending_q.get_nowait()
+            except Exception:
+                return
+        if not isinstance(plan_data, dict):
+            return
         try:
             if self._streaming_plan_card is not None:
                 # ★ 原地升级：在流式骨架上补充 DAG + 按钮

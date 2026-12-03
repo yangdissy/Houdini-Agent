@@ -182,6 +182,18 @@ class SendOrchestratorMixin:
             return str(content or '')
         return ''
 
+    def _retry_last_request(self):
+        if self._agent_session_id is not None:
+            return
+        history = self._conversation_history
+        if history and history[-1].get('role') == 'assistant':
+            content = str(history[-1].get('content') or '')
+            if content.startswith('[Error] '):
+                history.pop()
+        user_message = self._latest_user_message()
+        if user_message:
+            self._start_agent_run(user_message=user_message)
+
     def _select_agent_tools_for_message(
         self, user_message: str, use_web: bool = True, remember: bool = False, mode: str = 'agent'
     ) -> List[dict]:
@@ -295,16 +307,19 @@ class SendOrchestratorMixin:
             # 前缀（系统提示+历史消息）保持稳定，提升 cache 命中率
             
             # 1. 系统提示词（根据思考模式和轮次选择版本）
+            # 原生推理模型（Anthropic thinking / DeepSeek V4 / GLM-4.7 / o1-o4）不再注入 <think> XML 引导样板
+            from houdini_agent.utils.provider_normalization import uses_native_thinking as _uses_native_thinking
+            _use_xml_think = bool(use_think) and not _uses_native_thinking(provider, model, use_think)
             # 对话已有历史（续接轮）→ 用核心规则子集，节省 ~2000 tokens/轮，提升 cache 命中率
             # 首轮（无历史或全是 system 消息）→ 用完整规则，确保 AI 掌握所有约束
             _has_prior_history = has_prior_completed_turn(self._conversation_history)
             if _has_prior_history:
                 sys_prompt = (
                     self._cached_prompt_core_think
-                    if use_think else self._cached_prompt_core_no_think
+                    if _use_xml_think else self._cached_prompt_core_no_think
                 )
             else:
-                sys_prompt = self._cached_prompt_think if use_think else self._cached_prompt_no_think
+                sys_prompt = self._cached_prompt_think if _use_xml_think else self._cached_prompt_no_think
 
             # ★ Ask 模式：追加只读约束
             if not use_agent and not plan_mode:
@@ -373,6 +388,7 @@ class SendOrchestratorMixin:
                 tool_result_text=lambda name, content: tr('ai.tool_result', name, content),
                 image_placeholder=tr('ai.image_msg'),
                 summarize_tool_content=self.client._summarize_tool_content,
+                compact_old_tools=False,
             )
             
             dynamic_sections = []
@@ -429,6 +445,11 @@ class SendOrchestratorMixin:
                 history_messages=history_to_send,
                 dynamic_sections=dynamic_sections,
             )
+            if getattr(self, '_context_summary', ''):
+                context_assembly.summary_message = {
+                    'role': 'system',
+                    'content': self._context_summary,
+                }
             messages = context_assembly.messages()
             
             # ================================================================
@@ -583,6 +604,37 @@ class SendOrchestratorMixin:
                 if self._harness_state:
                     self._harness_state.iteration = i
             
+            # 准备跨轮真实上下文锚点、活跃 Plan/Todo 保活文本与压缩回调
+            _ctx_anchor = getattr(self, '_ctx_anchor', None)
+            _initial_actual_tokens = (
+                int(_ctx_anchor.get('tokens') or 0)
+                if isinstance(_ctx_anchor, dict) else 0
+            )
+            _state_parts = []
+            if confirmed_plan_execution:
+                try:
+                    _p_ctx = self._get_plan_manager().get_plan_for_context(self._session_id)
+                    if _p_ctx:
+                        _state_parts.append(_p_ctx)
+                except Exception:
+                    pass
+            _todo_reminder = self._get_context_reminder()
+            if _todo_reminder:
+                _state_parts.append(_todo_reminder)
+            _state_context = "\n\n".join(_state_parts)
+
+            def _on_compacted(meta):
+                if isinstance(meta, dict):
+                    b_tok = int(meta.get('before_tokens') or 0)
+                    a_tok = int(meta.get('after_tokens') or 0)
+                    self._addStatus.emit(f"🗜️ 上下文已自动压缩: ~{b_tok} → ~{a_tok} tokens")
+
+            _compaction_kwargs = {
+                'initial_actual_tokens': _initial_actual_tokens,
+                'state_context': _state_context,
+                'on_compacted': _on_compacted,
+            }
+
             if plan_mode or confirmed_plan_execution:
                 # ★ Plan 模式：使用 agent loop（规划或执行阶段均走此分支）
                 _limits = self._agent_run_limits() if confirmed_plan_execution else {'max_iterations': 20}
@@ -621,6 +673,7 @@ class SendOrchestratorMixin:
                     ),
                     on_iteration_start=_on_iter,
                     on_plan_incomplete=_plan_resume_callback,
+                    **_compaction_kwargs,
                 )
             elif use_agent:
                 # ★ Agent 模式：完整 agent loop，可创建/修改/删除节点
@@ -652,6 +705,7 @@ class SendOrchestratorMixin:
                         self._toolArgsDelta.emit(name, delta, acc)
                     ),
                     on_iteration_start=_on_iter,
+                    **_compaction_kwargs,
                     **_agent_loop_kwargs,
                 )
             elif tools:
@@ -678,6 +732,7 @@ class SendOrchestratorMixin:
                         if n not in self._SILENT_TOOLS else None
                     ),
                     on_iteration_start=_on_iter,
+                    **_compaction_kwargs,
                 )
             else:
                 # 无工具的纯对话模式（fallback）
@@ -721,7 +776,9 @@ class SendOrchestratorMixin:
             
             if result.get('ok'):
                 run_outcome = 'completed'
-                self._agentDone.emit(result)
+                import queue as _q
+                self.__dict__.setdefault('_pending_agent_done_queue', _q.Queue()).put(result)
+                self._agentDone.emit()
             else:
                 error_msg = result.get('error', 'Unknown error')
                 # 显示更详细的错误

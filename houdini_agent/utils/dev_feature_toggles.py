@@ -27,12 +27,6 @@ DEV_FEATURE_TOGGLES: List[DevFeatureToggle] = [
         default_enabled=False,
         description="Stop Agent when Houdini node selection changes during a run.",
     ),
-    DevFeatureToggle(
-        env_name="HOUDINI_AGENT_HARNESS_V2",
-        label="Harness V2",
-        default_enabled=True,
-        description="Enable policy-governed tool execution harness.",
-    ),
 ]
 
 

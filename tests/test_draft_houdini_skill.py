@@ -61,6 +61,10 @@ def test_interview_requires_final_confirmation_before_drafting():
     assert ready["status"] == "ready"
     assert ready["name"] == "analyze_degenerate_faces"
     assert "def run(node_path):" in ready["skill_source"]
+    assert answers["expected_result"] in ready["skill_files"]["SKILL.md"]
+    assert answers["boundaries"] in ready["skill_files"]["SKILL.md"]
+    assert any(answers["boundaries"] in check for check in ready["review_checks"])
+    assert [case["expected_output"] for case in ready["evaluation_cases"]] == [answers["expected_result"]] * 2
 
 
 def test_draft_is_reviewable_and_never_writes_or_executes():

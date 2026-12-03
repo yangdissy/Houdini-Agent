@@ -36,13 +36,13 @@ class SessionManagerMixin:
         self.session_tabs.setDrawBase(False)
         self.session_tabs.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.session_tabs.customContextMenuRequested.connect(self._on_tab_context_menu)
+        self.session_tabs.setUsesScrollButtons(True)
         hl.addWidget(self.session_tabs, 1)
         
-        # 显式的新建对话按钮，避免仅用 "+" 时难以发现
-        self.btn_new_session = QtWidgets.QPushButton(f"＋ {tr('session.new')}")
+        self.btn_new_session = QtWidgets.QPushButton("+")
         self.btn_new_session.setObjectName("btnNewSession")
-        self.btn_new_session.setMinimumHeight(23)
-        self.btn_new_session.setMinimumWidth(74)
+        self.btn_new_session.setFixedSize(24, 24)
+        self.btn_new_session.setAccessibleName(tr('session.new'))
         self.btn_new_session.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_new_session.setToolTip(tr('session.new'))
         hl.addWidget(self.btn_new_session)
@@ -75,10 +75,11 @@ class SessionManagerMixin:
         scroll_area = QtWidgets.QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll_area.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
+        scroll_area.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         scroll_area.setObjectName("chatScrollArea")
         
         chat_container = QtWidgets.QWidget()
+        chat_container.setObjectName("chatCanvas")
         chat_layout = QtWidgets.QVBoxLayout(chat_container)
         chat_layout.setContentsMargins(4, 8, 4, 8)
         chat_layout.setSpacing(0)
@@ -123,6 +124,7 @@ class SessionManagerMixin:
             'conversation_history': self._conversation_history,
             'created_at': self._session_created_at,
             'context_summary': self._context_summary,
+            'context_anchor': getattr(self, '_ctx_anchor', None),
             'current_response': self._current_response,
             'token_stats': self._token_stats,
         }
@@ -190,6 +192,7 @@ class SessionManagerMixin:
             'conversation_history': [],
             'created_at': new_created_at,
             'context_summary': '',
+            'context_anchor': None,
             'current_response': None,
             'token_stats': new_token_stats,
         }
@@ -199,6 +202,7 @@ class SessionManagerMixin:
         self._session_created_at = new_created_at
         self._conversation_history = []
         self._context_summary = ''
+        self._ctx_anchor = None
         self._last_auto_read_context = None
         self._current_response = None
         self._token_stats = new_token_stats
@@ -306,6 +310,7 @@ class SessionManagerMixin:
         s['conversation_history'] = self._conversation_history
         s['created_at'] = self._session_created_at
         s['context_summary'] = self._context_summary
+        s['context_anchor'] = getattr(self, '_ctx_anchor', None)
         s['current_response'] = self._current_response
         s['token_stats'] = self._token_stats
     
@@ -332,6 +337,13 @@ class SessionManagerMixin:
         self._session_created_at = sdata.get('created_at') or datetime.now().isoformat()
         self._conversation_history = sdata.get('conversation_history', [])
         self._context_summary = sdata.get('context_summary', '')
+        anchor = sdata.get('context_anchor')
+        self._ctx_anchor = dict(anchor) if isinstance(anchor, dict) else None
+        if isinstance(self._ctx_anchor, dict) and self._ctx_anchor.get('ratio'):
+            try:
+                self._ctx_ratio = float(self._ctx_anchor['ratio'])
+            except (TypeError, ValueError):
+                pass
         self._last_auto_read_context = None
         self._current_response = sdata.get('current_response')
         self._token_stats = sdata.get('token_stats', {
@@ -360,5 +372,5 @@ class SessionManagerMixin:
 
     def _retranslate_session_tabs(self):
         """语言切换后更新会话标签栏翻译文本"""
-        self.btn_new_session.setText(f"＋ {tr('session.new')}")
+        self.btn_new_session.setAccessibleName(tr('session.new'))
         self.btn_new_session.setToolTip(tr('session.new'))

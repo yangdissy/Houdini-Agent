@@ -186,6 +186,7 @@ def calculate_cost(
     cache_hit: int = 0,
     cache_miss: int = 0,
     reasoning_tokens: int = 0,
+    cache_write: int = 0,
 ) -> float:
     """计算单次 API 调用费用（USD）
     
@@ -196,6 +197,7 @@ def calculate_cost(
         cache_hit: 缓存命中 token
         cache_miss: 缓存未命中 token
         reasoning_tokens: 推理 token（是 output_tokens 的子集）
+        cache_write: 缓存写入 token（cache creation）
     
     Returns:
         估算费用（USD）
@@ -203,11 +205,17 @@ def calculate_cost(
     p = _match_pricing(model)
     M = 1_000_000.0
     
-    # 输入费用
-    # cache_hit 按缓存价格计，cache_miss 按正常输入价格计
-    # 若 cache_hit + cache_miss > 0 则优先使用分拆，否则全部按 input_tokens 计
-    if cache_hit > 0 or cache_miss > 0:
-        in_cost = (cache_hit * p.get('input_cache', p['input']) + cache_miss * p['input']) / M
+    # 输入费用：拆分 cache_hit / cache_write / cache_miss；
+    # 若调用方传了 input_tokens 与 cache_hit 但省略 cache_miss（常见于 OpenAI/CPA），
+    # 自动补算未命中输入，避免未命中部分被漏算。
+    if cache_hit > 0 or cache_write > 0 or cache_miss > 0:
+        effective_miss = cache_miss if cache_miss > 0 else max(0, input_tokens - cache_hit - cache_write)
+        cache_write_price = p.get('input_cache_write', p['input'])
+        in_cost = (
+            cache_hit * p.get('input_cache', p['input'])
+            + cache_write * cache_write_price
+            + effective_miss * p['input']
+        ) / M
     else:
         in_cost = input_tokens * p['input'] / M
     
@@ -226,8 +234,9 @@ def calculate_cost_from_stats(model: str, stats: dict) -> float:
         input_tokens=stats.get('input_tokens', 0),
         output_tokens=stats.get('output_tokens', 0),
         cache_hit=stats.get('cache_read', stats.get('cache_hit', stats.get('cache_hit_tokens', 0))),
-        cache_miss=stats.get('cache_write', stats.get('cache_miss', stats.get('cache_miss_tokens', 0))),
+        cache_miss=stats.get('cache_miss', stats.get('cache_miss_tokens', 0)),
         reasoning_tokens=stats.get('reasoning_tokens', 0),
+        cache_write=stats.get('cache_write', stats.get('cache_write_tokens', 0)),
     )
 
 
@@ -1099,24 +1108,35 @@ class LLMSummarizer:
     - 本类使用 LLM 理解语义并生成结构化摘要
     """
 
-    # 摘要提示词模板
-    SUMMARY_PROMPT = """Summarize the following conversation history concisely, in the same language as the conversation.
-Extract the following information and output as structured text:
+    # 摘要提示词模板（对齐 Claude Agent SDK 6 段式结构化交接）
+    SUMMARY_PROMPT = """You are performing context compaction for an ongoing Houdini technical artist agent session.
+Summarize the conversation history below concisely in the same language as the conversation so the agent can seamlessly continue without losing critical state.
 
-1. **User Goals**: What the user wanted to achieve
-2. **Completed Actions**: What operations were performed and their results (only outcomes, not tool call details)
-3. **Current State**: The current state of the Houdini scene or project
-4. **Key Decisions**: Important decisions made during the conversation
-5. **Errors & Resolutions**: Any errors encountered and how they were resolved
+Structure your summary using these exact sections:
+
+# Task Overview
+The user's original goal, requirements, and acceptance criteria.
+
+# Completed Scene Operations & Node Paths
+Concrete operations completed and exact absolute Houdini node paths created/modified/inspected.
+
+# Current State & Key Parameters
+Current Houdini network state, important parameter values, VEX/Python logic, and key decisions made.
+
+# Active Errors or Blockers
+Any unresolved errors, warnings, or blockers (and how earlier errors were resolved).
+
+# Pending Next Steps
+Remaining work or immediate next actions required to finish the task.
+
+# Constraints & Preferences
+User rules, update-mode constraints, or explicit preferences that must remain in effect.
 
 IMPORTANT:
-- Be concise but comprehensive (aim for ~200-400 words)
-- Do NOT include raw tool call details or JSON
-- Focus on OUTCOMES, not process
-- Include all node paths mentioned
-- If errors occurred, include the resolution
+- Be concise and factual (~200-450 words)
+- Do NOT dump raw tool JSON; focus on verified outcomes and exact node paths
 
-Conversation to summarize:
+Conversation to compact:
 ---
 {conversation}
 ---"""
@@ -1161,14 +1181,16 @@ Conversation to summarize:
     @classmethod
     def summarize_rounds(cls, ai_client, rounds: list,
                          model: str = 'deepseek-chat',
-                         provider: str = 'deepseek') -> Optional[str]:
-        """使用廉价模型生成对话摘要。
+                         provider: str = 'deepseek',
+                         usage_out: Optional[dict] = None) -> Optional[str]:
+        """使用模型生成结构化交接摘要。
 
         Args:
             ai_client: AIClient 实例
             rounds: 要摘要的对话轮次
-            model: 用于摘要的模型（应使用廉价/快速模型）
+            model: 用于摘要的模型
             provider: 模型提供方
+            usage_out: 可选字典，用于回传摘要调用自身消耗的 usage
 
         Returns:
             摘要文本，失败时返回 None
@@ -1183,7 +1205,6 @@ Conversation to summarize:
 
             prompt = cls.SUMMARY_PROMPT.format(conversation=conversation_text)
 
-            # 使用 chat（非流式）调用廉价模型
             summary_messages = [
                 {'role': 'user', 'content': prompt}
             ]
@@ -1193,12 +1214,15 @@ Conversation to summarize:
                 model=model,
                 provider=provider,
                 temperature=0.1,
-                max_tokens=600,
-                timeout=15,  # 15 秒超时，避免阻塞主 agent loop
+                max_tokens=900,
+                timeout=30,
             )
 
-            if result and result.get('content'):
-                return result['content'].strip()
+            if isinstance(result, dict):
+                if isinstance(usage_out, dict) and isinstance(result.get('usage'), dict):
+                    usage_out.update(result['usage'])
+                if result.get('content'):
+                    return result['content'].strip()
             return None
 
         except Exception as e:

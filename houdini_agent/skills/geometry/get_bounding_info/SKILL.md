@@ -1,5 +1,5 @@
 ---
-{"name":"get_bounding_info","category":"geometry","description":"获取几何体的边界盒信息：min/max/center/size/对角线长度/体积/表面积/长宽比/最长轴/最短轴。适用于检查模型尺寸、对齐、缩放等场景。","risk_level":"low","parameters":{"node_path":{"type":"string","description":"节点路径，如 /obj/geo1/box1","required":true}},"entrypoint":"scripts/main.py:run"}
+{"name":"get_bounding_info","category":"geometry","description":"测量模型的包围盒尺寸（bounding box）：几何体的长宽高、中心、最小和最大坐标。返回边界盒的对角线、体积、表面积、长宽比及最长和最短轴，用于对齐和缩放。","risk_level":"low","parameters":{"node_path":{"type":"string","description":"节点路径，如 /obj/geo1/box1","required":true}},"entrypoint":"scripts/main.py:run"}
 ---
 # Get Bounding Info
 

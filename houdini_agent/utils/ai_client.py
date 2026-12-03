@@ -15,7 +15,7 @@ from typing import List, Dict, Optional, Any, Callable, Generator, Tuple
 from urllib.parse import quote_plus
 
 from shared.common_utils import load_config, save_config, load_user_config, save_user_config
-from ..core.harness_engine import is_harness_v2_enabled, sanitize_tool_result
+from ..core.harness_engine import sanitize_tool_result
 from .security_guard import screen_external_result
 from ..core.streaming_tool_executor import StreamingToolExecutor
 from ..utils.token_optimizer import (
@@ -31,6 +31,7 @@ from houdini_agent.utils.provider_normalization import (
     normalize_openai_parameters,
     payload_temperature,
     protocol_for,
+    uses_native_thinking,
 )
 
 # 强制使用本地 lib 目录中的依赖库
@@ -2035,6 +2036,32 @@ HOUDINI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "capture_network",
+            "description": "截取 Houdini 网络编辑器的画面并传给你查看，用于检查节点排布：节点或名称是否重叠、连线是否交叉或穿过节点、新节点是否贴近它所连接的旧节点。适合在 layout_nodes 之后验收，或用户要求查看节点网络时调用。截图时会临时切到目标网络并框选节点，截完恢复用户原来的视图；不修改场景。网络编辑器必须在 Houdini 主窗口内可见且未被其他窗口遮挡。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "network_path": {
+                        "type": "string",
+                        "description": "要截取的网络路径（如 /obj/geo1）。留空则使用网络编辑器当前所在的网络。"
+                    },
+                    "node_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要框选的节点完整路径列表，必须在同一个网络内。节点多时名称会看不清，建议只传关心的节点；省略则框选整个网络。"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "可选：把截图（PNG）另存到该文件路径（如 $HIP/network.png）。"
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_operation_status",
             "description": "按 request_ref 查询原请求的最新状态，用于超时或响应丢失后的安全恢复。只读取原 receipt，绝不重新执行请求。",
             "parameters": {
@@ -2101,7 +2128,7 @@ HOUDINI_TOOLS = [
                 "type": "object",
                 "properties": {
                     "result_ref": {"type": "string", "description": "工具返回的 result_ref"},
-                    "pointer": {"type": "string", "description": "可选 RFC 6901 JSON Pointer，默认读取完整结果"},
+                    "pointer": {"type": "string", "description": "相对原始工具回执的可选 RFC 6901 JSON Pointer；业务数据通常位于 /result 下，如 /result/parameters；留空读取完整回执"},
                     "offset": {"type": "integer", "description": "字符偏移，默认0"},
                     "limit": {"type": "integer", "description": "本页字符数，默认6000，范围1-16000"}
                 },
@@ -2149,7 +2176,7 @@ class AIClient:
     OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"  # OpenRouter（OpenAI 兼容）
     KIMI_CODING_API_URL = "https://api.kimi.com/coding/v1/messages"  # Kimi Code（K3 / K2.7 Code，Anthropic 协议）
     SILICONFLOW_API_URL = "https://api.siliconflow.cn/v1/chat/completions"  # SiliconFlow（OpenAI 化）
-    OF3D_API_URL = "https://oneapi.of3d.com/v1/chat/completions"  # OF3D 公司内部中转（OpenAI 化）
+    OF3D_API_URL = "https://oneapi.of3d.com/v1/responses"
     # OF3D 统一 key（base64 混淆，非加密，仅防止明文直接可见）
     _OF3D_KEY_B64: str = 'c2stOHREQnptS3NYZklLcjEzdTI4NTRBMjIyOWU0OTQyQWE5MjViQTk4NjA3QTgxMzQx'
 
@@ -2190,7 +2217,6 @@ class AIClient:
         self._web_searcher = WebSearcher()
         self._tool_executor: Optional[Callable[[str, dict], dict]] = None
         self._batch_tool_executor: Optional[Callable[[list], list]] = None
-        self._harness_v2_streaming_executor_enabled = is_harness_v2_enabled(default=True)
         self._streaming_tool_executor: Optional[StreamingToolExecutor] = None
         
         # Ollama 配置
@@ -2358,6 +2384,7 @@ class AIClient:
         parsed_calls: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]],
         results_ordered: List[Dict[str, Any]],
         iteration: int,
+        native_thinking: bool = False,
     ) -> str:
         """Return an adaptive follow-up hint after tool execution.
 
@@ -2370,6 +2397,16 @@ class AIClient:
         tool_names = [call[1] for call in parsed_calls if len(call) > 1]
         tool_count = len(tool_names)
         simple_success_tools, deep_think_tools = cls._thinking_tool_groups()
+
+        if native_thinking:
+            # 原生推理模型不再引导手写 <think> XML 标签，仅保留出错修正与答案输出位置提醒
+            if round_failed:
+                return (
+                    "\n\n[注意：上述工具调用返回了错误，这是工具调用层面的参数或执行错误，"
+                    "不是Houdini节点cooking错误，无需调用check_errors。"
+                    "请直接根据错误信息修正参数后重新调用该工具。]"
+                )
+            return ""
 
         if round_failed:
             return (
@@ -2849,22 +2886,46 @@ class AIClient:
             if tool_name in compression_query_tools:
                 return self._paginate_result(content, max_lines=50)
             elif tool_name in compression_operation_tools:
+                evidence = dict(result.get('verification') or {}) if isinstance(result.get('verification'), dict) else {}
+                for key in ('warning', 'warnings', 'plan_hash'):
+                    if result.get(key):
+                        evidence[key] = result[key]
+                sample = result.get('data')
+                if tool_name == 'cook_sample_frames' and isinstance(sample, dict):
+                    for key in ('node_path', 'frames', 'restore_succeeded'):
+                        if key in sample:
+                            evidence[key] = sample[key]
                 if len(content) > 300:
-                    import re
-                    paths = re.findall(r'[/\w]+(?:/[\w]+)+', content)
-                    if paths:
-                        content = ' '.join(paths[:5])
-                        if len(content) > 300:
-                            content = content[:300] + '...'
-                    else:
-                        content = content[:300]
-                return content
+                    notices = [line.strip() for line in content.splitlines()
+                               if re.search(r'warn|警告|注意', line, re.I)]
+                    if notices:
+                        evidence['notices'] = notices[:3]
+                for key, value in evidence.items():
+                    text = json.dumps(value, ensure_ascii=False, default=str)
+                    signals.append(f'{key}={text[:240]}' + ('...[truncated]' if len(text) > 240 else ''))
+                body = result.get('summary') or result.get('result', '')
+                if not isinstance(body, str):
+                    body = json.dumps(body, ensure_ascii=False, default=str)
+                body = body[:300] + ('...' if len(body) > 300 else '')
+                return ('[validation ' + ', '.join(signals) + ']\n' if signals else '') + body
             else:
                 # 其他工具也按行分页，但更宽松
                 return self._paginate_result(content, max_lines=80)
         else:
             error = result.get('error', '未知错误')
             signals = validation_signals(result)
+            if tool_name == 'set_node_parameter' and result.get('error_code') in {
+                'parameter_locked', 'parameter_disabled', 'node_inside_locked_hda',
+            }:
+                signals.append(f"error_code={result['error_code']}")
+                state = result.get('data')
+                if isinstance(state, dict):
+                    for key in ('parameter_locked', 'parameter_disabled'):
+                        if isinstance(state.get(key), bool):
+                            signals.append(f"{key}={str(state[key]).lower()}")
+                    ancestor = state.get('nearest_editable_ancestor')
+                    if isinstance(ancestor, str) and ancestor.startswith('/') and len(ancestor) <= 256:
+                        signals.append(f"nearest_editable_ancestor={ancestor}")
             content = error[:500] if len(error) > 500 else error
             if signals:
                 content = "[validation " + ", ".join(signals) + "]\n" + content
@@ -3061,111 +3122,167 @@ class AIClient:
         """估算消息列表 + 工具定义的 token 数。"""
         return TokenOptimizer().calculate_message_tokens(messages, tools=tools)
 
+    @staticmethod
+    def _compaction_threshold(context_limit: int) -> int:
+        """计算自动触发上下文压缩的 token 阈值（对齐 Claude Agent SDK 预留输出缓冲）。"""
+        limit = max(1, int(context_limit or 128000))
+        ratio_cap = int(limit * 0.85)
+        if limit >= 32000:
+            return min(ratio_cap, max(int(limit * 0.5), limit - 16000))
+        return ratio_cap
+
+    @staticmethod
+    def _extract_compacted_history(working_messages: list) -> list:
+        """从已压缩的 working_messages 中剥离前导 system 与临时 <retrieved_context>，供回写会话历史。"""
+        from ..core.agent_request_assembly import strip_ephemeral_context
+        idx = 0
+        while idx < len(working_messages) and working_messages[idx].get('role') == 'system':
+            idx += 1
+        out = []
+        for msg in working_messages[idx:]:
+            if not isinstance(msg, dict):
+                continue
+            item = copy.deepcopy(msg)
+            item.pop('reasoning_content', None)
+            item.pop('thinking_blocks', None)
+            if item.get('role') == 'user':
+                content = item.get('content')
+                if isinstance(content, str) and '<retrieved_context>' in content:
+                    item['content'] = strip_ephemeral_context(content)
+                elif isinstance(content, list):
+                    cleaned_parts = []
+                    for part in content:
+                        if isinstance(part, dict) and part.get('type') == 'text':
+                            cleaned = strip_ephemeral_context(part.get('text', ''))
+                            if cleaned:
+                                new_part = dict(part)
+                                new_part['text'] = cleaned
+                                cleaned_parts.append(new_part)
+                        else:
+                            cleaned_parts.append(part)
+                    item['content'] = cleaned_parts
+            out.append(item)
+        return out
+
     def _smart_compress_in_loop(self, working_messages: list,
                                 tool_calls_history: list,
                                 context_limit: int,
                                 supports_vision: bool = True,
-                                tools: Optional[list] = None) -> list:
-        """主动式上下文压缩，在 agent loop 内每轮迭代前调用。
-
-        分层压缩策略：
-        1. 标记过时工具结果 → 替换为简短标记
-        2. 对旧轮次工具结果做分级压缩（按工具类型）
-        3. 剥离旧轮次图片
-        4. 仍超限则按轮次裁剪
-
-        与 _progressive_trim 的区别：
-        - _progressive_trim 是错误恢复（被动），本方法是主动预防
-        - 本方法使用分级压缩而非简单截断
-        - 本方法不会删除最近轮次的数据
+                                tools: Optional[list] = None,
+                                model: str = '',
+                                provider: str = '',
+                                current_tokens: Optional[int] = None,
+                                state_context: str = '',
+                                meta_out: Optional[dict] = None) -> list:
+        """Claude Agent SDK 风格上下文压缩：
+        - 平时完全不动历史前缀，零 [Stale] 改写、零微裁剪，100% 保护 Prompt Cache；
+        - 仅在达到阈值时执行一次性 LLM 结构化交接摘要（保留前导 system + 最近 2 轮完整原文），
+          失败/离线时回退干净的整轮丢弃，并保活活跃 Plan/Todo 状态。
         """
         if not working_messages:
             return working_messages
 
-        target = int(context_limit * 0.75)  # 压缩目标：75% 容量
+        est_before = self._estimate_messages_tokens(working_messages, tools)
+        before_tokens = max(int(current_tokens or 0), est_before)
+        target = int(context_limit * 0.65)
 
-        # ── 第 1 步：标记过时的工具结果 ──
-        stale_count = self._mark_stale_tool_results(working_messages)
-        if stale_count > 0:
-            print(f"[AI Client] 🔄 标记了 {stale_count} 个过时工具结果")
+        # 分离前导 system 消息与对话正文
+        lead_idx = 0
+        while lead_idx < len(working_messages) and working_messages[lead_idx].get('role') == 'system':
+            lead_idx += 1
+        leading_sys = list(working_messages[:lead_idx])
+        body = copy.deepcopy(working_messages[lead_idx:])
 
-        current = self._estimate_messages_tokens(working_messages, tools)
-        if current <= target:
-            return working_messages
-
-        # ── 第 2 步：剥离旧轮次图片 ──
-        n_stripped = self._strip_image_content(working_messages, keep_recent_user=2)
-        if n_stripped > 0:
-            print(f"[AI Client] 🖼 剥离了 {n_stripped} 张旧图片")
-            current = self._estimate_messages_tokens(working_messages, tools)
-            if current <= target:
-                return working_messages
-
-        # ── 第 3 步：分级压缩旧轮次的工具结果 ──
-        sys_msg = working_messages[0] if working_messages[0].get('role') == 'system' else None
-        body = working_messages[1:] if sys_msg else working_messages[:]
-        assembly = build_context_assembly([sys_msg] if sys_msg else [], body)
+        assembly = build_context_assembly(leading_sys, body)
         rounds = assembly.history_rounds
-
         n_rounds = len(rounds)
-        protect_n = max(2, n_rounds // 2)  # 保护最近 50% 的轮次
 
-        # 从最老的轮次开始，使用分级压缩
-        # 先从 assistant.tool_calls 中提取工具名映射
-        tc_id_to_name: Dict[str, str] = {}
-        for m in body:
-            if m.get('role') == 'assistant' and 'tool_calls' in m:
-                for tc in m.get('tool_calls', []):
-                    tc_id = tc.get('id', '')
-                    fn_name = tc.get('function', {}).get('name', '')
-                    if tc_id and fn_name:
-                        tc_id_to_name[tc_id] = fn_name
+        if n_rounds <= 2:
+            # 轮次太少时仅剥离旧图避免溢出
+            self._strip_image_content(body, keep_recent_user=1 if supports_vision else 0)
+            return leading_sys + body
 
-        for r_idx in range(n_rounds - protect_n):
-            for m in rounds[r_idx]:
-                if m.get('role') == 'tool':
-                    c = m.get('content') or ''
-                    if len(c) > 200:
-                        # 获取工具名（从 tool_call_id 反查）
-                        tc_id = m.get('tool_call_id', '')
-                        t_name = tc_id_to_name.get(tc_id, '')
-                        m['content'] = self._tiered_compress_tool(t_name, c, 200)
+        keep_recent = 2 if n_rounds >= 4 else 1
+        to_compact = rounds[:-keep_recent]
+        kept_tail_rounds = rounds[-keep_recent:]
 
-        current = self._estimate_messages_tokens(
-            assembly.messages(), tools
-        )
-        if current <= target:
-            return assembly.messages()
+        # 对待压缩历史与保留尾部先剥离过期图片
+        for rnd in to_compact:
+            self._strip_image_content(rnd, keep_recent_user=0)
+        kept_tail_flat = [m for rnd in kept_tail_rounds for m in rnd]
+        self._strip_image_content(kept_tail_flat, keep_recent_user=1 if supports_vision else 0)
 
-        # ── 第 4 步：仍超限 → 尝试 LLM 摘要（如果轮次足够多） ──
-        if len(rounds) >= 6:
-            try:
-                llm_result = self._llm_summarize_history(
-                    ([sys_msg] if sys_msg else []) + [m for rnd in rounds for m in rnd],
-                    tool_calls_history, int(target / 0.75),  # 传入原始 context_limit
-                    tools=tools,
-                )
-                llm_tokens = self._estimate_messages_tokens(llm_result, tools)
-                if llm_tokens < current:
-                    return llm_result
-            except Exception as e:
-                print(f"[AI Client] LLM 摘要失败，回退裁剪: {e}")
+        state_suffix = ""
+        if state_context and state_context.strip():
+            state_suffix = "\n\n# Active Plan / Todo State\n" + state_context.strip()
 
-        # ── 第 5 步：仍超限 → 裁剪最老的轮次 ──
+        # 1. 优先用当前活跃模型生成一次性 6 段式结构化交接摘要
+        summary_text = None
+        summary_usage: Dict[str, Any] = {}
+        summary_model = (model or '').strip()
+        summary_provider = (provider or '').strip().lower()
+        if not summary_model or not summary_provider:
+            if hasattr(self, '_get_api_key') and self._get_api_key('deepseek'):
+                summary_model, summary_provider = 'deepseek-v4-flash', 'deepseek'
+            else:
+                summary_model = summary_model or 'gpt-5.2'
+                summary_provider = summary_provider or 'openai'
+
+        try:
+            from houdini_agent.utils.token_optimizer import LLMSummarizer
+            summary_text = LLMSummarizer.summarize_rounds(
+                ai_client=self,
+                rounds=to_compact,
+                model=summary_model,
+                provider=summary_provider,
+                usage_out=summary_usage,
+            )
+        except Exception as e:
+            print(f"[AI Client] LLM 压缩摘要失败，回退干净裁剪: {e}")
+
+        if summary_text:
+            handover = (
+                "[Compacted Context Summary]\n"
+                "The earlier conversation history was compacted into the following checkpoint. "
+                "Continue seamlessly from this state without mentioning the compaction:\n\n"
+                + summary_text
+                + state_suffix
+            )
+            # 构造全协议兼容的交接消息（绝不插入 mid-conversation role='system'）
+            next_role = kept_tail_flat[0].get('role') if kept_tail_flat else None
+            summary_msgs: List[Dict[str, Any]] = [{'role': 'user', 'content': handover}]
+            if next_role == 'user':
+                summary_msgs.append({
+                    'role': 'assistant',
+                    'content': '已掌握上述压缩交接上下文与当前进度，我将据此无缝继续。',
+                })
+            compacted = self._sanitize_working_messages(leading_sys + summary_msgs + kept_tail_flat)
+            after_tokens = self._estimate_messages_tokens(compacted, tools)
+            if isinstance(meta_out, dict):
+                meta_out.update({
+                    'before_tokens': before_tokens,
+                    'after_tokens': after_tokens,
+                    'before_count': len(working_messages),
+                    'after_count': len(compacted),
+                    'used_llm': True,
+                    'usage': summary_usage,
+                    'model': summary_model,
+                    'provider': summary_provider,
+                })
+            print(f"[AI Client] 🗜️ LLM 结构化压缩: {n_rounds} 轮 → 摘要 + {keep_recent} 轮, "
+                  f"~{before_tokens} → ~{after_tokens} tokens")
+            return compacted
+
+        # 2. LLM 摘要不可用/失败时：干净按整轮丢弃至目标容量（不做破坏语义的碎片改写）
         prune_context_assembly_to_token_target(
             assembly, target, self._estimate_messages_tokens,
             tools=tools, min_rounds=2,
             summarize_fn=self._summarize_tool_content,
             keep_current_image=supports_vision,
         )
-        result = assembly.messages()
-
-        # 添加裁剪提示
-        n_dropped = n_rounds - len(rounds)
+        pruned_body = [m for rnd in assembly.history_rounds for m in rnd]
+        n_dropped = n_rounds - len(assembly.history_rounds)
         if n_dropped > 0:
-            # 在系统消息后插入裁剪提示
-            insert_idx = 1 if sys_msg else 0
-            # 附带操作历史摘要
             history_lines = []
             if tool_calls_history:
                 history_query_tools = self._history_query_tools()
@@ -3177,15 +3294,37 @@ class AIClient:
                     r_str = str(r.get('result', '') if isinstance(r, dict) else r)[:50]
                     history_lines.append(f"  [{status}] {h['tool_name']}: {r_str}")
 
-            hint = f'[Context] 已自动压缩 {n_dropped} 个早期对话轮次以保持上下文窗口。'
+            hint = (
+                f"[Compacted Context Summary]\n"
+                f"已自动压缩 {n_dropped} 个早期对话轮次以保持上下文窗口。"
+            )
             if history_lines:
                 hint += '\n已完成的操作:\n' + '\n'.join(history_lines)
+            if state_suffix:
+                hint += state_suffix
             hint += '\n请继续当前任务，不要提及此压缩。'
-            result.insert(insert_idx, {'role': 'system', 'content': hint})
+            next_role = pruned_body[0].get('role') if pruned_body else None
+            note_msgs: List[Dict[str, Any]] = [{'role': 'user', 'content': hint}]
+            if next_role == 'user':
+                note_msgs.append({'role': 'assistant', 'content': '好的，继续执行当前任务。'})
+            result = self._sanitize_working_messages(leading_sys + note_msgs + pruned_body)
+        else:
+            result = self._sanitize_working_messages(leading_sys + pruned_body)
 
-        print(f"[AI Client] 🗜️ 主动压缩: {n_rounds} 轮 → {len(rounds)} 轮, "
-              f"~{self._estimate_messages_tokens(result, tools)} tokens (目标 {target})")
-
+        after_tokens = self._estimate_messages_tokens(result, tools)
+        if isinstance(meta_out, dict):
+            meta_out.update({
+                'before_tokens': before_tokens,
+                'after_tokens': after_tokens,
+                'before_count': len(working_messages),
+                'after_count': len(result),
+                'used_llm': False,
+                'usage': summary_usage,
+                'model': summary_model,
+                'provider': summary_provider,
+            })
+        print(f"[AI Client] 🗜️ 干净整轮压缩: {n_rounds} 轮 → {len(assembly.history_rounds)} 轮, "
+              f"~{before_tokens} → ~{after_tokens} tokens (目标 {target})")
         return result
 
     def _llm_summarize_history(self, working_messages: list,
@@ -3596,35 +3735,42 @@ class AIClient:
         - Anthropic 原生: cache_read_input_tokens / cache_creation_input_tokens
         - Factory/Duojie 代理: claude_cache_creation_*_tokens, input_tokens_details 内嵌
         """
-        if not usage:
+        if not usage or not isinstance(usage, dict):
             return {}
         
         # 诊断：首次收到 usage 时打印完整结构（含嵌套 details）
         if not AIClient._usage_keys_logged:
             AIClient._usage_keys_logged = True
             print(f"[AI Client] Raw usage keys (首次): {sorted(usage.keys())}")
-            for k in ('input_tokens_details', 'prompt_tokens_details', 'completion_tokens_details'):
+            for k in ('input_tokens_details', 'prompt_tokens_details', 'completion_tokens_details', 'output_tokens_details'):
                 v = usage.get(k)
                 if v:
                     print(f"[AI Client]   {k}: {v}")
         
-        prompt_tokens = usage.get('prompt_tokens', 0) or usage.get('input_tokens', 0)
+        has_prompt_tokens = 'prompt_tokens' in usage
+        raw_prompt = int(usage.get('prompt_tokens') or 0)
+        raw_input = int(usage.get('input_tokens') or 0)
+        is_anthropic_style = (not has_prompt_tokens) and ('input_tokens' in usage)
         
         # ── 缓存读取（hit）：从多级来源查找 ──
-        # 优先从 details 子字段中提取（Factory/Anthropic 风格）
         input_details = usage.get('input_tokens_details') or usage.get('prompt_tokens_details') or {}
         if isinstance(input_details, dict):
-            cache_hit = (
-                input_details.get('cached_tokens')           # OpenAI 新格式
-                or input_details.get('cache_read_input_tokens')  # Anthropic
+            cache_hit = int(
+                input_details.get('cached_tokens')
+                or input_details.get('cache_read_input_tokens')
                 or input_details.get('cache_read_tokens')
+                or 0
+            )
+            cache_write_from_details = int(
+                input_details.get('cache_creation_input_tokens')
+                or input_details.get('cache_creation_tokens')
                 or 0
             )
         else:
             cache_hit = 0
-        # 顶级字段后备
+            cache_write_from_details = 0
         if not cache_hit:
-            cache_hit = (
+            cache_hit = int(
                 usage.get('prompt_cache_hit_tokens')
                 or usage.get('cache_read_input_tokens')
                 or usage.get('cache_read_tokens')
@@ -3632,43 +3778,69 @@ class AIClient:
                 or 0
             )
         
-        # ── 缓存写入（miss/creation） ──
-        # Factory 特有: claude_cache_creation_1_h_tokens / claude_cache_creation_5_m_tokens
-        cache_write_1h = usage.get('claude_cache_creation_1_h_tokens', 0) or 0
-        cache_write_5m = usage.get('claude_cache_creation_5_m_tokens', 0) or 0
+        # ── 缓存写入（仅真正的 cache creation，绝不与未命中 miss 混淆） ──
+        cache_write_1h = int(usage.get('claude_cache_creation_1_h_tokens') or 0)
+        cache_write_5m = int(usage.get('claude_cache_creation_5_m_tokens') or 0)
         factory_cache_write = cache_write_1h + cache_write_5m
-        
-        if isinstance(input_details, dict):
-            cache_miss_from_details = (
-                input_details.get('cache_creation_input_tokens')
-                or input_details.get('cache_creation_tokens')
-                or 0
-            )
-        else:
-            cache_miss_from_details = 0
-        
-        cache_miss = (
-            cache_miss_from_details
-            or usage.get('prompt_cache_miss_tokens')
+        cache_write = int(
+            cache_write_from_details
             or usage.get('cache_creation_input_tokens')
             or usage.get('cache_write_tokens')
-            or usage.get('cache_miss_tokens')
             or factory_cache_write
             or 0
         )
         
-        completion = usage.get('completion_tokens', 0) or usage.get('output_tokens', 0)
-        total = usage.get('total_tokens', 0) or (prompt_tokens + completion)
+        # ── 总输入 prompt_tokens 与未命中 cache_miss_tokens ──
+        # Anthropic 原生协议中 input_tokens 不含 cache_read 与 cache_creation，需加回得到真实总输入；
+        # OpenAI / DeepSeek 的 prompt_tokens 已包含 cached_tokens。
+        if is_anthropic_style:
+            prompt_tokens = raw_input + cache_hit + cache_write
+            cache_miss = raw_input
+        else:
+            prompt_tokens = raw_prompt or raw_input
+            has_anth_cache = any(
+                usage.get(k) for k in (
+                    'cache_read_input_tokens', 'cache_creation_input_tokens',
+                    'claude_cache_creation_1_h_tokens', 'claude_cache_creation_5_m_tokens',
+                )
+            )
+            if has_anth_cache and prompt_tokens < (cache_hit + cache_write):
+                cache_miss = prompt_tokens
+                prompt_tokens = prompt_tokens + cache_hit + cache_write
+            else:
+                if prompt_tokens > 0 and cache_hit > prompt_tokens:
+                    cache_hit = prompt_tokens
+                explicit_miss = int(
+                    usage.get('prompt_cache_miss_tokens')
+                    or usage.get('cache_miss_tokens')
+                    or 0
+                )
+                if explicit_miss > 0:
+                    cache_miss = explicit_miss
+                else:
+                    cache_miss = max(0, prompt_tokens - cache_hit - cache_write)
+        
+        completion = int(usage.get('completion_tokens') or usage.get('output_tokens') or 0)
+        raw_total = int(usage.get('total_tokens') or 0)
+        total = max(raw_total, prompt_tokens + completion)
         
         # ── 提取 reasoning / thinking tokens ──
-        # OpenAI/DeepSeek: completion_tokens_details.reasoning_tokens
-        # Anthropic: 可能在 output_tokens_details.thinking 中
         reasoning_tokens = 0
-        comp_details = usage.get('completion_tokens_details') or {}
-        if isinstance(comp_details, dict):
-            reasoning_tokens = comp_details.get('reasoning_tokens', 0) or 0
+        for det_key in ('completion_tokens_details', 'output_tokens_details'):
+            det = usage.get(det_key)
+            if isinstance(det, dict):
+                reasoning_tokens = int(
+                    det.get('reasoning_tokens')
+                    or det.get('thinking_tokens')
+                    or det.get('thinking')
+                    or 0
+                )
+                if reasoning_tokens:
+                    break
         if not reasoning_tokens:
-            reasoning_tokens = usage.get('reasoning_tokens', 0) or 0
+            reasoning_tokens = int(usage.get('reasoning_tokens') or 0)
+        
+        hit_rate = (min(cache_hit, prompt_tokens) / prompt_tokens) if prompt_tokens > 0 else 0.0
         
         return {
             'prompt_tokens': prompt_tokens,
@@ -3676,9 +3848,22 @@ class AIClient:
             'reasoning_tokens': reasoning_tokens,
             'total_tokens': total,
             'cache_hit_tokens': cache_hit,
+            'cache_write_tokens': cache_write,
             'cache_miss_tokens': cache_miss,
-            'cache_hit_rate': (cache_hit / prompt_tokens) if prompt_tokens > 0 else 0,
+            'cache_hit_rate': hit_rate,
         }
+
+    @staticmethod
+    def _compute_cache_hit_rate(total_usage: Dict[str, Any]) -> float:
+        """按总输入 prompt_tokens 为分母计算缓存命中率（兼容 OpenAI/Anthropic/DeepSeek）。"""
+        hit = int(total_usage.get('cache_hit_tokens', 0) or 0)
+        prompt = int(total_usage.get('prompt_tokens', 0) or 0)
+        denom = prompt or (
+            hit
+            + int(total_usage.get('cache_write_tokens', 0) or 0)
+            + int(total_usage.get('cache_miss_tokens', 0) or 0)
+        )
+        return (min(hit, denom) / denom) if denom > 0 else 0.0
     
     # ============================================================
     # Anthropic Messages 协议适配层
@@ -3897,6 +4082,146 @@ class AIClient:
     # ============================================================
     # 流式传输 Chat
     # ============================================================
+
+    @staticmethod
+    def _of3d_response_input(messages):
+        items = []
+        for message in messages:
+            if message.get('role') == 'tool':
+                items.append({'type': 'function_call_output', 'call_id': message['tool_call_id'],
+                              'output': message.get('content') or ''})
+                continue
+            content = message.get('content')
+            items.extend(message.get('response_items') or [])
+            if content is not None:
+                if isinstance(content, list):
+                    content = [
+                        {'type': 'input_text', 'text': part['text']} if part.get('type') == 'text'
+                        else {'type': 'input_image', 'image_url': part['image_url']['url']}
+                        if part.get('type') == 'image_url' else part
+                        for part in content
+                    ]
+                items.append({'role': message['role'], 'content': content})
+            for call in message.get('tool_calls') or []:
+                items.append({'type': 'function_call', 'call_id': call['id'],
+                              'name': call['function']['name'],
+                              'arguments': call['function']['arguments']})
+        return items
+
+    def _of3d_response_payload(self, messages, model, max_tokens, tools, tool_choice,
+                               enable_thinking, response_format):
+        payload = {'model': model, 'input': self._of3d_response_input(messages), 'store': False,
+                   'include': ['reasoning.encrypted_content']}
+        if max_tokens is not None:
+            payload['max_output_tokens'] = max_tokens
+        if tools:
+            payload['tools'] = [dict({'type': 'function'}, **tool['function'], strict=False)
+                                for tool in tools]
+            payload['tool_choice'] = tool_choice
+        if response_format:
+            payload['text'] = {'format': response_format}
+        if not enable_thinking:
+            payload['reasoning'] = {'effort': 'low'}
+        return payload
+
+    def _chat_stream_of3d(self, messages, model, api_key, max_tokens, tools, tool_choice,
+                          enable_thinking, response_format):
+        payload = self._of3d_response_payload(
+            messages, model, max_tokens, tools, tool_choice, enable_thinking, response_format)
+        payload['stream'] = True
+
+        headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream',
+                   'Authorization': f'Bearer {api_key}'}
+        for attempt in range(self._max_retries):
+            try:
+                with self._http_session.post(
+                    self.OF3D_API_URL, json=payload, headers=headers, stream=True,
+                    timeout=(10, self._chunk_timeout), proxies={'http': None, 'https': None}
+                ) as response:
+                    if response.status_code != 200:
+                        try:
+                            error = response.json().get('error', {}).get('message', response.text)
+                        except Exception:
+                            error = response.text
+                        if response.status_code >= 500 and attempt < self._max_retries - 1:
+                            time.sleep(self._retry_delay * (attempt + 1))
+                            continue
+                        yield {'type': 'error', 'error': f'HTTP {response.status_code}: {error}'}
+                        return
+
+                    import codecs
+                    decoder = codecs.getincrementaldecoder('utf-8')()
+                    buffer = ''
+                    calls = {}
+                    saw_tool_call = False
+                    event_name = ''
+                    for chunk in response.iter_content(chunk_size=4096, decode_unicode=False):
+                        if self._stop_event.is_set():
+                            yield {'type': 'stopped', 'message': '用户停止了请求'}
+                            return
+                        buffer += decoder.decode(chunk)
+                        while '\n' in buffer:
+                            line, buffer = buffer.split('\n', 1)
+                            if line.startswith('event: '):
+                                event_name = line[7:].strip()
+                                continue
+                            if not line.startswith('data: '):
+                                continue
+                            try:
+                                event = json.loads(line[6:])
+                            except (ValueError, TypeError):
+                                continue
+                            kind = event.get('type') or event_name
+                            event_name = ''
+                            index = event.get('output_index')
+                            item = event.get('item') or {}
+                            if kind == 'response.output_item.added' and item.get('type') == 'function_call':
+                                calls[index] = {'id': item.get('call_id'), 'type': 'function',
+                                                'function': {'name': item.get('name'), 'arguments': ''}}
+                            elif kind == 'response.function_call_arguments.delta' and index in calls:
+                                call = calls[index]
+                                call['function']['arguments'] += event.get('delta', '')
+                                yield {'type': 'tool_args_delta', 'index': index,
+                                       'name': call['function']['name'], 'delta': event.get('delta', ''),
+                                       'accumulated': call['function']['arguments']}
+                            elif kind == 'response.output_item.done' and item.get('type') == 'function_call':
+                                calls.pop(index, None)
+                                saw_tool_call = True
+                                yield {'type': 'tool_call', 'tool_call': {
+                                    'id': item['call_id'], 'type': 'function',
+                                    'function': {'name': item['name'], 'arguments': item['arguments']}}}
+                            elif kind == 'response.output_item.done' and item.get('type') == 'reasoning':
+                                yield {'type': 'response_item', 'item': item}
+                            elif kind == 'response.output_text.delta':
+                                yield {'type': 'content', 'content': event.get('delta', '')}
+                            elif kind == 'response.reasoning_summary_text.delta' and enable_thinking:
+                                yield {'type': 'thinking', 'content': event.get('delta', '')}
+                            elif kind == 'response.completed':
+                                raw_usage = (event.get('response') or {}).get('usage') or {}
+                                usage = self._parse_usage(dict(raw_usage, prompt_tokens=raw_usage.get('input_tokens', 0)))
+                                yield {'type': 'done', 'finish_reason': 'tool_calls' if saw_tool_call else 'stop',
+                                       'usage': usage}
+                                return
+                            elif kind in ('response.failed', 'response.incomplete', 'error'):
+                                failed = event.get('response') or {}
+                                detail = (failed.get('error') or failed.get('incomplete_details')
+                                          or event.get('error') or kind)
+                                yield {'type': 'error', 'error': str(detail)}
+                                return
+                    yield {'type': 'error', 'error': 'OF3D Responses 流在完成事件前中断'}
+                    return
+            except requests.exceptions.Timeout:
+                if attempt < self._max_retries - 1:
+                    time.sleep(self._retry_delay * (attempt + 1))
+                    continue
+                yield {'type': 'error', 'error': '请求超时'}
+                return
+            except requests.exceptions.ConnectionError as exc:
+                if attempt < self._max_retries - 1:
+                    time.sleep(self._retry_delay * (attempt + 1))
+                    continue
+                yield {'type': 'error', 'error': f'连接错误: {exc}'}
+                return
     
     def chat_stream(self,
                     messages: List[Dict[str, str]],
@@ -3937,6 +4262,13 @@ class AIClient:
         except ValueError as exc:
             yield {"type": "error", "error": str(exc)}
             return
+
+        if provider == 'of3d':
+            yield from self._chat_stream_of3d(
+                messages, model, api_key, max_tokens, tools, tool_choice,
+                enable_thinking, response_format,
+            )
+            return
         
         # ★ Anthropic 协议分支（Duojie GLM 等）
         if self._is_anthropic_protocol(provider, model):
@@ -3950,9 +4282,14 @@ class AIClient:
         
         api_url = self._get_api_url(provider, model)
         
+        openai_messages = [
+            ({k: v for k, v in m.items() if k not in ('thinking_blocks', 'response_items')}
+             if isinstance(m, dict) and ('thinking_blocks' in m or 'response_items' in m) else m)
+            for m in messages
+        ]
         payload = {
             'model': model,
-            'messages': messages,
+            'messages': openai_messages,
             'stream': True,
             # 必须加 stream_options 才能在流式响应中获取 usage 统计
             'stream_options': {'include_usage': True},
@@ -4349,9 +4686,14 @@ class AIClient:
         if not api_key and provider not in ('ollama', 'custom'):
             return {'ok': False, 'error': f'缺少 API Key'}
         
+        openai_messages = [
+            ({k: v for k, v in m.items() if k not in ('thinking_blocks', 'response_items')}
+             if isinstance(m, dict) and ('thinking_blocks' in m or 'response_items' in m) else m)
+            for m in messages
+        ]
         payload = {
             'model': model,
-            'messages': messages,
+            'messages': openai_messages,
         }
         payload.update(normalize_openai_parameters(
             provider, model, temperature, max_tokens, True, bool(tools),
@@ -4387,6 +4729,31 @@ class AIClient:
                 tools=tools, tool_choice=tool_choice, api_key=api_key,
                 timeout=timeout,
             )
+
+        if provider == 'of3d':
+            payload = self._of3d_response_payload(
+                messages, model, max_tokens, tools, tool_choice, True, response_format)
+            try:
+                response = self._http_session.post(
+                    self.OF3D_API_URL, json=payload, headers=headers, timeout=timeout,
+                    proxies={'http': None, 'https': None})
+                response.raise_for_status()
+                obj = response.json()
+                if obj.get('status') in ('failed', 'incomplete'):
+                    return {'ok': False, 'error': str(obj.get('error') or obj.get('incomplete_details'))}
+                content = ''.join(part.get('text', '') for item in obj.get('output', [])
+                                  if item.get('type') == 'message' for part in item.get('content', [])
+                                  if part.get('type') == 'output_text')
+                calls = [{'id': item['call_id'], 'type': 'function', 'function': {
+                    'name': item['name'], 'arguments': item['arguments']}}
+                    for item in obj.get('output', []) if item.get('type') == 'function_call']
+                raw_usage = obj.get('usage') or {}
+                return {'ok': True, 'content': content, 'tool_calls': calls or None,
+                        'finish_reason': 'tool_calls' if calls else 'stop',
+                        'usage': self._parse_usage(dict(raw_usage, prompt_tokens=raw_usage.get('input_tokens', 0))),
+                        'raw': obj}
+            except requests.exceptions.RequestException as exc:
+                return {'ok': False, 'error': str(exc)}
         
         for attempt in range(self._max_retries):
             try:
@@ -4458,8 +4825,11 @@ class AIClient:
                           on_iteration_start: Optional[Callable[[int], None]] = None,
                           on_incomplete: Optional[Callable[[], Optional[str]]] = None,
                           on_plan_incomplete: Optional[Callable[[], Optional[str]]] = None,
-                          context_limit: int = 128000,
-                          tool_exposure=None) -> Dict[str, Any]:
+                                          context_limit: int = 128000,
+                          tool_exposure=None,
+                          initial_actual_tokens: int = 0,
+                          state_context: str = '',
+                          on_compacted: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
         """流式 Agent Loop
         
         Args:
@@ -4471,7 +4841,8 @@ class AIClient:
             on_tool_result: 工具结果回调 (name, args, result) -> None
             on_iteration_start: 每轮 API 请求开始时的回调 (iteration) -> None
                                 用于 UI 显示 "Generating..." 等待状态
-            on_incomplete: 未完成检测回调 () -> Optional[str]。当 AI 在工具执行后
+            on_incowrite_tokens': 0,
+            'cache_mplete: 未完成检测回调 () -> Optional[str]。当 AI 在工具执行后
                            返回纯文本时调用；返回提醒消息则注入为 user 消息并继续。
             on_plan_incomplete: on_incomplete 的兼容别名。
             context_limit: 上下文 token 上限（默认 128000），用于主动压缩判断
@@ -4538,6 +4909,10 @@ class AIClient:
 
         # ★ 消息清洗 dirty 标志（避免每轮都 O(n) 遍历消息列表）
         _needs_sanitize = True
+        _last_actual_tokens = max(0, int(initial_actual_tokens or 0))
+        _compactions_this_turn = 0
+        _compaction_disabled = False
+        _history_compacted = False
 
         _stream_tool_executor = self._get_streaming_tool_executor()
         _stream_tool_executor.reset()
@@ -4572,6 +4947,8 @@ class AIClient:
             # 收集本轮的内容和工具调用
             round_content = ""
             round_thinking = ""
+            round_thinking_blocks = []
+            round_response_items = []
             round_tool_calls = []
             should_retry = False  # 错误恢复标志
             should_abort = False  # 不可恢复错误标志
@@ -4603,17 +4980,83 @@ class AIClient:
                 summary = ', '.join(f"{r}={c}" for r, c in role_counts.items())
                 print(f"[AI Client] iteration={iteration}, messages={len(working_messages)} ({summary})")
             
-            # ★ 主动式上下文压缩（每轮迭代前，从第 4 轮开始检查）
-            # 不等到 context_length_exceeded 错误才压缩，而是提前检测并压缩
-            if iteration > 3 and len(working_messages) > 15:
-                est_tokens = self._estimate_messages_tokens(working_messages, effective_tools)
-                if est_tokens > context_limit * 0.85:
-                    print(f"[AI Client] ⚠️ 上下文 ~{est_tokens} tokens（阈值 {int(context_limit * 0.85)}），启动主动压缩")
-                    working_messages = self._smart_compress_in_loop(
-                        working_messages, tool_calls_history,
-                        context_limit, supports_vision, effective_tools
+            # ★ Claude Agent SDK 风格自动压缩：优先参考真实 API usage 锚点 + 本地估算；
+            # 未达阈值前绝不修改任何历史前缀（100% 保护 Prompt Cache），且具备防重复压缩保护
+            _compact_thresh = self._compaction_threshold(context_limit) if context_limit else 0
+            est_tokens = self._estimate_messages_tokens(working_messages, effective_tools)
+            cur_tokens = max(_last_actual_tokens, est_tokens)
+            if _compact_thresh and cur_tokens >= _compact_thresh and not _compaction_disabled and _compactions_this_turn < 2:
+                print(f"[AI Client] ⚠️ 上下文 ~{cur_tokens} tokens（阈值 {_compact_thresh}），触发自动压缩")
+                _cmp_meta: Dict[str, Any] = {}
+                compressed_wm = self._smart_compress_in_loop(
+                    working_messages, tool_calls_history,
+                    context_limit, supports_vision, effective_tools,
+                    model=model, provider=provider,
+                    current_tokens=cur_tokens,
+                    state_context=state_context,
+                    meta_out=_cmp_meta,
+                )
+                # 将压缩摘要 LLM 调用自身的 usage 计入 total_usage 与 call_records
+                _cmp_usage = _cmp_meta.get('usage') if isinstance(_cmp_meta, dict) else None
+                if isinstance(_cmp_usage, dict) and _cmp_usage:
+                    _su_in = int(_cmp_usage.get('prompt_tokens') or 0)
+                    _su_out = int(_cmp_usage.get('completion_tokens') or 0)
+                    _su_reason = int(_cmp_usage.get('reasoning_tokens') or 0)
+                    _su_chit = int(_cmp_usage.get('cache_hit_tokens') or 0)
+                    _su_cwrite = int(_cmp_usage.get('cache_write_tokens') or 0)
+                    _su_cmiss = int(_cmp_usage.get('cache_miss_tokens') or 0)
+                    _su_total = int(_cmp_usage.get('total_tokens') or (_su_in + _su_out))
+                    total_usage['prompt_tokens'] += _su_in
+                    total_usage['completion_tokens'] += _su_out
+                    total_usage['reasoning_tokens'] += _su_reason
+                    total_usage['total_tokens'] += _su_total
+                    total_usage['cache_hit_tokens'] += _su_chit
+                    total_usage['cache_write_tokens'] = (
+                        total_usage.get('cache_write_tokens', 0) + _su_cwrite
                     )
+                    total_usage['cache_miss_tokens'] += _su_cmiss
+                    try:
+                        import datetime as _dt
+                        from houdini_agent.utils.token_optimizer import calculate_cost as _calc_cost
+                        _su_model = _cmp_meta.get('model') or model
+                        _su_cost = _calc_cost(
+                            _su_model, _su_in, _su_out, _su_chit, _su_cmiss, _su_reason,
+                            cache_write=_su_cwrite,
+                        )
+                        call_records.append({
+                            'timestamp': _dt.datetime.now().isoformat(),
+                            'model': _su_model,
+                            'iteration': iteration,
+                            'input_tokens': _su_in,
+                            'output_tokens': _su_out,
+                            'reasoning_tokens': _su_reason,
+                            'cache_hit': _su_chit,
+                            'cache_write': _su_cwrite,
+                            'cache_miss': _su_cmiss,
+                            'total_tokens': _su_total,
+                            'latency': 0.0,
+                            'has_tool_calls': False,
+                            'estimated_cost': _su_cost,
+                        })
+                    except Exception:
+                        pass
+                _after_est = self._estimate_messages_tokens(compressed_wm, effective_tools)
+                if compressed_wm is not working_messages and (
+                    _after_est < est_tokens or len(compressed_wm) < len(working_messages)
+                ):
+                    working_messages = compressed_wm
+                    _history_compacted = True
+                    _last_actual_tokens = 0
+                    _compactions_this_turn += 1
                     _needs_sanitize = True
+                    if on_compacted:
+                        try:
+                            on_compacted(_cmp_meta)
+                        except Exception:
+                            pass
+                else:
+                    # 压缩未能缩小上下文，本轮禁用自动压缩防止死循环
+                    _compaction_disabled = True
             
             # ★ 通知 UI 新一轮 API 请求即将开始（用于显示 "Generating..." 状态）
             if on_iteration_start:
@@ -4720,6 +5163,14 @@ class AIClient:
                     if on_thinking and thinking_text:
                         on_thinking(thinking_text)
                 
+                elif chunk_type == 'thinking_block':
+                    tb = chunk.get('block')
+                    if isinstance(tb, dict):
+                        round_thinking_blocks.append(tb)
+
+                elif chunk_type == 'response_item':
+                    round_response_items.append(chunk['item'])
+                
                 elif chunk_type == 'tool_args_delta':
                     if on_tool_args_delta:
                         on_tool_args_delta(
@@ -4739,6 +5190,13 @@ class AIClient:
                     print(f"[AI Client] Agent loop error at iteration {iteration}: {error_msg}")
                     
                     # ---- 精确分类错误类型 ----
+                    if ('http 400' in error_lower and 'reasoning_effort' in error_lower
+                            and ('function tools with reasoning_effort' in error_lower
+                                 or "does not support 'none'" in error_lower)):
+                        should_abort = True
+                        abort_error = error_msg
+                        break
+
                     # 1. 真正的上下文超限（API 明确告知 token 超限）
                     is_http_413 = 'http 413' in error_lower
                     is_context_exceeded = any(k in error_lower for k in (
@@ -4886,6 +5344,10 @@ class AIClient:
                         total_usage['reasoning_tokens'] += usage.get('reasoning_tokens', 0)
                         total_usage['total_tokens'] += usage.get('total_tokens', 0)
                         total_usage['cache_hit_tokens'] += usage.get('cache_hit_tokens', 0)
+                        total_usage['cache_write_tokens'] = (
+                            total_usage.get('cache_write_tokens', 0)
+                            + usage.get('cache_write_tokens', 0)
+                        )
                         total_usage['cache_miss_tokens'] += usage.get('cache_miss_tokens', 0)
                     
                     # ---- 记录本次 API 调用详情（对齐 Cursor） ----
@@ -4894,11 +5356,17 @@ class AIClient:
                     _rec_inp = usage.get('prompt_tokens', 0)
                     _rec_out = usage.get('completion_tokens', 0)
                     _rec_reason = usage.get('reasoning_tokens', 0)
+                    if _rec_inp > 0:
+                        _last_actual_tokens = _rec_inp + max(0, _rec_out - _rec_reason)
                     _rec_chit = usage.get('cache_hit_tokens', 0)
+                    _rec_cwrite = usage.get('cache_write_tokens', 0)
                     _rec_cmiss = usage.get('cache_miss_tokens', 0)
                     try:
                         from houdini_agent.utils.token_optimizer import calculate_cost as _calc_cost
-                        _rec_cost = _calc_cost(model, _rec_inp, _rec_out, _rec_chit, _rec_cmiss, _rec_reason)
+                        _rec_cost = _calc_cost(
+                            model, _rec_inp, _rec_out, _rec_chit, _rec_cmiss, _rec_reason,
+                            cache_write=_rec_cwrite,
+                        )
                     except Exception:
                         _rec_cost = 0.0
                     call_records.append({
@@ -4909,6 +5377,7 @@ class AIClient:
                         'output_tokens': _rec_out,
                         'reasoning_tokens': _rec_reason,
                         'cache_hit': _rec_chit,
+                        'cache_write': _rec_cwrite,
                         'cache_miss': _rec_cmiss,
                         'total_tokens': usage.get('total_tokens', 0),
                         'latency': round(_call_latency, 2),
@@ -5000,11 +5469,7 @@ class AIClient:
                 
                 full_content += round_content
                 # 计算 cache 命中率
-                prompt_total = total_usage['cache_hit_tokens'] + total_usage['cache_miss_tokens']
-                if prompt_total > 0:
-                    total_usage['cache_hit_rate'] = total_usage['cache_hit_tokens'] / prompt_total
-                else:
-                    total_usage['cache_hit_rate'] = 0
+                total_usage['cache_hit_rate'] = self._compute_cache_hit_rate(total_usage)
                 
                 _result = {
                     'ok': True,
@@ -5014,8 +5479,11 @@ class AIClient:
                     'tool_calls_history': tool_calls_history,
                     'call_records': call_records,
                     'iterations': iteration,
-                    'usage': total_usage
+                    'usage': total_usage,
                 }
+                if _history_compacted:
+                    _result['compacted'] = True
+                    _result['compacted_history'] = self._extract_compacted_history(working_messages)
                 
                 # ★ Hook: on_after_response — 通知插件 Agent Loop 结束
                 try:
@@ -5063,6 +5531,10 @@ class AIClient:
             # content 为空时必须传 None（null）而非空字符串
             # Claude/Anthropic 兼容代理拒绝 content="" + tool_calls 共存
             assistant_msg['content'] = round_content or None
+            if round_response_items:
+                assistant_msg['response_items'] = round_response_items
+            if round_thinking_blocks:
+                assistant_msg['thinking_blocks'] = list(round_thinking_blocks)
             # reasoning_content 仅在回传消息时对 DeepSeek / 原生 GLM 有效
             # Duojie 的 reasoning_content 无需在后续请求中回传
             if self.is_reasoning_model(model) and provider in ('deepseek', 'glm', 'siliconflow'):
@@ -5116,7 +5588,6 @@ class AIClient:
             }
             executable_calls = [call for index, call in enumerate(parsed_calls) if index not in rejected_calls]
 
-            # Harness V2: use extracted streaming tool executor and skip legacy dispatch block.
             if _stream_tool_executor is not None:
                 _exec_out = _stream_tool_executor.execute_round(executable_calls)
                 results_ordered = _exec_out.get('results_ordered', [])
@@ -5341,6 +5812,7 @@ class AIClient:
                         parsed_calls,
                         results_ordered,
                         iteration,
+                        native_thinking=uses_native_thinking(provider, model, enable_thinking),
                     )
                     if _followup_hint:
                         working_messages[-1]['content'] += _followup_hint
@@ -5415,12 +5887,8 @@ class AIClient:
         if on_content:
             on_content(_notice)
         # 计算 cache 命中率
-        prompt_total = total_usage['cache_hit_tokens'] + total_usage['cache_miss_tokens']
-        if prompt_total > 0:
-            total_usage['cache_hit_rate'] = total_usage['cache_hit_tokens'] / prompt_total
-        else:
-            total_usage['cache_hit_rate'] = 0
-        return {
+        total_usage['cache_hit_rate'] = self._compute_cache_hit_rate(total_usage)
+        _limit_result = {
             'ok': True,
             'content': full_content + _notice,
             'final_content': summary_content + _notice,
@@ -5431,6 +5899,10 @@ class AIClient:
             'usage': total_usage,
             'stop_reason': loop_stop_reason or 'max_iterations',
         }
+        if _history_compacted:
+            _limit_result['compacted'] = True
+            _limit_result['compacted_history'] = self._extract_compacted_history(working_messages)
+        return _limit_result
 
     def _execute_web_search(self, arguments: dict) -> dict:
         """执行网络搜索（通用：天气/新闻/文档/任何话题）"""
@@ -5661,8 +6133,11 @@ class AIClient:
                               on_tool_args_delta: Optional[Callable[[str, str, str], None]] = None,
                               on_iteration_start: Optional[Callable[[int], None]] = None,
                               on_plan_incomplete: Optional[Callable[[], Optional[str]]] = None,
-                              context_limit: int = 128000,
-                              tool_exposure=None) -> Dict[str, Any]:
+                                                  context_limit: int = 128000,
+                              tool_exposure=None,
+                              initial_actual_tokens: int = 0,
+                              state_context: str = '',
+                              on_compacted: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
         """JSON 模式 Agent Loop（用于不支持 Function Calling 的模型）"""
         
         if not self._tool_executor:
@@ -5706,12 +6181,15 @@ class AIClient:
             'reasoning_tokens': 0,
             'total_tokens': 0,
             'cache_hit_tokens': 0,
+            'cache_write_tokens': 0,
             'cache_miss_tokens': 0,
         }
         
         # 防止死循环：检测重复工具调用
         total_tool_calls = 0
         _capability_correction_used = False
+        _loaded_tool_obligation = frozenset()
+        exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
         consecutive_same_calls = 0
         last_call_signature = None
         recent_call_signatures = []  # 最近调用签名滑动窗口（交替循环检测）
@@ -5734,6 +6212,7 @@ class AIClient:
             
             iteration += 1
             if tool_exposure is not None:
+                previous_exposed_names = exposed_names
                 effective_tools = tool_exposure.snapshot()
                 updated_prompt = self._get_json_mode_system_prompt(effective_tools)
                 for message in working_messages:
@@ -5744,6 +6223,10 @@ class AIClient:
                     working_messages.insert(0, {'role': 'system', 'content': updated_prompt})
                 json_system_prompt = updated_prompt
             exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
+            if tool_exposure is not None and iteration > 1:
+                newly_exposed_names = exposed_names - previous_exposed_names
+                if newly_exposed_names:
+                    _loaded_tool_obligation = frozenset(newly_exposed_names)
             _call_start = time.time()  # 记录本次 API 调用起始时间（对齐 Cursor 延迟统计）
             round_content = ""
             
@@ -5885,6 +6368,10 @@ class AIClient:
                         total_usage['reasoning_tokens'] += usage.get('reasoning_tokens', 0)
                         total_usage['total_tokens'] += usage.get('total_tokens', 0)
                         total_usage['cache_hit_tokens'] += usage.get('cache_hit_tokens', 0)
+                        total_usage['cache_write_tokens'] = (
+                            total_usage.get('cache_write_tokens', 0)
+                            + usage.get('cache_write_tokens', 0)
+                        )
                         total_usage['cache_miss_tokens'] += usage.get('cache_miss_tokens', 0)
                     
                     # ---- 记录本次 API 调用详情（对齐 Cursor） ----
@@ -5894,10 +6381,14 @@ class AIClient:
                     _rec_out = usage.get('completion_tokens', 0)
                     _rec_reason = usage.get('reasoning_tokens', 0)
                     _rec_chit = usage.get('cache_hit_tokens', 0)
+                    _rec_cwrite = usage.get('cache_write_tokens', 0)
                     _rec_cmiss = usage.get('cache_miss_tokens', 0)
                     try:
                         from houdini_agent.utils.token_optimizer import calculate_cost as _calc_cost
-                        _rec_cost = _calc_cost(model, _rec_inp, _rec_out, _rec_chit, _rec_cmiss, _rec_reason)
+                        _rec_cost = _calc_cost(
+                            model, _rec_inp, _rec_out, _rec_chit, _rec_cmiss, _rec_reason,
+                            cache_write=_rec_cwrite,
+                        )
                     except Exception:
                         _rec_cost = 0.0
                     call_records.append({
@@ -5908,6 +6399,7 @@ class AIClient:
                         'output_tokens': _rec_out,
                         'reasoning_tokens': _rec_reason,
                         'cache_hit': _rec_chit,
+                        'cache_write': _rec_cwrite,
                         'cache_miss': _rec_cmiss,
                         'total_tokens': usage.get('total_tokens', 0),
                         'latency': round(_call_latency, 2),
@@ -5925,9 +6417,25 @@ class AIClient:
             
             # 解析 JSON 工具调用
             tool_calls = self._parse_json_tool_calls(cleaned_content)
+            if _loaded_tool_obligation and any(
+                call['name'] in _loaded_tool_obligation for call in tool_calls
+            ):
+                _loaded_tool_obligation = frozenset()
             
             # 如果没有工具调用，检查是否完成
             if not tool_calls:
+                if _loaded_tool_obligation:
+                    loaded_names = ', '.join(sorted(_loaded_tool_obligation))
+                    working_messages.append({'role': 'assistant', 'content': cleaned_content or ''})
+                    working_messages.append({
+                        'role': 'user',
+                        'content': (
+                            f"The requested tools are now available in this internal model iteration: {loaded_names}. "
+                            "Continue the current task now; do not wait for another user message."
+                        ),
+                    })
+                    _loaded_tool_obligation = frozenset()
+                    continue
                 exposed_names = {
                     tool.get('function', {}).get('name', '') for tool in effective_tools
                 }
@@ -5984,11 +6492,7 @@ class AIClient:
                     continue
                 
                 # 计算 cache 命中率
-                prompt_total = total_usage['cache_hit_tokens'] + total_usage['cache_miss_tokens']
-                if prompt_total > 0:
-                    total_usage['cache_hit_rate'] = total_usage['cache_hit_tokens'] / prompt_total
-                else:
-                    total_usage['cache_hit_rate'] = 0
+                total_usage['cache_hit_rate'] = self._compute_cache_hit_rate(total_usage)
                 return {
                     'ok': True,
                     'content': full_content,
@@ -6270,11 +6774,7 @@ class AIClient:
         if on_content:
             on_content(_notice)
         # 计算 cache 命中率
-        prompt_total = total_usage['cache_hit_tokens'] + total_usage['cache_miss_tokens']
-        if prompt_total > 0:
-            total_usage['cache_hit_rate'] = total_usage['cache_hit_tokens'] / prompt_total
-        else:
-            total_usage['cache_hit_rate'] = 0
+        total_usage['cache_hit_rate'] = self._compute_cache_hit_rate(total_usage)
         
         _result = {
             'ok': True,

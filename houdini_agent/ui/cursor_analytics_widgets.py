@@ -572,6 +572,7 @@ class TokenAnalyticsPanel(QtWidgets.QDialog):
             model = model[:10] + '..'
         inp = rec.get('input_tokens', 0)
         c_hit = rec.get('cache_hit', 0)
+        c_write = rec.get('cache_write', 0)
         c_miss = rec.get('cache_miss', 0)
         out = rec.get('output_tokens', 0)
         reasoning = rec.get('reasoning_tokens', 0)
@@ -590,6 +591,7 @@ class TokenAnalyticsPanel(QtWidgets.QDialog):
                     cache_hit=c_hit,
                     cache_miss=c_miss,
                     reasoning_tokens=reasoning,
+                    cache_write=c_write,
                 )
             except Exception:
                 row_cost = 0.0

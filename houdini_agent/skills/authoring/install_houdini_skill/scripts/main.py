@@ -4,10 +4,10 @@
 import ast
 import json
 import os
-import shutil
+import tempfile
 from pathlib import Path
 
-from houdini_agent.skills._contract import validate_metadata
+from houdini_agent.skills._contract import validate_metadata, validate_static_run_signature
 
 
 
@@ -117,11 +117,12 @@ def _validate_bundle(skill_files):
     except SyntaxError as exc:
         return None, f"Skill entrypoint has invalid Python syntax: line {exc.lineno}: {exc.msg}"
     run_node = next(
-        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run"),
+        (node for node in reversed(tree.body) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"),
         None,
     )
-    if run_node is None:
-        return None, "Skill entrypoint must define a synchronous run() function."
+    signature_error = validate_static_run_signature(metadata, run_node)
+    if signature_error:
+        return None, signature_error
     lowered = source.lower()
     if '"status": "draft"' in lowered or "'status': 'draft'" in lowered:
         return None, "Draft placeholder source cannot be installed."
@@ -156,9 +157,8 @@ def _builtin_skill_exists(name):
 
 
 def _write_atomic(target, skill_files):
-    partial = target.with_name(target.name + ".partial")
-    try:
-        partial.mkdir()
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=str(target.parent)) as staging:
+        partial = Path(staging)
         for relative_path, source in skill_files.items():
             destination = partial / Path(relative_path)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -166,9 +166,7 @@ def _write_atomic(target, skill_files):
                 stream.write(source)
                 stream.flush()
                 os.fsync(stream.fileno())
-        os.replace(str(partial), str(target))
-    finally:
-        shutil.rmtree(str(partial), ignore_errors=True)
+        partial.rename(target)
 
 
 def _activate(name):
@@ -237,6 +235,7 @@ def run(skill_source="", skill_files=None, mode="preview", action=None, skill_na
         "source_bytes": sum(len(value.encode("utf-8")) for value in skill_files.values()),
         "checks": {
             "syntax_valid": True,
+            "signature_valid": True,
             "metadata_valid": True,
             "target_within_user_dir": True,
             "name_available": True,
@@ -253,10 +252,6 @@ def run(skill_source="", skill_files=None, mode="preview", action=None, skill_na
     try:
         _write_atomic(target, skill_files)
     except Exception as exc:
-        try:
-            shutil.rmtree(str(target))
-        except OSError:
-            pass
         return _error(f"Skill installation failed: {exc}", action)
 
     result["installed"] = True

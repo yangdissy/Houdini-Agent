@@ -53,8 +53,8 @@ class PreferencesMixin:
         tokens = chinese_chars / 1.5 + other_chars / 4
         return int(tokens)
 
-    def _calculate_context_tokens(self) -> int:
-        """估算下一轮请求的 token 数（含当前模式的实际工具定义）。"""
+    def _calculate_heuristic_context_tokens(self) -> int:
+        """纯本地启发式估算下一轮请求的 token 数（含当前模式的实际工具定义）。"""
         has_history = has_prior_completed_turn(self._conversation_history)
         use_think = self.think_check.isChecked()
         if has_history:
@@ -97,9 +97,28 @@ class PreferencesMixin:
             tool_result_text=lambda name, content: tr('ai.tool_result', name, content),
             image_placeholder=tr('ai.image_msg'),
             summarize_tool_content=self.client._summarize_tool_content,
+            compact_old_tools=False,
         )
         total += self.token_optimizer.calculate_message_tokens(history, tools=tools)
         return total
+
+    def _calculate_context_tokens(self) -> int:
+        """优先基于最近一次 API 真实 usage 锚点 + 新增消息估算上下文占用；无锚点时回退校准估算。"""
+        anchor = getattr(self, '_ctx_anchor', None)
+        ratio = float(getattr(self, '_ctx_ratio', 1.0) or 1.0)
+        if isinstance(anchor, dict):
+            a_tokens = int(anchor.get('tokens') or 0)
+            a_hist_len = int(anchor.get('hist_len') or 0)
+            hist = self._conversation_history
+            if a_tokens > 0 and len(hist) >= a_hist_len:
+                extra = hist[a_hist_len:]
+                add_tokens = 0
+                if extra:
+                    raw_add = self.token_optimizer.calculate_message_tokens(extra)
+                    add_tokens = int(round(raw_add * ratio))
+                return max(0, a_tokens + add_tokens)
+        heuristic = self._calculate_heuristic_context_tokens()
+        return max(0, int(round(heuristic * ratio)))
 
     def _save_model_preference(self):
         """保存模型选择偏好"""
@@ -168,6 +187,8 @@ class PreferencesMixin:
 
     def _get_current_context_limit(self) -> int:
         """获取当前模型的上下文限制"""
+        if self._current_provider() == 'of3d':
+            return 500_000
         model = self.model_combo.currentText()
         return self._model_context_limits.get(model, 64000)
 
@@ -196,7 +217,9 @@ class PreferencesMixin:
         else:
             ctx_state = "critical"
 
-        self.context_label.setText(f"{percent:.1f}% {used_str}/{limit_str}{optimize_indicator}")
+        self.context_label.setText(
+            tr('stats.context', f"{percent:.1f}%", used_str, limit_str) + optimize_indicator
+        )
         self.context_label.setProperty("state", ctx_state)
         self.context_label.style().unpolish(self.context_label)
         self.context_label.style().polish(self.context_label)
@@ -227,7 +250,9 @@ class PreferencesMixin:
         else:
             cost_display = ""
 
-        button_text = f"{tok_display} | {cost_display}" if cost_display else tok_display
+        button_text = tr('stats.tokens', tok_display)
+        if cost_display:
+            button_text += f" | {cost_display}"
         cache = self.__dict__.setdefault('_token_stats_display_cache', {})
         if cache.get('text') != button_text:
             self.token_stats_btn.setText(button_text)
@@ -280,6 +305,7 @@ class PreferencesMixin:
             'reasoning_tokens': 0,
             'cache_read': 0,
             'cache_write': 0,
+            'cache_miss': 0,
             'total_tokens': 0,
             'requests': 0,
             'estimated_cost': 0.0,
@@ -329,6 +355,7 @@ class PreferencesMixin:
         self._load_model_preference()
         self._update_key_status()
         self._on_provider_changed_custom_visibility()
+        self._refresh_stale_model_catalog(provider)
 
     def _on_optimize_menu(self):
         """显示 Token 优化菜单"""

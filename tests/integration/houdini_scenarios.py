@@ -120,6 +120,50 @@ def update_mode_restore(test_root):
     return {"default_manual": True, "explicit_auto": True}
 
 
+def iterative_scene_edits(test_root):
+    client, executor = _runtime()
+    project = hou.node('/obj').createNode('geo', 'iterative_edits')
+    box = project.createNode('box')
+    output = project.createNode('null', 'OUT')
+    output.setInput(0, box)
+    output.setDisplayFlag(True)
+    box.addSpareParmTuple(hou.RampParmTemplate('profile', 'Profile', hou.rampParmType.Float))
+    ramp = box.parm('profile')
+    ramp.set(hou.Ramp((hou.rampBasis.Linear,) * 2, (0.0, 1.0), (0.0, 1.0)))
+    hou.setUpdateMode(hou.updateMode.Manual)
+    original_frame = hou.frame()
+
+    def apply(tool, **args):
+        result = _run(executor, client, tool, dict(args, node_path=box.path()))
+        assert result.get('success'), result
+        assert hou.updateModeSetting() == hou.updateMode.Manual
+        assert hou.frame() == original_frame and output.input(0) == box and output.isDisplayFlagSet()
+        return result
+
+    apply('set_node_parameter', param_name='scale', value=2.0)
+    assert box.parm('scale').eval() == 2.0
+    validation = apply('temporary_auto_validate_geometry')
+    assert validation['health'] == 'healthy' and validation['restore_succeeded']
+
+    for value in (0.5, 0.75):
+        apply('set_node_parameter', param_name='profile2value', value=value)
+        assert ramp.eval().values() == (0.0, value)
+        inspection = apply('inspect_node')['data']
+        assert inspection['parameters']['profile2value']['value'] == value
+
+    box.parm('scale').setExpression('unknown_function()', hou.exprLanguage.Hscript)
+    try:
+        assert box.parm('scale').eval() != 3.0
+    except hou.Error:
+        pass
+    apply('set_parameter_expression', param_name='scale', expression='1 + 2')
+    assert box.parm('scale').eval() == 3.0
+    validation = apply('temporary_auto_validate_geometry')
+    assert validation['health'] == 'healthy' and not box.errors()
+    return {'target': box.path(), 'frame': original_frame, 'ramp_iterations': 2,
+            'manual_restored': True, 'expression_repaired': True}
+
+
 def hip_save_reload(test_root):
     client, executor = _runtime()
     project = hou.node("/obj").createNode("geo", "isolated_saved_geo")
@@ -228,6 +272,7 @@ def package_hda_isolation(test_root):
 
 
 SCENARIOS = {
+    "iterative_scene_edits": iterative_scene_edits,
     "mutation_undo": mutation_undo,
     "update_mode_restore": update_mode_restore,
     "hip_save_reload": hip_save_reload,

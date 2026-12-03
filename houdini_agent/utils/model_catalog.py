@@ -44,7 +44,11 @@ PROVIDER_SOURCES: Dict[str, ProviderSource] = {
         ("deepseek-ai/DeepSeek-V4.1-Flash", "zai-org/GLM-5.3"),
     ),
     "of3d": ProviderSource(
-        "of3d", "OF3D", ("gpt-5.6", "chatgpt-4o-latest"),
+        "of3d", "OF3D", (
+            "gpt-5.6", "gpt-5.6-luna", "gpt-5.6-sol",
+            "gpt-5.6-terra", "gpt-6-luna", "gpt-6-sol",
+            "gpt-6.1-sol", "gpt-6.2-sol",
+        ),
     ),
     "custom": ProviderSource("custom", "Custom", ()),
 }
@@ -104,8 +108,14 @@ class ModelCatalog:
     def models(self, provider_id: str, custom_models: Iterable[str] = ()) -> List[str]:
         if provider_id == "custom":
             return self._clean(custom_models)
-        cached = self._cache_entry(provider_id, require_fresh=True)
+        source = PROVIDER_SOURCES.get(provider_id)
+        if not source or not source.models_url:
+            return self.static_models(provider_id)
+        cached = self._cache_entry(provider_id, require_fresh=False)
         return list(cached["models"]) if cached else self.static_models(provider_id)
+
+    def is_fresh(self, provider_id: str) -> bool:
+        return self._cache_entry(provider_id, require_fresh=True) is not None
 
     def can_refresh(self, provider_id: str, api_key: str = "") -> bool:
         source = PROVIDER_SOURCES.get(provider_id)

@@ -61,6 +61,10 @@ class ProviderNormalizationTest(unittest.TestCase):
              {"temperature": 0.17, "thinking": {"type": "enabled"}, "tool_stream": True}),
             ("of3d", "gpt-5.6", 0.17, None, True, True,
              {"temperature": 1, "reasoning_effort": "none"}),
+            ("of3d", "gpt-6-sol", 0.17, None, True, True,
+             {"temperature": 0.17, "reasoning_effort": "none"}),
+            ("of3d", "gpt-6-sol", 0.17, None, True, False,
+             {"temperature": 0.17}),
             ("openai", "gpt-5.6-terra", 0.17, None, True, True,
              {"temperature": 1, "reasoning_effort": "none"}),
             ("of3d", "gpt-5.6", 0.17, None, True, False,
@@ -76,6 +80,14 @@ class ProviderNormalizationTest(unittest.TestCase):
                     normalize_openai_parameters(provider, model, temperature, max_tokens, thinking, tools),
                     expected,
                 )
+
+    def test_of3d_gpt_61_tool_requests_do_not_use_unsupported_none_effort(self):
+        for model in ("gpt-6.1-sol", "gpt-6.1-terra"):
+            with self.subTest(model=model):
+                parameters = normalize_openai_parameters(
+                    "of3d", model, 0.17, None, True, True,
+                )
+                self.assertNotEqual(parameters.get("reasoning_effort"), "none")
 
 
 if __name__ == "__main__":

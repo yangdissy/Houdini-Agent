@@ -8,12 +8,7 @@ Header UI 构建 — 顶部设置栏（模型选择、Provider、Web/Think 开�
 
 from houdini_agent.qt_compat import QtWidgets, QtCore
 from .i18n import tr, get_language, set_language, language_changed
-from ..utils.dev_feature_toggles import (
-    DEV_FEATURE_TOGGLES,
-    is_dev_reload_enabled,
-    is_toggle_enabled,
-    set_toggle_enabled,
-)
+from ..utils.dev_feature_toggles import is_dev_reload_enabled
 from ..utils.team_memory_settings import is_team_export_enabled, set_team_export_enabled
 from ..utils.model_catalog import ModelCatalog, PROVIDER_SOURCES
 
@@ -21,7 +16,7 @@ from ..utils.model_catalog import ModelCatalog, PROVIDER_SOURCES
 class _ModelCatalogSignals(QtCore.QObject):
     """Marshal model-catalog worker results back to the Qt UI thread."""
 
-    finished = QtCore.Signal(str, object)
+    finished = QtCore.Signal()
 
 
 _MODEL_CATALOG = ModelCatalog()
@@ -75,8 +70,8 @@ class HeaderMixin:
         self.model_combo.setObjectName("modelCombo")
         # 当前 UI 启用 Provider 的唯一模型目录来源；隐藏 Provider 不在此注册表中。
         self._model_map = {
-            provider_id: list(source.static_models)
-            for provider_id, source in PROVIDER_SOURCES.items()
+            provider_id: _MODEL_CATALOG.models(provider_id)
+            for provider_id in PROVIDER_SOURCES
         }
         # Custom provider 的运行时配置（从持久化配置加载）
         self._custom_provider_config = {
@@ -189,17 +184,24 @@ class HeaderMixin:
             'kimi-for-coding':                    {'supports_prompt_caching': True, 'supports_vision': False},
             'kimi-for-coding-highspeed':          {'supports_prompt_caching': True, 'supports_vision': False},
             # OF3D
-            'chatgpt-4o-latest':                  {'supports_prompt_caching': False, 'supports_vision': True},
             'gpt-5.6':                            {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-5.6-luna':                       {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-5.6-sol':                        {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-5.6-terra':                      {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-6-luna':                         {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-6-sol':                          {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-6.1-sol':                        {'supports_prompt_caching': False, 'supports_vision': True},
+            'gpt-6.2-sol':                        {'supports_prompt_caching': False, 'supports_vision': True},
             # SiliconFlow
             'deepseek-ai/DeepSeek-V4.1-Flash':  {'supports_prompt_caching': False, 'supports_vision': True},
             'zai-org/GLM-5.3':                  {'supports_prompt_caching': False, 'supports_vision': False},
         }
         self._refresh_models('deepseek')
         self.model_combo.setMinimumWidth(100)
-        self.model_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.model_combo.setMaximumWidth(220)
+        self.model_combo.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
         self.model_combo.setEditable(False)  # 默认不可编辑，Custom 时切换为可编辑
-        row.addWidget(self.model_combo, 1)
+        row.addWidget(self.model_combo)
 
         self.btn_refresh_models = QtWidgets.QPushButton("↻")
         self.btn_refresh_models.setObjectName("btnRefreshModels")
@@ -220,6 +222,7 @@ class HeaderMixin:
         from houdini_agent.qt_compat import QtCore as _qc
         self.key_status.setTextInteractionFlags(_qc.Qt.NoTextInteraction)
         row.addWidget(self.key_status)
+        row.addStretch(1)
 
         # 当前用户
         self.user_label = QtWidgets.QLabel()
@@ -297,21 +300,17 @@ class HeaderMixin:
             menu.addAction(tr('header.menu.api_key'), self.btn_key.click)
         menu.addAction(tr('header.menu.cache'), self.btn_cache.click)
         menu.addAction(tr('header.menu.optimize'), self.btn_optimize.click)
-        export_training_action = menu.addAction(tr('train.menu_label'))
-        export_training_action.setEnabled(False)
+        menu.addAction(tr('correction.menu_label'), self._slash_diagnostics)
         menu.addSeparator()
-        update_action = menu.addAction(tr('header.menu.update'))
-        update_action.setEnabled(False)
         menu.addAction(tr('header.menu.font'), self.btn_font_scale.click)
         menu.addSeparator()
         menu.addAction(tr('rules.menu_label'), self._open_rules_editor)
         menu.addAction(tr('plugin.menu_label'), self._open_plugin_manager)
-        if hasattr(self, "_request_user_switch"):
-            menu.addAction(tr('header.menu.switch_user'), self._request_user_switch)
         menu.addSeparator()
         self._add_team_memory_sharing_action(menu)
+        menu.addAction('我的反馈', lambda: self._show_reply_feedback(False))
         if is_dev_reload_enabled():
-            self._add_dev_feature_toggle_menu(menu)
+            menu.addAction('组员反馈收件箱', lambda: self._show_reply_feedback(True))
             menu.addAction(tr('header.menu.rebuild_team_memory'), self._rebuild_team_memory_from_menu)
             menu.addSeparator()
         
@@ -332,41 +331,9 @@ class HeaderMixin:
             QtCore.QPoint(0, self.btn_overflow.height())
         ))
 
-    def _add_dev_feature_toggle_menu(self, menu):
-        dev_menu = menu.addMenu("Dev Feature Toggles")
-        self._dev_toggle_menu_ref = dev_menu  # ★ 持久引用，排除 QAction 被提前 GC 的可能
-        self._dev_toggle_action_refs = []
-        for toggle in DEV_FEATURE_TOGGLES:
-            action = dev_menu.addAction(toggle.label)
-            self._dev_toggle_action_refs.append(action)
-            action.setCheckable(True)
-            action.setChecked(is_toggle_enabled(toggle))
-            if toggle.description:
-                try:
-                    action.setToolTip(f"{toggle.env_name}: {toggle.description}")
-                except Exception:
-                    pass
-            action.triggered.connect(
-                lambda checked=False, t=toggle: self._toggle_dev_toggle(t)
-            )
-
-    def _toggle_dev_toggle(self, toggle):
-        """不信任 Qt 传入的 checked 参数（实测在本机上连续两次点击都传入 False，
-        导致取消后无法再次打开），改为自己重新读现持久化值并取反。
-        因为整个菜单每次打开都会重建，下次打开时 checkbox 会重新从持久化值同步，
-        不依赖 Qt 自己的 checked 状态追踪也能正确工作。"""
-        self._set_dev_toggle(toggle, not is_toggle_enabled(toggle))
-
-    def _set_dev_toggle(self, toggle, enabled: bool):
-        """写入开发者功能开关；写入失败时弹窗提示。
-
-        ★ 不用 self._addStatus.emit：那是挂在"当前活跃的对话消息气泡"上的，
-        没有正在进行的 Agent 回复时会被静默丢弃（菜单动作常常在无活跃会话时触发）。
-        """
-        try:
-            set_toggle_enabled(toggle, enabled)
-        except Exception as e:
-            QtWidgets.QMessageBox.critical(self, toggle.label, f"设置保存失败，请重试: {e}")
+    def _show_reply_feedback(self, developer):
+        from .feedback_inbox import show_inbox
+        show_inbox(self, developer and is_dev_reload_enabled(), self._username)
 
     def _add_team_memory_sharing_action(self, menu):
         """常驻开关：是否把本用户的技术类长期记忆同步给团队共享库（默认开启，可随时关闭）。"""
@@ -592,6 +559,16 @@ class HeaderMixin:
         except (AttributeError, TypeError):
             return ''
 
+    def _refresh_stale_model_catalog(self, provider):
+        if (
+            not self._model_catalog_refreshing
+            and not _MODEL_CATALOG.is_fresh(provider)
+            and _MODEL_CATALOG.can_refresh(
+                provider, self._model_catalog_api_key(provider)
+            )
+        ):
+            self._refresh_model_catalog_async()
+
     def _refresh_model_catalog_async(self):
         """Refresh the selected provider off the UI thread with re-entry protection."""
         if self._model_catalog_refreshing:
@@ -606,13 +583,23 @@ class HeaderMixin:
         import threading
 
         def worker():
+            import queue as _q
             models = _MODEL_CATALOG.refresh_provider(provider, api_key)
-            self._model_catalog_signals.finished.emit(provider, models)
+            self.__dict__.setdefault('_pending_model_catalog_queue', _q.Queue()).put((provider, models))
+            self._model_catalog_signals.finished.emit()
 
         threading.Thread(target=worker, name="model-catalog-refresh", daemon=True).start()
 
-    def _on_model_catalog_finished(self, provider, models):
+    @QtCore.Slot()
+    def _on_model_catalog_finished(self, provider=None, models=None):
         """Apply a non-empty result only if it still belongs to the selected provider."""
+        if provider is None and models is None:
+            pending_q = getattr(self, '_pending_model_catalog_queue', None)
+            if pending_q is not None:
+                try:
+                    provider, models = pending_q.get_nowait()
+                except Exception:
+                    provider, models = None, None
         self._model_catalog_refreshing = False
         if provider == self._current_provider() and models:
             selected = self.model_combo.currentText()

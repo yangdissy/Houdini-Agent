@@ -101,7 +101,6 @@ from ..core.harness_engine import (
     HarnessRuntimeState,
     HarnessToolPolicyEngine,
     build_tool_retry_key,
-    is_harness_v2_enabled,
     sanitize_tool_result,
 )
 
@@ -140,19 +139,19 @@ class AITab(
 ):
     """AI 助手 - 极简侧边栏风格（Mixin 架构）"""
     
-    # 信号（用于线程安全的 UI 更新）
+    # 信号（用于线程安全的 UI 更新；跨线程仅使用无参/标量信号，避免 PySide6 编组 dict/list 触发段错误）
     _appendContent = QtCore.Signal(str)
     _addStatus = QtCore.Signal(str)
     _updateThinkingTime = QtCore.Signal()
-    _agentDone = QtCore.Signal(dict)
+    _agentDone = QtCore.Signal()
     _agentError = QtCore.Signal(str)
     _agentStopped = QtCore.Signal()
     _updateTodo = QtCore.Signal(str, str, str)  # (todo_id, text, status)
-    _addNodeOperation = QtCore.Signal(str, object)  # (name, result_dict) ★ 直接传 dict，避免 JSON 序列化/反序列化开销
+    _addNodeOperation = QtCore.Signal()  # 参数通过 _pending_node_op_queue 传递
     _addPythonShell = QtCore.Signal(str, str)  # (code, result_json)
     _addSystemShell = QtCore.Signal(str, str)  # (command, result_json)
-    _executeToolRequest = QtCore.Signal(str, dict)  # 工具执行请求信号（线程安全）
-    _executeToolBatchRequest = QtCore.Signal(list)   # 批量工具执行请求：[(tool_name, kwargs), ...]
+    _executeToolRequest = QtCore.Signal()  # 参数通过 _pending_tool_request_queue 传递（线程安全）
+    _executeToolBatchRequest = QtCore.Signal()   # 参数通过 _pending_tool_batch_queue 传递
     _addThinking = QtCore.Signal(str)  # 思考内容更新信号（线程安全）
     _finalizeThinkingSignal = QtCore.Signal()  # 结束思考区块（线程安全）
     _resumeThinkingSignal = QtCore.Signal()    # 恢复思考区块（线程安全）
@@ -166,14 +165,15 @@ class AITab(
     _showPlanning = QtCore.Signal(str)              # 显示 "Planning..." 进度 (progress_text)
     _createStreamingPlan = QtCore.Signal()           # 创建流式 Plan 预览卡片
     _updateStreamingPlan = QtCore.Signal(str)        # 更新流式 Plan 预览卡片内容 (accumulated_json)
-    _renderPlanViewer = QtCore.Signal(dict)          # Plan 模式：在主线程渲染 PlanViewer 卡片
+    _renderPlanViewer = QtCore.Signal()              # Plan 模式：参数通过 _pending_plan_viewer_queue 传递
     _updatePlanStep = QtCore.Signal(str, str, str)   # Plan 模式：更新步骤状态 (step_id, status, result_summary)
-    _askQuestionRequest = QtCore.Signal(dict)
+    _askQuestionRequest = QtCore.Signal()            # 参数通过 _pending_ask_question_queue 传递
     _finishAskQuestionRequest = QtCore.Signal(str, str)
-    _episodicRecorded = QtCore.Signal(str)            # 任务反思完成：写入 episodic 记忆 (episodic_id)
+    _episodicRecorded = QtCore.Signal(str, str)
     _teamMemoryNoticeRequired = QtCore.Signal()
     _memoryMigrationRequired = QtCore.Signal()
     _memoryMigrationFinished = QtCore.Signal(bool, str)
+    _promptCatalogReady = QtCore.Signal()
 
     def __init__(self, parent=None, workspace_dir: Optional[Path] = None, username: Optional[str] = None):
         super().__init__(parent)
@@ -294,7 +294,6 @@ class AITab(
         self._tool_lock = threading.Lock()  # 确保一次只有一个工具调用
         self._main_thread_busy = False  # ★ 主线程忙标记（防止超时后堆积信号死锁）
         self._houdini_main_thread_executor = None
-        self._harness_v2_enabled = is_harness_v2_enabled(default=True)
         self._harness_state = HarnessRuntimeState(session_id=self._session_id)
         from ..utils.tool_registry import get_tool_registry
         self._tool_policy_engine = HarnessToolPolicyEngine(
@@ -316,11 +315,22 @@ class AITab(
         self._addNodeOperation.connect(self._on_add_node_operation)
         self._addPythonShell.connect(self._on_add_python_shell)
         self._addSystemShell.connect(self._on_add_system_shell)
+        self._pending_tool_request_queue = queue.Queue()
+        self._pending_tool_batch_queue = queue.Queue()
         self._executeToolRequest.connect(self._on_execute_tool_main_thread, QtCore.Qt.BlockingQueuedConnection)
         self._executeToolBatchRequest.connect(self._on_execute_tool_batch_main_thread, QtCore.Qt.BlockingQueuedConnection)
+
+        def _emit_tool_request(tool_name: str, request_kwargs: dict):
+            self._pending_tool_request_queue.put((tool_name, request_kwargs))
+            self._executeToolRequest.emit()
+
+        def _emit_batch_request(request_batch: list):
+            self._pending_tool_batch_queue.put(request_batch)
+            self._executeToolBatchRequest.emit()
+
         self._houdini_main_thread_executor = HoudiniMainThreadExecutor(
-            emit_tool_request=self._executeToolRequest.emit,
-            emit_batch_request=self._executeToolBatchRequest.emit,
+            emit_tool_request=_emit_tool_request,
+            emit_batch_request=_emit_batch_request,
             result_queue=self._tool_result_queue,
             main_timeout=self._TOOL_MAIN_THREAD_TIMEOUT,
             batch_timeout=60.0,
@@ -351,6 +361,7 @@ class AITab(
         self._teamMemoryNoticeRequired.connect(self._on_team_memory_notice_required, QtCore.Qt.QueuedConnection)
         self._memoryMigrationRequired.connect(self._on_memory_migration_required, QtCore.Qt.QueuedConnection)
         self._memoryMigrationFinished.connect(self._on_memory_migration_finished, QtCore.Qt.QueuedConnection)
+        self._promptCatalogReady.connect(self._rebuild_system_prompts, QtCore.Qt.QueuedConnection)
         self._init_memory_system()
 
         # ── 流式 VEX 预览状态 ──

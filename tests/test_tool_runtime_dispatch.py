@@ -168,3 +168,25 @@ def test_run_skill_rebinds_mcp_user_before_execution():
 
     set_current_user.assert_called_once_with("artist_one")
     assert result["success"] is True
+
+
+def test_run_skill_invalid_parameter_reports_contract():
+    client = HoudiniMCP()
+    skill = {
+        "name": "get_node_card",
+        "parameters": {"node_type": {"type": "string", "required": True},
+                       "context": {"type": "string", "required": True}},
+    }
+    with mock.patch("houdini_agent.utils.mcp.client._run_skill", return_value={
+        "error": "未知 Skill 参数: node_path",
+        "error_kind": "params_invalid", "error_code": "unknown_parameter",
+        "parameter": "node_path",
+    }), mock.patch("houdini_agent.utils.mcp.client._list_skills", return_value=[skill]):
+        result = client._tool_run_skill({
+            "skill_name": "get_node_card", "params": {"node_path": "/obj/geo1"},
+        })
+
+    assert result["error_code"] == "unknown_parameter"
+    assert result["parameter"] == "node_path"
+    assert "node_type" in result["error"]
+    assert "context" in result["error"]

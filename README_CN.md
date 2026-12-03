@@ -219,4 +219,4 @@ KazamaSuichiku（上游）· fork 适配由 yangdi 完成
 
 ## 许可证
 
-MIT
+Houdini-Agent 自有代码采用 [GNU 通用公共许可证](LICENSE) 第 3 版，或由你选择的任何后续版本（`GPL-3.0-or-later`）。第三方组件保留各自的许可证。此前已按 MIT 分发的副本仍可依原许可使用。

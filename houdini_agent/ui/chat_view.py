@@ -8,7 +8,12 @@ Chat View — 对话显示和滚动逻辑
 - Toast 消息显示
 """
 
+from datetime import datetime, timezone
+from uuid import uuid4
+from weakref import WeakValueDictionary
+
 from houdini_agent.qt_compat import QtWidgets, QtCore, QtGui
+from houdini_agent.utils import reply_feedback as feedback
 from .cursor_chat_widgets import (
     AIResponse,
     ClickableImageLabel,
@@ -23,6 +28,7 @@ class ChatViewMixin:
     def _add_user_message(self, text: str, images: list = None):
         """添加用户消息（可含图片缩略图，点击可放大）"""
         msg = UserMessage(text, self.chat_container)
+        self.chat_container._feedback_request = text
         # 如果有图片，在消息下方添加可点击的缩略图
         if images:
             img_row = QtWidgets.QHBoxLayout()
@@ -51,6 +57,18 @@ class ChatViewMixin:
         )
         response.createWrangleRequested.connect(self._on_create_wrangle)
         response.nodePathClicked.connect(self._navigate_to_node)
+        if not hasattr(self, '_feedback_responses'):
+            self._feedback_responses = WeakValueDictionary()
+        response._feedback_token = uuid4().hex
+        self._feedback_responses[response._feedback_token] = response
+        response._feedback_origin = (getattr(self, '_username', ''), self._session_id,
+                                     getattr(self.chat_container, '_feedback_request', ''))
+        response.feedbackReady.connect(lambda resp=response: self._prepare_feedback(resp))
+        if not hasattr(self, '_feedback_sync_timer'):
+            self._feedback_sync_timer = QtCore.QTimer(self)
+            self._feedback_sync_timer.timeout.connect(feedback.sync_background)
+            self._feedback_sync_timer.start(60000)
+            feedback.sync_background()
         response.feedbackGiven.connect(
             lambda positive, resp=response: self._on_user_feedback(resp, positive)
         )
@@ -115,9 +133,9 @@ class ChatViewMixin:
 
     # ---------- 用户反馈（👍/👎）----------
 
-    def _on_episodic_recorded(self, episodic_id: str):
+    def _on_episodic_recorded(self, episodic_id: str, response_token: str):
         """主线程：任务反思完成，把 episodic_id 绑到当前 AI 回复块上。"""
-        resp = getattr(self, '_current_response', None)
+        resp = getattr(self, '_feedback_responses', {}).get(response_token)
         if resp is None:
             return
         try:
@@ -130,9 +148,54 @@ class ChatViewMixin:
         except RuntimeError:
             pass
 
-    def _on_user_feedback(self, resp, positive: bool):
+    def _prepare_feedback(self, resp):
+        if hasattr(resp, '_feedback_id'):
+            return
+        origin = resp._feedback_origin
+        answer = resp._clean_content(resp._content)
+        layout = resp.parentWidget().layout()
+        preceding = [layout.itemAt(index).widget() for index in range(layout.indexOf(resp))]
+        occurrence = sum(isinstance(other, AIResponse) and getattr(other, '_feedback_origin', None) == origin
+                         and other._clean_content(other._content) == answer for other in preceding)
+        resp._feedback_id = feedback.reply_key(*origin, answer, occurrence)
+        try:
+            previous = feedback.last_vote(resp._feedback_id, feedback.local_outbox())
+        except (OSError, ValueError) as exc:
+            resp.show_warning(f'无法读取反馈：{exc}')
+            return
+        resp._feedback_saved = previous
+        resp._set_feedback_state(previous.get('positive'))
+        if previous.get('positive') is False:
+            resp._feedback_reason.setCurrentText(previous.get('reason') or '原因（可选）')
+            resp._feedback_note.setText(previous.get('note') or '')
+
+    def _on_user_feedback(self, resp, positive):
         """主线程：用户在某条 AI 回复上点了 👍/👎。"""
         if resp is None:
+            return
+        self._prepare_feedback(resp)
+        previous = getattr(resp, '_feedback_saved', {})
+        username, session, request = resp._feedback_origin
+        reason = resp._feedback_reason.currentText() if positive is False and resp._feedback_reason.currentIndex() > 0 else ''
+        note = resp._feedback_note.text().strip() if positive is False else ''
+        try:
+            record = dict(reply_id=resp._feedback_id, revision=(previous.get('revision') or 0) + 1,
+                          positive=positive, reason=reason, note=note, username=username, session=session,
+                          updated=datetime.now(timezone.utc).isoformat(), request=request,
+                          answer=resp._clean_content(resp._content), calls=list(resp._feedback_calls),
+                          version=feedback.app_version())
+            feedback.enqueue(record, feedback.local_outbox())
+        except (OSError, ValueError) as exc:
+            resp._set_feedback_state(previous.get('positive'))
+            resp.show_warning(f'反馈未保存：{exc}')
+            return
+        resp._feedback_saved = record
+        feedback.sync_background()
+        self._show_toast('反馈已在本机保存，将自动同步' if positive is not None else '反馈已撤回，将自动同步', 1500)
+        if positive is None:
+            resp._pending_feedback = None
+            return
+        if previous.get('positive') is positive:
             return
         episodic_id = getattr(resp, '_episodic_id', None)
         if episodic_id is None:
@@ -160,7 +223,5 @@ class ChatViewMixin:
                 if growth_result.get('error'):
                     print(f"[Feedback] 同步成长指标失败: {growth_result['error']}")
                     return
-            kind = "👍" if positive else "👎"
-            self._show_toast(f"{kind} 已记录", 1500)
         except Exception as e:
             print(f"[Feedback] 应用反馈异常: {e}")

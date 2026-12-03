@@ -60,7 +60,7 @@ class PlanQuestionTest(unittest.TestCase):
         tab._finishAskQuestionRequest = mock.Mock()
         tab._askQuestionRequest = mock.Mock()
         if outcome is not None:
-            tab._askQuestionRequest.emit.side_effect = lambda request: request["queue"].put(outcome)
+            tab._askQuestionRequest.emit.side_effect = lambda: tab._plan_question_request["queue"].put(outcome)
         return tab
 
     def questions(self):
@@ -137,9 +137,9 @@ class PlanQuestionTest(unittest.TestCase):
         card = mock.Mock()
         with mock.patch("houdini_agent.core.plan_mixin.AskQuestionCard", return_value=card):
             original_emit = tab._askQuestionRequest.emit.side_effect
-            def render_and_skip(request):
-                tab._on_render_ask_question(request)
-                original_emit(request)
+            def render_and_skip():
+                tab._on_render_ask_question()
+                original_emit()
             tab._askQuestionRequest.emit.side_effect = render_and_skip
             tab._handle_ask_question({"questions": self.questions()})
         old_queue = tab._ask_question_result_queue
@@ -174,7 +174,7 @@ class PlanQuestionTest(unittest.TestCase):
 
     def test_session_switch_cancels_the_wait(self):
         tab = self.make_tab()
-        tab._askQuestionRequest.emit.side_effect = lambda request: setattr(tab, "_session_id", "other")
+        tab._askQuestionRequest.emit.side_effect = lambda *args: setattr(tab, "_session_id", "other")
         result = tab._handle_ask_question({"questions": self.questions()})
         self.assertEqual(result["status"], "cancelled")
         self.assertFalse(result["success"])
@@ -613,7 +613,8 @@ class PlanLifecycleTest(unittest.TestCase):
             tab._session_id = "other"
             tab._restore_plan_projection()
 
-            render_signal.emit.assert_called_once_with(other_plan)
+            render_signal.emit.assert_called_once_with()
+            self.assertEqual(tab._pending_plan_viewer_queue.get_nowait(), other_plan)
 
 
 if __name__ == "__main__":

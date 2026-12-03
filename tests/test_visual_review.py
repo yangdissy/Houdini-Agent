@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import base64
 import unittest
 import sys
 import tempfile
@@ -10,6 +11,7 @@ for name in ("requests", "trafilatura"):
     if name not in sys.modules:
         sys.modules[name] = mock.MagicMock(name=name)
 
+from houdini_agent.core.agent_request_assembly import finalize_tools
 from houdini_agent.utils.ai_client import HOUDINI_TOOLS
 from houdini_agent.utils.mcp import client as mcp_client
 from houdini_agent.utils.mcp.client import HoudiniMCP, compare_capture_fingerprints
@@ -227,6 +229,77 @@ class VisualReviewContractTest(unittest.TestCase):
         viewport.frameBoundingBox.assert_called_once_with(bbox)
         viewport.setDefaultCamera.assert_called_once_with(camera_state)
 
+        with mock.patch.object(mcp_client, "hou", hou):
+            args = {"review_type": "geometry", "target_path": "/obj/geo1/OUT"}
+            viewport.draw.side_effect = [RuntimeError("frame draw"), None]
+            client._tool_capture_viewport.reset_mock()
+            failed = client._tool_visual_review(args)
+            self.assertEqual(failed["failure_stage"], "frame")
+            self.assertTrue(failed["restore_succeeded"])
+            client._tool_capture_viewport.assert_not_called()
+            viewport.draw.side_effect = None
+            viewport.setDefaultCamera.side_effect = RuntimeError("restore camera")
+            failed = client._tool_visual_review(args)
+            self.assertFalse(failed["success"])
+            self.assertTrue(failed["capture_succeeded"])
+            self.assertFalse(failed["restore_succeeded"])
+            self.assertIn("restore camera", failed["error"])
+
+    def test_camera_view_keeps_default_framing_and_marks_visibility_unknown(self):
+        client = object.__new__(HoudiniMCP)
+        node = mock.Mock()
+        node.needsToCook.return_value = False
+        client._resolve_geometry_node = mock.Mock(return_value=(node, None))
+        client._tool_capture_viewport = mock.Mock(return_value={
+            "success": True, "result": "captured", "_viewport_image": "encoded",
+        })
+        viewport = mock.Mock()
+        viewport.camera.return_value = mock.Mock()
+        viewer = mock.Mock()
+        viewer.curViewport.return_value = viewport
+        hou = mock.Mock()
+        hou.ui.curDesktop.return_value.paneTabOfType.return_value = viewer
+        hou.updateModeSetting.return_value = "AutoUpdate"
+        hou.updateMode.Manual = "Manual"
+
+        with mock.patch.object(mcp_client, "hou", hou):
+            result = client._tool_visual_review({
+                "review_type": "geometry", "target_path": "/obj/geo1/OUT",
+            })
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["framing"], "current")
+        self.assertEqual(result["capture_preparation"]["target_visibility"], "unknown")
+        self.assertEqual(result["visual_status"], "pending_model_review")
+        self.assertIn("unable_to_assess", result["_image_prompt"])
+        viewport.frameBoundingBox.assert_not_called()
+        viewport.frameAll.assert_not_called()
+        client._tool_capture_viewport.assert_called_once()
+
+    def test_camera_view_rejects_explicit_target_framing(self):
+        client = object.__new__(HoudiniMCP)
+        node = mock.Mock()
+        node.needsToCook.return_value = False
+        client._resolve_geometry_node = mock.Mock(return_value=(node, None))
+        client._tool_capture_viewport = mock.Mock()
+        viewport = mock.Mock()
+        viewport.camera.return_value = mock.Mock()
+        hou = mock.Mock()
+        hou.ui.curDesktop.return_value.paneTabOfType.return_value.curViewport.return_value = viewport
+        hou.updateModeSetting.return_value = "AutoUpdate"
+        hou.updateMode.Manual = "Manual"
+
+        with mock.patch.object(mcp_client, "hou", hou):
+            result = client._tool_visual_review({
+                "review_type": "geometry", "target_path": "/obj/geo1/OUT",
+                "framing": "target",
+            })
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["failure_stage"], "frame")
+        viewport.frameBoundingBox.assert_not_called()
+        client._tool_capture_viewport.assert_not_called()
+
     def test_visual_review_fails_closed_when_manual_validation_fails(self):
         client = object.__new__(HoudiniMCP)
         node = mock.Mock()
@@ -277,6 +350,124 @@ class VisualReviewContractTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["failure_stage"], "frame")
         client._tool_capture_viewport.assert_not_called()
+
+
+class CaptureNetworkTest(unittest.TestCase):
+    NODE_PATHS = ["/obj/geo1/box1", "/obj/geo1/scatter1"]
+
+    def _scene(self, images):
+        """Mock a visible network editor showing /obj/geo1; each grab yields the next image."""
+        network = mock.Mock()
+        network.path.return_value = "/obj/geo1"
+        nodes = {}
+        for path, position in zip(self.NODE_PATHS, ((0.0, 0.0), (2.0, -4.0))):
+            node = mock.Mock()
+            node.path.return_value = path
+            node.position.return_value = position
+            node.parent.return_value = network
+            nodes[path] = node
+        pixmaps = []
+        for image in images:
+            pixmap = mock.Mock()
+            pixmap.toImage.return_value = image
+            pixmap.width.return_value = 800
+            pixmap.height.return_value = 600
+            pixmap.save.side_effect = lambda path, fmt: Path(path).write_bytes(b"png-data")
+            pixmaps.append(pixmap)
+        hou = mock.Mock()
+        editor = mock.Mock()
+        editor.type.return_value = hou.paneTabType.NetworkEditor
+        editor.pwd.return_value = network
+        editor.visibleBounds.return_value = "user view"
+        hou.ui.curDesktop.return_value.paneTabs.return_value = [editor]
+        hou.node.side_effect = nodes.get
+        hou.qt.mainWindow.return_value.screen.return_value.grabWindow.side_effect = pixmaps
+        return hou, editor, network
+
+    def _capture(self, hou, args):
+        client = object.__new__(HoudiniMCP)
+        with mock.patch.object(mcp_client, "hou", hou):
+            framed = client._tool_capture_network(args)
+            if not framed.get("_capture_pending"):
+                return framed
+            return client._tool_capture_network(dict(args, _stage="grab"))
+
+    def test_first_call_only_frames_and_leaves_the_grab_to_a_second_call(self):
+        hou, editor, _ = self._scene(images=["before", "framed"])
+        client = object.__new__(HoudiniMCP)
+
+        with mock.patch.object(mcp_client, "hou", hou):
+            framed = client._tool_capture_network({"node_paths": self.NODE_PATHS})
+
+        self.assertTrue(framed["_capture_pending"])
+        self.assertNotIn("_viewport_image", framed)
+        editor.setVisibleBounds.assert_called_once_with(hou.BoundingRect.return_value)
+        self.assertEqual(hou.qt.mainWindow.return_value.screen.return_value.grabWindow.call_count, 1)
+
+    def test_frames_requested_nodes_and_restores_the_user_view(self):
+        hou, editor, _ = self._scene(images=["before", "framed"])
+
+        result = self._capture(hou, {"node_paths": self.NODE_PATHS})
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["_viewport_image"], base64.b64encode(b"png-data").decode())
+        self.assertEqual(result["_image_media_type"], "image/png")
+        self.assertIn("/obj/geo1", result["_image_prompt"])
+        left, bottom, right, top = hou.BoundingRect.call_args.args
+        self.assertEqual((left, bottom, top), (-1.0, -5.0, 1.5))
+        self.assertAlmostEqual(right, 6.36, places=6)
+        self.assertEqual(editor.setVisibleBounds.call_args_list, [
+            mock.call(hou.BoundingRect.return_value),
+            mock.call("user view"),
+        ])
+        editor.setPwd.assert_not_called()
+
+    def test_unrefreshed_screen_fails_instead_of_returning_the_old_picture(self):
+        hou, editor, _ = self._scene(images=["same", "same"])
+
+        result = self._capture(hou, {"node_paths": self.NODE_PATHS})
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["failure_stage"], "refresh")
+        self.assertNotIn("_viewport_image", result)
+        self.assertEqual(editor.setVisibleBounds.call_args_list[-1], mock.call("user view"))
+
+    def test_capturing_another_network_switches_back_afterwards(self):
+        hou, editor, network = self._scene(images=["before", "framed"])
+        user_network = mock.Mock()
+        editor.pwd.return_value = user_network
+
+        result = self._capture(hou, {"node_paths": self.NODE_PATHS})
+
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            editor.setPwd.call_args_list, [mock.call(network), mock.call(user_network)],
+        )
+
+    def test_hidden_network_editor_is_reported(self):
+        hou, editor, _ = self._scene(images=[])
+        editor.isCurrentTab.return_value = False
+
+        result = self._capture(hou, {"node_paths": self.NODE_PATHS})
+
+        self.assertFalse(result["success"])
+        self.assertIn("网络编辑器", result["error"])
+
+    def test_registered_as_readonly_capture_hidden_from_non_vision_models(self):
+        self.assertEqual(HoudiniMCP._TOOL_DISPATCH["capture_network"], "_tool_capture_network")
+        registry = ToolRegistry()
+        registry.register_core_tools(HOUDINI_TOOLS)
+        meta = registry.get_meta("capture_network")
+
+        self.assertEqual(meta.risk_level, "low")
+        self.assertIn("readonly", meta.tags)
+        self.assertIn("ask", meta.modes)
+        self.assertFalse(meta.requires_confirmation)
+        self.assertNotIn(
+            "capture_network", registry.build_streaming_executor_profile()["dedup_tools"],
+        )
+        self.assertEqual(finalize_tools([], [meta.schema], supports_vision=False), [])
+        self.assertEqual(len(finalize_tools([], [meta.schema], supports_vision=True)), 1)
 
 
 if __name__ == "__main__":

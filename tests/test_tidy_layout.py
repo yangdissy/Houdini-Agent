@@ -42,6 +42,64 @@ class TidyLayoutTests(unittest.TestCase):
         self.assertEqual(plan["positions"]["output"], (0.0, 0.0))
         self.assertGreaterEqual(abs(plan["positions"]["source"][0]), 4.0)
 
+    def test_new_chain_is_placed_below_its_existing_upstream(self):
+        plan = plan_node_layout(
+            ["a", "b"],
+            [("a", "b", 0)],
+            {"a": (0.0, 0.0), "b": (0.0, 0.0)},
+            obstacles=[{"id": "up", "x": 20.0, "y": 10.0}],
+            external_edges=[("up", "a")],
+        )
+
+        self.assertEqual(plan["positions"]["a"], (20.0, 8.0))
+        self.assertEqual(plan["positions"]["b"], (20.0, 6.0))
+
+    def test_occupied_spot_below_upstream_moves_whole_chain_aside(self):
+        plan = plan_node_layout(
+            ["a", "b"],
+            [("a", "b", 0)],
+            {"a": (0.0, 0.0), "b": (0.0, 0.0)},
+            obstacles=[
+                {"id": "up", "x": 20.0, "y": 10.0},
+                {"id": "old_child", "x": 20.0, "y": 8.0},
+            ],
+            external_edges=[("up", "a")],
+        )
+
+        a_x, a_y = plan["positions"]["a"]
+        b_x, b_y = plan["positions"]["b"]
+        self.assertGreaterEqual(abs(a_x - 20.0), 5.5)
+        self.assertAlmostEqual(a_x, b_x, places=6)
+        self.assertEqual((a_y, b_y), (8.0, 6.0))
+
+    def test_unconnected_new_nodes_do_not_land_on_existing_nodes(self):
+        plan = plan_node_layout(
+            ["a", "b"],
+            [("a", "b", 0)],
+            {"a": (0.0, 0.0), "b": (0.0, 0.0)},
+            obstacles=[{"id": "old", "x": 0.0, "y": 1.0}],
+        )
+
+        a_x, _ = plan["positions"]["a"]
+        b_x, _ = plan["positions"]["b"]
+        self.assertGreaterEqual(abs(a_x), 5.5)
+        self.assertAlmostEqual(a_x, b_x, places=6)
+
+    def test_separate_groups_follow_their_own_upstream(self):
+        plan = plan_node_layout(
+            ["a", "b"],
+            [],
+            {"a": (0.0, 0.0), "b": (0.0, 0.0)},
+            obstacles=[
+                {"id": "up_left", "x": 0.0, "y": 10.0},
+                {"id": "up_right", "x": 40.0, "y": 10.0},
+            ],
+            external_edges=[("up_left", "a"), ("up_right", "b")],
+        )
+
+        self.assertEqual(plan["positions"]["a"], (0.0, 8.0))
+        self.assertEqual(plan["positions"]["b"], (40.0, 8.0))
+
     def test_layout_plan_reports_before_and_after_quality_metrics(self):
         plan = plan_node_layout(
             ["left", "right", "left_out", "right_out"],

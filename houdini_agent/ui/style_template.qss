@@ -114,10 +114,10 @@ QComboBox#modelCombo {
     background: rgba(45,40,32,200);
     color: #d4c5b0;
     border: 1px solid rgba(180,160,130,18);
-    border-radius: 6px;
-    padding: 2px 8px;
+    border-radius: 4px;
+    padding: 1px 8px;
     font-size: {FS_SM}px;
-    min-height: 18px;
+    min-height: 22px;
 }
 QComboBox#providerCombo::drop-down,
 QComboBox#modelCombo::drop-down {
@@ -148,7 +148,6 @@ QCheckBox#chkThink {
     font-size: {FS_XS}px;
     spacing: 0px;
     padding: 3px 10px;
-    min-height: 16px;
     border-radius: 10px;
     border: 1px solid rgba(180,160,130,10);
     background: transparent;
@@ -213,8 +212,7 @@ QCheckBox#chkConfirm::indicator:checked {
 }
 
 /* --- Key Status (compact, truncated) --- */
-QLabel#keyStatus,
-QLabel#userLabel {
+QLabel#keyStatus {
     color: #8a7e6e;
     font-size: {FS_XS}px;
     padding: 0 2px;
@@ -336,23 +334,6 @@ QPushButton#btnCustomConfig:hover {
     color: #6a9eff;
 }
 
-/* --- Refresh model catalog button --- */
-QPushButton#btnRefreshModels {
-    background: transparent;
-    color: #8a7e6e;
-    border: none;
-    border-radius: 4px;
-    font-size: {FS_SM}px;
-    padding: 0;
-}
-QPushButton#btnRefreshModels:hover {
-    background: rgba(180,160,130,8);
-    color: #b0a08c;
-}
-QPushButton#btnRefreshModels:disabled {
-    color: #5a5247;
-}
-
 /* --- Language combo (compact warm) --- */
 QComboBox#langCombo {
     background: rgba(45,40,32,180);
@@ -422,28 +403,34 @@ QTabBar#sessionTabs::tab:hover:!selected {
     border-bottom: 3px solid rgba(212,165,116,55);
 }
 
+QPushButton#btnRefreshModels,
 QPushButton#btnNewSession {
-    background: rgba(212,165,116,190);
-    color: #211b15;
-    border: 1px solid rgba(238,196,145,100);
-    border-radius: 6px;
-    font-size: {FS_XS}px;
-    font-weight: bold;
-    padding: 2px 7px;
+    background: transparent;
+    color: #c4b8a8;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    font-size: {FS_SM}px;
+    padding: 0;
 }
+QPushButton#btnRefreshModels:hover,
 QPushButton#btnNewSession:hover {
-    background: rgba(232,185,132,230);
-    color: #16110d;
-    border-color: rgba(255,220,175,160);
+    background: rgba(180,160,130,30);
+    color: #f0dfc9;
 }
+QPushButton#btnRefreshModels:focus,
+QPushButton#btnNewSession:focus {
+    border-color: #d4a574;
+}
+QPushButton#btnRefreshModels:pressed,
 QPushButton#btnNewSession:pressed {
-    background: rgba(190,140,90,230);
+    background: rgba(212,165,116,55);
 }
 
 /* Chat scroll area */
-QScrollArea#chatScrollArea {
+QScrollArea#chatScrollArea,
+QWidget#chatCanvas {
     border: none;
-    background: transparent;
+    background: #292b2e;
 }
 
 
@@ -1003,18 +990,19 @@ QPushButton#btnKeepAll:hover {
     border-color: rgba(16,185,129,120);
 }
 
-/* Toolbar controls — compact warm pills (same palette as header) */
+/* Toolbar controls — compact graphite pills */
 QPushButton#btnAttach,
 QComboBox#modeCombo,
 QPushButton#chkConfirm,
 QComboBox#readCombo,
 QLabel#modeGuardLabel,
 QPushButton#policyTimelineBtn {
-    background: rgba(45,40,32,200);
-    color: #b0a08c;
-    border: 1px solid rgba(180,160,130,18);
-    border-radius: 6px;
+    background: rgba(24,25,29,210);
+    color: #b9c0c8;
+    border: 1px solid rgba(255,255,255,18);
+    border-radius: 5px;
     font-size: {FS_XS}px;
+    font-weight: bold;
     min-height: 22px;
 }
 
@@ -1023,9 +1011,9 @@ QComboBox#modeCombo:hover,
 QPushButton#chkConfirm:hover,
 QComboBox#readCombo:hover,
 QPushButton#policyTimelineBtn:hover {
-    background: rgba(50,44,35,230);
-    border-color: rgba(212,165,116,50);
-    color: #d4c5b0;
+    background: rgba(34,36,42,230);
+    border-color: rgba(255,255,255,34);
+    color: #edf1f5;
 }
 
 QComboBox#modeCombo {
@@ -1038,11 +1026,11 @@ QComboBox#readCombo::drop-down {
 }
 QComboBox#modeCombo QAbstractItemView,
 QComboBox#readCombo QAbstractItemView {
-    background: rgba(35,30,24,248);
-    color: #d4c5b0;
-    border: 1px solid rgba(180,160,130,20);
-    selection-background-color: rgba(212,165,116,40);
-    selection-color: #f0e6d6;
+    background: rgba(22,24,28,248);
+    color: #d7dde5;
+    border: 1px solid rgba(255,255,255,24);
+    selection-background-color: rgba(212,165,116,54);
+    selection-color: #ffffff;
     font-size: {FS_XS}px;
     outline: none;
     border-radius: 6px;
@@ -1065,7 +1053,7 @@ QComboBox#modeCombo[mode="ask"]:hover {
 /* Plan = focused amber, integrated with the toolbar */
 QComboBox#modeCombo[mode="plan"] {
     background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
-        stop:0 rgba(72,50,20,238), stop:1 rgba(45,40,32,220));
+        stop:0 rgba(72,50,20,238), stop:1 rgba(30,31,35,220));
     color: #ffd27a;
     border-color: rgba(245,158,11,150);
     font-size: {FS_XS}px;
@@ -1073,13 +1061,21 @@ QComboBox#modeCombo[mode="plan"] {
 }
 QComboBox#modeCombo[mode="plan"]:hover {
     background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
-        stop:0 rgba(88,61,24,245), stop:1 rgba(50,44,35,235));
+        stop:0 rgba(88,61,24,245), stop:1 rgba(36,37,42,235));
     color: #ffe1a3;
 }
 
 QPushButton#btnAttach {
+    background: rgba(38,40,46,235);
+    color: #d5dbe2;
+    border-color: rgba(255,255,255,42);
     font-size: {FS_SM}px;
     padding: 0;
+}
+QPushButton#btnAttach:hover {
+    background: rgba(52,55,63,245);
+    color: #ffffff;
+    border-color: rgba(212,165,116,110);
 }
 QPushButton#btnAttach:pressed {
     background: rgba(63,52,38,245);
@@ -1102,6 +1098,7 @@ QPushButton#chkConfirm[confirm="off"] {
 
 QComboBox#readCombo {
     padding: 1px 18px 1px 9px;
+    color: #b8c0ca;
 }
 
 QLabel#modeGuardLabel {
@@ -1125,7 +1122,7 @@ QLabel#modeGuardLabel[risk="high"] {
 
 QPushButton#policyTimelineBtn {
     padding: 1px 10px;
-    color: #8a7e6e;
+    color: #9ea7b2;
 }
 QPushButton#policyTimelineBtn[failures="true"] {
     background: rgba(56,27,29,225);
@@ -1138,18 +1135,18 @@ QPushButton#policyTimelineBtn[failures="true"]:hover {
     border-color: rgba(239,68,68,165);
 }
 
-/* Chat input (warm glass with glow on focus) */
+/* Chat input */
 QPlainTextEdit#chatInput {
-    background: rgba(30,26,20,200);
-    color: #d4c5b0;
-    border: 1px solid rgba(180,160,130,12);
+    background: #303337;
+    color: #f3f1ed;
+    border: 1px solid #85898e;
     border-radius: 10px;
     padding: 8px 10px;
     font-size: {FS_MD}px;
 }
 QPlainTextEdit#chatInput:focus {
-    border-color: rgba(212,165,116,60);
-    background: rgba(35,30,24,230);
+    border-color: #efba7d;
+    background: #35383c;
 }
 
 /* Token stats button */

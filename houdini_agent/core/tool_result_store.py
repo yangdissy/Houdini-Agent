@@ -108,6 +108,9 @@ class ToolResultStore:
             if isinstance(current, list):
                 current = current[int(part)]
             elif isinstance(current, dict):
+                if part not in current:
+                    keys = [key for key in current if isinstance(key, str) and len(key) <= 48][:8]
+                    raise KeyError(f"{part[:48]!r}; available keys: {keys!r}")
                 current = current[part]
             else:
                 raise KeyError(part)

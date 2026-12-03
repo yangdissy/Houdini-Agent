@@ -188,15 +188,17 @@ class SkillMetadataTest(unittest.TestCase):
         ], dtype=np.float32)
         fake_embedder.batch_cosine_similarity.side_effect = lambda query, matrix: matrix @ query
 
-        with mock.patch("houdini_agent.utils.embedding.get_embedder", return_value=fake_embedder):
+        with mock.patch.object(skills, "_get_search_embedder", return_value=fake_embedder):
             found = skills.list_skills(query="检查哪些节点拖慢了运算", limit=1)
 
+        fake_embedder.encode.assert_called_once_with("检查哪些节点拖慢了运算")
         self.assertEqual(found[0]["name"], "analyze_cook_performance")
 
     def test_list_skills_uses_bilingual_fallback_without_semantic_model(self):
         from houdini_agent import skills
 
         fake_embedder = mock.Mock(is_semantic=False)
+        fake_embedder.lexical_query_pattern = skills._get_search_embedder().lexical_query_pattern
         fake_embedder.encode.return_value = np.array([1.0, 0.0], dtype=np.float32)
         fake_embedder.encode_batch.side_effect = lambda texts: np.array([
             [1.0, 0.0] if "analyze_cook_performance" in text else [0.0, 1.0]
@@ -204,17 +206,39 @@ class SkillMetadataTest(unittest.TestCase):
         ], dtype=np.float32)
         fake_embedder.batch_cosine_similarity.side_effect = lambda query, matrix: matrix @ query
 
-        with mock.patch("houdini_agent.utils.embedding.get_embedder", return_value=fake_embedder):
+        with mock.patch.object(skills, "_get_search_embedder", return_value=fake_embedder):
             found = skills.list_skills(query="检查哪些节点拖慢了运算", limit=1)
 
+        fake_embedder.encode.assert_called_once_with("检查哪些节点拖慢了运算")
         self.assertEqual(found[0]["name"], "analyze_cook_performance")
 
-    def test_list_skills_bilingual_fallback_ranks_performance_query(self):
+    def test_list_skills_routes_real_queries(self):
         from houdini_agent import skills
 
-        found = skills.list_skills(query="检查哪些节点拖慢了运算", limit=1)
+        for query, expected in (
+            ("/obj/geo1/file1 节点报红，帮我查原因", ["explain_node_error"]),
+            ("只有报错原文 Invalid source，没有场景，帮我查文档", ["explain_houdini_error"]),
+            ("查一下现有缓存文件有没有写到磁盘", ["cache_node_report"]),
+            ("列出缓存节点的输出路径和帧范围", ["cache_node_report"]),
+            ("给这个 SOP 搭一套分版本的缓存流程", ["setup_cache_pipeline"]),
+            ("设计 File Cache 读写节点链", ["setup_cache_pipeline"]),
+            ("哪些节点 cook 最耗时", ["analyze_cook_performance"]),
+            ("检查哪些节点拖慢了运算", ["analyze_cook_performance"]),
+            ("今天午饭吃什么", []),
+        ):
+            with self.subTest(query=query):
+                found = skills.list_skills(query=query, limit=3)
+                self.assertEqual([item["name"] for item in found[:1]], expected)
 
-        self.assertEqual(found[0]["name"], "analyze_cook_performance")
+    def test_shortlist_recalls_inspection_skills(self):
+        from houdini_agent import skills
+        from scripts.evaluate_skill_routing import CASES
+
+        for query, expected in CASES:
+            if expected in {"cache_node_report", "get_bounding_info", "inspect_material_assignments", "explain_node_error"}:
+                with self.subTest(query=query):
+                    names = [item["name"] for item in skills.list_skills(query=query, limit=3)]
+                    self.assertIn(expected, names)
 
     def test_disabled_skill_is_hidden_and_cannot_run(self):
         from houdini_agent import skills
@@ -227,9 +251,27 @@ class SkillMetadataTest(unittest.TestCase):
         ):
             found = skills.list_skills()
             result = skills.run_skill("analyze_cook_performance", {})
+            instructions = skills.get_skill_instructions("analyze_cook_performance")
 
         self.assertNotIn("analyze_cook_performance", {item["name"] for item in found})
         self.assertEqual(result["error"], "Skill 已禁用: analyze_cook_performance")
+        self.assertEqual(result["error_kind"], "skill_disabled")
+        self.assertEqual(instructions, result)
+
+    def test_disabled_state_unavailable_denies_skill_access(self):
+        from houdini_agent import skills
+
+        with mock.patch("houdini_agent.utils.tool_registry.get_tool_registry", side_effect=OSError), mock.patch.object(
+            skills, "_load_descriptor_entrypoint"
+        ) as load_entrypoint, mock.patch.object(skills, "_load_all") as discover:
+            self.assertEqual(skills.list_skills(), [])
+            for result in (skills.get_skill_instructions("explain_node_error"),
+                           skills.run_skill("explain_node_error", {})):
+                self.assertIn("error", result)
+                self.assertEqual(result["error_kind"], "skill_policy_unavailable")
+                self.assertNotIn("instructions", result)
+            load_entrypoint.assert_not_called()
+            discover.assert_not_called()
 
     def test_run_skill_enforces_declared_parameter_contract(self):
         from houdini_agent import skills

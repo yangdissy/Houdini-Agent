@@ -42,7 +42,6 @@ class StreamingToolExecutor:
         "search_local_doc",
         "get_houdini_node_doc",
         "list_skills",
-        "perf_stop_and_report",
         "preview_layout_nodes",
     })
 
@@ -68,8 +67,6 @@ class StreamingToolExecutor:
         "search_local_doc",
         "get_houdini_node_doc",
         "list_skills",
-        "perf_start_profile",
-        "perf_stop_and_report",
         "preview_layout_nodes",
     })
 
@@ -330,18 +327,24 @@ class StreamingToolExecutor:
         results_ordered: List[Optional[Dict[str, Any]]],
         dedup_flags: List[bool],
     ):
-        has_successful_barrier = any(
-            pc[1] in self._runtime_execution_barrier_tools
-            and bool(results_ordered[idx_m] and results_ordered[idx_m].get("success"))
-            for idx_m, pc in enumerate(parsed_calls)
-            if not dedup_flags[idx_m]
-        )
-        if has_successful_barrier:
-            self._invalidate_query_cache()
-
+        # 按实际执行顺序更新缓存：遇到成功的屏障/写操作立即清空场景查询缓存，
+        # 避免同轮 [读A, 改A] 在轮末把修改前的旧读结果重新回填进缓存。
         for idx, (_tid, tname, targs, _tc) in enumerate(parsed_calls):
             result = results_ordered[idx]
-            if not dedup_flags[idx] and tname in self._runtime_dedup_tools and result:
+            if not result:
+                continue
+            if (
+                not dedup_flags[idx]
+                and tname in self._runtime_execution_barrier_tools
+                and bool(result.get("success"))
+            ):
+                self._invalidate_query_cache()
+                continue
+            if (
+                not dedup_flags[idx]
+                and tname in self._runtime_dedup_tools
+                and bool(result.get("success"))
+            ):
                 dedup_key = self._make_dedup_key(tname, targs)
                 self._turn_dedup_cache[dedup_key] = copy.deepcopy(result)
 

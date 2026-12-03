@@ -79,7 +79,7 @@ class ToolExposureState:
             return False
         if not self.use_web and name in {"web_search", "fetch_webpage"}:
             return False
-        return self.supports_vision or name != "visual_review"
+        return self.supports_vision or name not in ("visual_review", "capture_network")
 
     def _schemas(self, names: Sequence[str]) -> List[dict]:
         from houdini_agent.utils.ultra_optimizer import UltraOptimizer
@@ -186,13 +186,17 @@ def normalize_history(
             content = msg.get('content')
             if isinstance(content, list) and not (idx == last_user_idx and supports_vision):
                 text_parts = [
-                    part.get('text', '') for part in content
+                    strip_ephemeral_context(part.get('text', '')) for part in content
                     if isinstance(part, dict) and part.get('type') == 'text'
                 ]
                 normalized.append({
                     'role': 'user',
                     'content': '\n'.join(text for text in text_parts if text) or image_placeholder,
                 })
+            elif isinstance(content, str) and '<retrieved_context>' in content:
+                cleaned_msg = msg.copy()
+                cleaned_msg['content'] = strip_ephemeral_context(content)
+                normalized.append(cleaned_msg)
             else:
                 normalized.append(msg)
         elif role == 'system':
@@ -208,8 +212,9 @@ def prepare_history_for_request(
     image_placeholder: str,
     summarize_tool_content: Optional[Callable[[str, int], str]],
     protect_recent_rounds: int = 3,
+    compact_old_tools: bool = True,
 ) -> List[dict]:
-    """Normalize a request copy and compact stale tool output outside recent rounds."""
+    """Normalize a request copy; optionally compact stale tool output outside recent rounds."""
     normalized = normalize_history(
         history,
         supports_vision=supports_vision,
@@ -217,6 +222,8 @@ def prepare_history_for_request(
         tool_result_text=tool_result_text,
         image_placeholder=image_placeholder,
     )
+    if not compact_old_tools:
+        return normalized
     rounds = plan_context_rounds(normalized, protect_recent_rounds=0).rounds
     compress_old_round_tool_results(
         rounds,
@@ -224,6 +231,52 @@ def prepare_history_for_request(
         summarize_fn=summarize_tool_content,
     )
     return flatten_context_rounds(rounds)
+
+
+_EPHEMERAL_CONTEXT_RE = re.compile(
+    r"\n*<retrieved_context>[\s\S]*?</retrieved_context>\s*",
+    re.MULTILINE,
+)
+
+
+def strip_ephemeral_context(text: str) -> str:
+    """Strip ephemeral <retrieved_context> blocks before persistence or re-use."""
+    if not isinstance(text, str) or "<retrieved_context>" not in text:
+        return text
+    return _EPHEMERAL_CONTEXT_RE.sub("", text).strip()
+
+
+def append_ephemeral_context_to_last_user(
+    messages: List[dict],
+    dynamic_texts: Sequence[str],
+) -> List[dict]:
+    """Append per-turn RAG/memory/plan context to the last user message without mutating history."""
+    chunks = [str(item).strip() for item in dynamic_texts if isinstance(item, str) and item.strip()]
+    if not chunks:
+        return list(messages)
+
+    tagged = "<retrieved_context>\n" + "\n\n".join(chunks) + "\n</retrieved_context>"
+    result = list(messages)
+    last_user_idx = None
+    for idx in range(len(result) - 1, -1, -1):
+        if result[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+
+    if last_user_idx is None:
+        result.append({"role": "user", "content": tagged})
+        return result
+
+    user_msg = copy.deepcopy(result[last_user_idx])
+    content = user_msg.get("content")
+    if isinstance(content, list):
+        content.append({"type": "text", "text": "\n\n" + tagged})
+    else:
+        base = str(content or "")
+        sep = "\n\n" if base.strip() else ""
+        user_msg["content"] = f"{base}{sep}{tagged}"
+    result[last_user_idx] = user_msg
+    return result
 
 
 def normalize_provider_messages(messages: Sequence[dict], is_reasoning_model: bool) -> List[dict]:
@@ -240,7 +293,7 @@ def normalize_provider_messages(messages: Sequence[dict], is_reasoning_model: bo
             clean_msg['content'] = content if content is not None else ''
         if is_reasoning_model and role == 'assistant':
             clean_msg['reasoning_content'] = msg.get('reasoning_content', '')
-        for field in ('tool_calls', 'tool_call_id', 'name'):
+        for field in ('tool_calls', 'tool_call_id', 'name', 'thinking_blocks'):
             if field in msg:
                 clean_msg[field] = msg[field]
         if role == 'assistant' and clean_msg.get('content'):
@@ -271,7 +324,7 @@ def finalize_tools(
     degraded = []
     for tool in tools:
         tool_name = tool.get('function', {}).get('name')
-        if tool_name == 'visual_review':
+        if tool_name in ('visual_review', 'capture_network'):
             continue
         if tool_name == 'capture_viewport':
             tool = copy.deepcopy(tool)
@@ -323,8 +376,26 @@ def finalize_context_request(
         summarize_fn=summarize_tool_content,
         keep_current_image=supports_vision,
     )
+    # 动态检索上下文（RAG / 记忆 / Plan / 提醒）改为尾注到最后一条 user 消息，
+    # 避免作为尾部 role='system' 被 Anthropic 提升到顶层 system 打穿前缀缓存，也避免污染历史前缀。
+    base_messages = list(assembly.prefix_messages)
+    if assembly.summary_message is not None:
+        base_messages.append(assembly.summary_message)
+    base_messages.extend(flatten_context_rounds(assembly.history_rounds))
+    dynamic_texts = []
+    extra_non_system = []
+    for section in assembly.dynamic_sections:
+        for msg in section.messages:
+            if msg.get('role') == 'system':
+                text = str(msg.get('content') or '').strip()
+                if text:
+                    dynamic_texts.append(text)
+            else:
+                extra_non_system.append(msg)
+    assembled_messages = append_ephemeral_context_to_last_user(base_messages, dynamic_texts)
+    assembled_messages.extend(extra_non_system)
     return AgentRequest(
-        messages=normalize_provider_messages(assembly.messages(), is_reasoning_model),
+        messages=normalize_provider_messages(assembled_messages, is_reasoning_model),
         tools=tools,
         budget_result=budget_result,
     )

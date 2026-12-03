@@ -442,7 +442,7 @@ class DiagnosticsMixin:
                 'provider': provider,
                 'model': model,
                 'is_running': bool(getattr(self, '_is_running', False)),
-                'harness_v2_enabled': bool(getattr(self, '_harness_v2_enabled', False)),
+                'harness_v2_enabled': True,
                 'policy_retry_limit': getattr(self, '_policy_retry_limit', None),
                 'pending_user_switch': getattr(self, '_pending_user_switch', None),
                 'registered_tool_names': registered_tool_names,
@@ -473,7 +473,7 @@ class DiagnosticsMixin:
             'calls': list(getattr(self, '_call_records', []) or [])[-100:],
         }
 
-    def _export_diagnostics_json(self) -> Optional[str]:
+    def _export_diagnostics_json(self, *, save_report: str = '') -> Optional[str]:
         """Export policy/timing diagnostics to a JSON file."""
         try:
             diag_dir = self._cache_dir / "diagnostics"
@@ -485,6 +485,11 @@ class DiagnosticsMixin:
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
         except Exception as e:
+            if save_report:
+                response = self._add_ai_response()
+                response.set_content(f'Diagnostics 保存失败：{e}\n{save_report}')
+                response.finalize()
+                return None
             QtWidgets.QMessageBox.critical(self, "Diagnostics Export Failed", str(e))
             return None
 
@@ -492,7 +497,8 @@ class DiagnosticsMixin:
         response.add_status("Diagnostics exported")
         response.set_content(
             "诊断信息已导出。\n\n"
-            f"文件: {path}\n"
+            f"Diagnostics: {path.resolve()}\n"
+            f"{save_report}\n"
             f"Policy 记录: {len(payload['policy']['timeline'])}\n"
             f"Harness trace: {len(payload['harness']['executor_trace'])}\n"
             f"Call records: {len(payload['calls'])}\n"

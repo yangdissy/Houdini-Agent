@@ -123,9 +123,26 @@ class InputToolbarStateTest(unittest.TestCase):
         AITab._update_token_stats_display(tab)
         AITab._update_token_stats_display(tab)
 
-        self.assertEqual(tab.token_stats_btn.text, "1.5K | $0.02")
+        self.assertEqual(tab.token_stats_btn.text, "Token 1.5K | $0.02")
         self.assertEqual(tab.token_stats_btn.set_text_calls, 1)
         self.assertEqual(tab.token_stats_btn.set_tooltip_calls, 1)
+
+    def test_retry_removes_error_marker_and_reuses_last_user_message(self):
+        tab = self._tab()
+        tab._agent_session_id = None
+        tab._conversation_history = [
+            {"role": "user", "content": "build a sphere"},
+            {"role": "assistant", "content": "[Error] rate limited"},
+        ]
+        starts = []
+        tab._start_agent_run = lambda **kwargs: starts.append(kwargs)
+
+        AITab._retry_last_request(tab)
+
+        self.assertEqual(tab._conversation_history, [
+            {"role": "user", "content": "build a sphere"},
+        ])
+        self.assertEqual(starts, [{"user_message": "build a sphere"}])
 
     def test_context_menu_scope_and_export_location(self):
         root = Path(__file__).resolve().parents[1]
@@ -143,13 +160,14 @@ class InputToolbarStateTest(unittest.TestCase):
         self.assertNotIn("btn_export_train", menu_body)
 
         overflow_body = header.split("def _show_overflow_menu", 1)[1].split(
-            "def _add_dev_feature_toggle_menu", 1
+            "def _show_reply_feedback", 1
         )[0]
-        self.assertIn("train.menu_label", overflow_body)
-        self.assertIn("export_training_action.setEnabled(False)", overflow_body)
+        self.assertIn("menu.addAction(tr('correction.menu_label'), self._slash_diagnostics)", overflow_body)
+        self.assertNotIn("train.menu_label", overflow_body)
         self.assertNotIn("btn_export_train.click", overflow_body)
-        self.assertIn("update_action = menu.addAction(tr('header.menu.update'))", overflow_body)
-        self.assertIn("update_action.setEnabled(False)", overflow_body)
+        self.assertNotIn("header.menu.update", overflow_body)
+        self.assertNotIn("header.menu.switch_user", overflow_body)
+        self.assertNotIn("_add_dev_feature_toggle_menu", overflow_body)
         self.assertNotIn('menu.addAction("Update", self.btn_update.click)', overflow_body)
         self.assertIn('is_qobject_alive(btn)', rich_content)
         self.assertNotIn(

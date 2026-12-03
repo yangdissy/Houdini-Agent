@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Single source of truth for Skill metadata, signatures, and arguments."""
 
+import ast
 import inspect
 import keyword
 import re
@@ -119,31 +120,45 @@ def validate_metadata(info, expected_name=None, legacy=False):
 def validate_run_signature(info, run_fn):
     if not callable(run_fn) or inspect.iscoroutinefunction(run_fn):
         return "Skill must define a synchronous run() function."
-    signature = inspect.signature(run_fn)
-    accepts_kwargs = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in signature.parameters.values()
+    params = inspect.signature(run_fn).parameters.values()
+    keyword_params = [param for param in params if param.kind in {
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}]
+    return _check_keyword_contract(
+        info, {param.name for param in keyword_params},
+        {param.name for param in keyword_params if param.default is inspect.Parameter.empty},
+        any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params),
+        any(param.kind == inspect.Parameter.POSITIONAL_ONLY and param.default is inspect.Parameter.empty
+            for param in params),
     )
-    if accepts_kwargs:
-        return None
-    declared = set(info.get("parameters", {}))
-    accepted = {
-        name for name, parameter in signature.parameters.items()
-        if parameter.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-        and not name.startswith("_")
-    }
-    missing = sorted(declared - accepted)
+
+
+def validate_static_run_signature(info, node):
+    if not isinstance(node, ast.FunctionDef):
+        return "Skill must define a synchronous run() function."
+    args = node.args
+    positional = args.posonlyargs + args.args
+    required_count = len(positional) - len(args.defaults)
+    return _check_keyword_contract(
+        info, {arg.arg for arg in args.args + args.kwonlyargs},
+        {arg.arg for arg in positional[:required_count]} |
+        {arg.arg for arg, default in zip(args.kwonlyargs, args.kw_defaults) if default is None},
+        args.kwarg is not None, bool(args.posonlyargs and required_count),
+    )
+
+
+def _check_keyword_contract(info, accepted, required, accepts_kwargs, requires_positional):
+    if requires_positional:
+        return "run() cannot require positional-only parameters."
+    declared = info.get("parameters", {})
+    missing = sorted(set(declared) - accepted) if not accepts_kwargs else []
     if missing:
         return f"run() does not accept declared parameters: {', '.join(missing)}"
-    undocumented_required = sorted(
-        name for name, parameter in signature.parameters.items()
-        if parameter.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-        and parameter.default is inspect.Parameter.empty
-        and not name.startswith("_")
-        and name not in declared
-    )
+    undocumented_required = sorted(required - set(declared))
     if undocumented_required:
         return f"run() has required parameters missing from SKILL_INFO: {', '.join(undocumented_required)}"
+    for name in sorted(required):
+        if not declared[name].get("required") and "default" not in declared[name]:
+            return f"Optional parameter '{name}' needs a default in run() or SKILL_INFO."
     return None
 
 

@@ -234,6 +234,11 @@ class AgentRequestAssemblyTest(unittest.TestCase):
                 'health': 'unknown', 'freshness': {'status': 'stale'},
                 'validation_blocked': True, 'restore_succeeded': False,
             }),
+            ('set_node_parameter', {
+                'success': True, 'result': '/obj/test/box ' * 40 + '\nWarning: current frame only',
+                'verification': {'node_path': '/obj/test/box', 'actual_value': 2.5},
+                '_undo_snapshot': {'old_value': 'private snapshot'},
+            }),
         ]
         history = []
         for index, (tool_name, payload) in enumerate(payloads):
@@ -274,8 +279,12 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         self.assertIn('freshness=stale', results[2]['content'])
         self.assertIn('validation_blocked=true', results[2]['content'])
         self.assertIn('restore_succeeded=false', results[2]['content'])
+        self.assertIn('/obj/test/box', results[3]['content'])
+        self.assertIn('actual_value=2.5', results[3]['content'])
+        self.assertIn('Warning: current frame only', results[3]['content'])
+        self.assertNotIn('private snapshot', results[3]['content'])
         self.assertEqual([message['tool_call_id'] for message in results],
-                         ['protocol_0', 'protocol_1', 'protocol_2'])
+                 ['protocol_0', 'protocol_1', 'protocol_2', 'protocol_3'])
 
     def test_reasoning_assistant_normalization_preserves_tool_call_none(self):
         result = normalize_provider_messages([{

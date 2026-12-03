@@ -15,6 +15,29 @@ def test_large_result_is_archived_and_read_by_pointer(tmp_path):
     assert page["next_offset"] == 12
 
 
+def test_invalid_pointer_suggests_bounded_keys_without_values(tmp_path):
+    store = ToolResultStore(tmp_path, "session-a", threshold=1)
+    fields = {f"field_{index:03d}": "private-value" for index in range(100)}
+    result_ref = store.archive_if_large("inspect", {
+        "success": True, "result": {"parameters": fields},
+    })["result_ref"]
+
+    with pytest.raises(KeyError, match="available keys") as error:
+        store.read(result_ref, pointer="/parameters")
+    assert "result" in str(error.value)
+    assert "private-value" not in str(error.value)
+
+    with pytest.raises(KeyError, match="available keys") as error:
+        store.read(result_ref, pointer="/result/missing")
+    assert "parameters" in str(error.value)
+
+    with pytest.raises(KeyError, match="available keys") as error:
+        store.read(result_ref, pointer="/result/parameters/missing")
+    assert len(str(error.value)) < 400
+    assert "private-value" not in str(error.value)
+    assert store.read(result_ref, pointer="/result/parameters/field_000")["content"] == '"private-value"'
+
+
 def test_result_ref_is_scoped_to_session(tmp_path):
     first = ToolResultStore(tmp_path, "session-a", threshold=1)
     second = ToolResultStore(tmp_path, "session-b", threshold=1)

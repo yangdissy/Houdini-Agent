@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Harness V2 foundation: runtime state and tool policy decisions.
-
-This module is intentionally lightweight and can be enabled gradually.
-"""
+"""Harness V2 runtime state and tool policy decisions."""
 
 from __future__ import annotations
 
@@ -28,11 +25,6 @@ from .harness_policy_config import (
 )
 
 _AUDIT_CONTEXT: ContextVar = ContextVar("tool_audit_context", default=None)
-
-
-def is_harness_v2_enabled(default: bool = True) -> bool:
-    """Governance is mandatory; the legacy environment switch is ignored."""
-    return True
 
 
 def build_tool_retry_key(tool_name: str, args: Optional[Dict[str, Any]]) -> str:

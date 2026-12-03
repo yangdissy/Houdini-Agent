@@ -32,7 +32,7 @@
         "check_errors", "verify_network", "web_search", "fetch_webpage", "search_local_doc", "get_houdini_node_doc", "list_skills",
         "add_todo", "update_todo", "perf_start_profile", "perf_stop_and_report", "search_memory", "capture_viewport", "visual_review",
         "preview_layout_nodes", "get_operation_status", "list_operation_receipts", "inspect_tool_contract", "search_tool_contracts",
-        "read_tool_result", "inspect_python", "inspect_frame_range_risk"
+        "read_tool_result", "inspect_python", "inspect_frame_range_risk", "capture_network"
       ],
       "plan_planning": [
         "get_network_structure", "get_node_parameters", "get_parameter_schema", "find_parameter_references", "list_multiparm_instances",
@@ -43,7 +43,7 @@
         "check_errors", "verify_network", "web_search", "fetch_webpage", "search_local_doc", "get_houdini_node_doc", "list_skills", "run_skill",
         "add_todo", "update_todo", "perf_start_profile", "perf_stop_and_report", "search_memory", "capture_viewport", "visual_review",
         "preview_layout_nodes", "get_operation_status", "list_operation_receipts", "inspect_tool_contract", "search_tool_contracts",
-        "read_tool_result", "inspect_python", "create_plan", "ask_question", "inspect_frame_range_risk"
+        "read_tool_result", "inspect_python", "create_plan", "ask_question", "inspect_frame_range_risk", "capture_network"
       ]
     },
     "controlled_write_skills": ["install_houdini_skill"],

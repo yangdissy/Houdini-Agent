@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Structured Houdini node diagnostics contracts."""
 
+import json
 import unittest
+from unittest import mock
 
 from tests.test_import_smoke import _install_thirdparty_stubs
 
@@ -157,6 +159,58 @@ class NodeDiagnosticsTest(unittest.TestCase):
     def tearDown(self):
         mcp_client.hou = self._old_hou
 
+    def test_inspect_node_serializes_non_json_parameter_value(self):
+        ramp = type("Ramp", (), {"__str__": lambda self: "ramp value"})()
+        node = mock.Mock()
+        node.path.return_value = "/obj/geo1/ramp1"
+        node.name.return_value = "ramp1"
+        node.type.return_value.category.return_value.name.return_value = "Sop"
+        node.type.return_value.name.return_value = "test"
+        node.type.return_value.description.return_value = "Test"
+        node.comment.return_value = ""
+        node.isDisplayFlagSet.return_value = False
+        node.isRenderFlagSet.return_value = False
+        node.isBypassed.return_value = False
+        node.isLocked.return_value = False
+        node.errors.return_value = []
+        node.inputs.return_value = []
+        node.outputConnections.return_value = []
+        node.children.return_value = []
+        node.position.return_value = (0.0, 0.0)
+        node.isInsideLockedHDA.return_value = False
+        node.isEditable.return_value = True
+        parm = mock.Mock()
+        parm.isHidden.return_value = False
+        parm.isDisabled.return_value = False
+        parm.isAtDefault.return_value = False
+        parm.name.return_value = "ramp"
+        parm.eval.return_value = ramp
+        node.parms.return_value = [parm]
+        mcp_client.hou = _Hou([node])
+
+        result = self.client._tool_inspect_node({"node_path": node.path()})
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["parameters"]["ramp"]["value"], "ramp value")
+        self.assertEqual(json.loads(result["result"])["parameters"]["ramp"]["value"], "ramp value")
+        self.assertEqual(result["data"]["errors"], [])
+
+        unread = mock.Mock()
+        unread.name.return_value = "broken_expr"
+        unread.isHidden.return_value = unread.isDisabled.return_value = unread.isAtDefault.return_value = False
+        unread.eval.side_effect = RuntimeError("cannot evaluate")
+        node.parms.return_value = [parm, unread]
+        node.errors.side_effect = RuntimeError("cannot read errors")
+        partial = json.loads(self.client._tool_inspect_node({"node_path": node.path()})["result"])
+        self.assertIsNone(partial["errors"])
+        self.assertEqual(partial["parameters"], result["data"]["parameters"])
+        self.assertEqual(partial["unread_parameters"], ["broken_expr"])
+        node.parms.return_value = [unread]
+        ok, text = self.client.get_node_details_text(node.path())
+        self.assertTrue(ok)
+        self.assertIn("broken_expr", text)
+        self.assertNotIn("所有参数均为默认值", text)
+
     def test_locked_hda_parameter_contract_and_write_fail_fast(self):
         owner = _Node("/obj/FX/dopnet1/popwrangle1", "popwrangle")
         internal = _Node(
@@ -182,6 +236,20 @@ class NodeDiagnosticsTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error_code"], "node_inside_locked_hda")
         self.assertEqual(result["data"]["nearest_editable_ancestor"], owner.path())
+
+    def test_unwritable_parameter_error_does_not_suggest_retrying_names(self):
+        node = _Node("/obj/FX/attribrandomize1", "attribrandomize")
+        node._parms["constvaluex"] = _Parm(0.0, disabled=True)
+        mcp_client.hou = _Hou([node])
+
+        result = self.client.execute_tool("set_node_parameter", {
+            "node_path": node.path(), "param_name": "constvaluex", "value": 1.0,
+        })
+
+        self.assertEqual(result["error_code"], "parameter_disabled")
+        self.assertTrue(result["data"]["parameter_disabled"])
+        self.assertNotIn("search_node_types", result["error"])
+        self.assertIn("不可写", result["error"])
 
     def test_pop_wrangle_compile_error_maps_to_public_snippet_and_deduplicates(self):
         network = _Node("/obj/FX/dopnet1", "dopnet")

@@ -9,6 +9,7 @@ from houdini_agent.utils.ultra_optimizer import UltraOptimizer
 
 _PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 _PROMPT_TEMPLATE_CACHE: dict = {}
+_LABS_CATALOG_CACHE = None
 
 _CORE_RULES_FALLBACK = """
 Node Path Output Rules: In user-facing replies, prefer relative or short node references (e.g. box1, geo1/box1, or ../geo1/box1) when the current network is clear. Use full /obj/... paths only when needed to avoid ambiguity, preserve clickable navigation, or quote actual tool output.
@@ -61,6 +62,20 @@ class PromptBudgetResult:
     prompt: str
     kept_section_ids: List[str]
     omitted_section_ids: List[str]
+    over_budget_by: int = 0
+
+
+def warm_labs_catalog_cache() -> str:
+    """Load the optional Labs catalog outside the UI startup path."""
+    global _LABS_CATALOG_CACHE
+    if _LABS_CATALOG_CACHE is None:
+        try:
+            from houdini_agent.utils.doc_rag import get_doc_index
+
+            _LABS_CATALOG_CACHE = get_doc_index().get_labs_catalog() or ""
+        except Exception:
+            _LABS_CATALOG_CACHE = ""
+    return _LABS_CATALOG_CACHE
 
 
 def load_prompt_template(name: str) -> str:
@@ -110,20 +125,14 @@ def build_system_prompt_sections(
         extra_text = load_prompt_template("system_prompt_rules_extra.txt")
         if extra_text:
             sections.append(PromptSection('guidance_extended', extra_text, required=False))
-        try:
-            from houdini_agent.utils.doc_rag import get_doc_index
-
-            labs_catalog = get_doc_index().get_labs_catalog()
-            if labs_catalog:
-                sections.append(PromptSection(
-                    'labs_catalog',
-                    load_prompt_template("system_prompt_labs_section.txt").format(
-                        labs_catalog=labs_catalog
-                    ),
-                    required=False,
-                ))
-        except Exception:
-            pass
+        if _LABS_CATALOG_CACHE:
+            sections.append(PromptSection(
+                'labs_catalog',
+                load_prompt_template("system_prompt_labs_section.txt").format(
+                    labs_catalog=_LABS_CATALOG_CACHE
+                ),
+                required=False,
+            ))
 
     return sections
 
@@ -156,4 +165,5 @@ def build_budgeted_system_prompt(
         ),
         kept_section_ids=[section.section_id for section in kept],
         omitted_section_ids=omitted,
+        over_budget_by=max(0, length - max_length),
     )

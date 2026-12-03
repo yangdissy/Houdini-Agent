@@ -14,6 +14,7 @@ DEFAULT_TOKEN_STATS = {
     'reasoning_tokens': 0,
     'cache_read': 0,
     'cache_write': 0,
+    'cache_miss': 0,
     'total_tokens': 0,
     'requests': 0,
     'estimated_cost': 0.0,
@@ -63,9 +64,11 @@ class SessionCacheRecord:
     version: str = '1.0'
     estimated_tokens: Optional[int] = None
     todo_summary: Optional[str] = None
+    context_anchor: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_cache_data(cls, cache_data: Dict[str, Any]) -> "SessionCacheRecord":
+        anchor = cache_data.get('context_anchor')
         return cls(
             version=cache_data.get('version', '1.0'),
             session_id=cache_data.get('session_id') or new_session_id(),
@@ -76,6 +79,7 @@ class SessionCacheRecord:
             token_stats=cache_data.get('token_stats', DEFAULT_TOKEN_STATS.copy()),
             estimated_tokens=cache_data.get('estimated_tokens'),
             todo_summary=cache_data.get('todo_summary'),
+            context_anchor=anchor if isinstance(anchor, dict) else None,
         )
 
     def to_cache_data(self, strip_images: bool = True) -> Dict[str, Any]:
@@ -97,6 +101,8 @@ class SessionCacheRecord:
             cache_data['estimated_tokens'] = self.estimated_tokens
         if self.todo_summary is not None:
             cache_data['todo_summary'] = self.todo_summary
+        if isinstance(self.context_anchor, dict) and self.context_anchor:
+            cache_data['context_anchor'] = dict(self.context_anchor)
         return cache_data
 
 

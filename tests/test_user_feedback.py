@@ -12,6 +12,7 @@ from houdini_agent.utils.reward_engine import (
     TAG_USER_REJECTED,
 )
 from tests.test_team_memory import FakeEmbedder
+from houdini_agent.utils import reply_feedback as feedback
 
 
 def _make_episodic(store, task="test task", success=True, importance=1.0):
@@ -72,6 +73,37 @@ class ApplyUserFeedbackTest(unittest.TestCase):
         rec = _make_episodic(self.store, importance=4.9)
         result = self.engine.apply_user_feedback(rec.id, positive=True)
         self.assertLessEqual(result["importance"], 5.0)
+
+
+class ReplyInboxTest(unittest.TestCase):
+    def test_offline_revote_withdraw_and_review(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            local, shared = root / 'local', root / 'shared'
+            shared.touch()
+            key = feedback.reply_key('artist', 'session', 'ask', 'answer', 0)
+            row = dict(reply_id=key, updated='today', username='artist', revision=2, positive=False)
+            feedback.enqueue(row, local)
+            feedback.flush(local, shared)
+            self.assertTrue(list(local.glob('*.json')))
+            shared.unlink()
+            feedback.flush(local, shared)
+            feedback.enqueue(dict(row, positive=True, revision=1), local)
+            feedback.flush(local, shared)
+            self.assertEqual(feedback.active_records(shared), [row])
+            feedback.set_review(key, 'fixed', '1.2', shared)
+            self.assertEqual(feedback.inbox_rows(shared, 'artist'), [(row, {'status': 'fixed', 'version': '1.2'})])
+            self.assertEqual(feedback.inbox_rows(shared, 'other'), [])
+            feedback.enqueue(dict(row, positive=None, revision=3), local)
+            feedback.flush(local, shared)
+            self.assertEqual(feedback.active_records(shared), [])
+            self.assertEqual(feedback.last_vote(key, local)['revision'], 3)
+
+    def test_reply_identity(self):
+        original = feedback.reply_key('artist', 'session', 'ask', 'answer', 0)
+        self.assertEqual(original, feedback.reply_key('artist', 'session', 'ask', 'answer', 0))
+        self.assertNotEqual(original, feedback.reply_key('artist', 'other', 'ask', 'answer', 0))
+        self.assertNotEqual(original, feedback.reply_key('artist', 'session', 'ask', 'answer', 1))
 
 
 if __name__ == "__main__":

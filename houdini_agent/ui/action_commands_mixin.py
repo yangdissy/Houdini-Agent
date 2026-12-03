@@ -96,12 +96,13 @@ class ActionCommandsMixin:
         
         self._conversation_history.clear()
         self._context_summary = ""
+        self._ctx_anchor = None
         self._last_auto_read_context = None
         self._current_response = None
         self._token_stats = {
             'input_tokens': 0, 'output_tokens': 0,
             'reasoning_tokens': 0,
-            'cache_read': 0, 'cache_write': 0,
+            'cache_read': 0, 'cache_write': 0, 'cache_miss': 0,
             'total_tokens': 0, 'requests': 0,
             'estimated_cost': 0.0,
         }
@@ -452,9 +453,19 @@ class ActionCommandsMixin:
         self._on_export_training_data()
 
     def _slash_diagnostics(self):
-        """/diagnostics — 导出策略与 Harness trace 诊断 JSON"""
+        """/diagnostics — 保存对话、诊断和事件日志，并回复保存路径。"""
         self._add_user_message("[/diagnostics]")
-        self._export_diagnostics_json()
+        session_id = self._session_id
+        conversation = self._cache_dir / f'session_{session_id}.json'
+        if self._save_cache() and conversation.is_file():
+            chat_result = str(conversation.resolve())
+        else:
+            chat_result = '未保存（没有对话记录）' if not self._conversation_history else '保存失败'
+        if self._append_session_diagnostics_records([{'event_type': 'diagnostics_requested'}], session_id):
+            events_result = str(self._get_session_diagnostics_jsonl_path(session_id).resolve())
+        else:
+            events_result = '保存失败'
+        self._export_diagnostics_json(save_report=f'对话记录：{chat_result}\nEvents：{events_result}')
 
     def _slash_image(self):
         """/image — 附加图片"""

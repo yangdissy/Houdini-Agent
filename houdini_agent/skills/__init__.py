@@ -27,6 +27,7 @@ scripts/main.py:run；instructions-only Skill 只提供按需领域方法，不�
 
 import os
 import json
+import re
 import hashlib
 from types import ModuleType
 import importlib
@@ -34,6 +35,7 @@ import importlib.util
 import sys
 import threading
 import traceback
+from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, List
 from pathlib import Path
@@ -407,15 +409,14 @@ def _prewarm_search_embedder() -> None:
     threading.Thread(target=_warm, name="skill-embedder-warmup", daemon=True).start()
 
 
-def _is_skill_enabled(skill_name: str, disabled: Optional[set] = None) -> bool:
-    """读取 ToolRegistry 中持久化的单 Skill 禁用状态。"""
+def _skill_access_error(skill_name: str) -> Optional[Dict[str, str]]:
     try:
-        if disabled is None:
-            from ..utils.tool_registry import get_tool_registry
-            disabled = get_tool_registry().get_disabled_tools()
-        return f"skill_{skill_name}" not in disabled
+        from ..utils.tool_registry import get_tool_registry
+        if f"skill_{skill_name}" in get_tool_registry().get_disabled_tools():
+            return {"error_kind": "skill_disabled", "error": f"Skill 已禁用: {skill_name}"}
     except Exception:
-        return True
+        return {"error_kind": "skill_policy_unavailable", "error": "无法读取 Skill 启用策略，已拒绝访问。"}
+    return None
 
 
 def list_skills(category: Optional[str] = None, query: Optional[str] = None,
@@ -427,15 +428,15 @@ def list_skills(category: Optional[str] = None, query: Optional[str] = None,
         query: 可选，用自然语言按名称、描述和参数说明做语义排序。
         limit: query 非空时的最大返回数。
     """
-    _load_all()
     try:
         from ..utils.tool_registry import get_tool_registry
-        disabled = get_tool_registry().get_disabled_tools()
+        disabled = set(get_tool_registry().get_disabled_tools())
     except Exception:
-        disabled = set()
+        return []
+    _load_all()
     result = []
     for name, mod in _registry.items():
-        if not _is_skill_enabled(name, disabled):
+        if f"skill_{name}" in disabled:
             continue
         info = dict(getattr(mod, "SKILL_INFO", {}))
         info.setdefault("name", name)
@@ -462,10 +463,30 @@ def list_skills(category: Optional[str] = None, query: Optional[str] = None,
     ranked = []
     try:
         embedder = _get_search_embedder()
+        lexical_scores = None
+        if not embedder.is_semantic:
+            pattern = embedder.lexical_query_pattern(query)
+            identifiers = set(re.findall(r"[a-z0-9][a-z0-9_-]*", query.lower()))
+            candidates = []
+            frequency = Counter()
+            for text, info in zip(texts, result):
+                terms = set(pattern.findall(text.lower()))
+                if terms:
+                    exact = terms & identifiers
+                    frequency.update(exact)
+                    candidates.append((text, info, exact))
+            if not candidates:
+                return []
+            lexical_scores = [max((1 / frequency[term] for term in exact), default=0.0)
+                              for _, _, exact in candidates]
+            texts = [text for text, _, _ in candidates]
+            result = [info for _, info, _ in candidates]
         query_vector = embedder.encode(query)
         scores = embedder.batch_cosine_similarity(
             query_vector, embedder.encode_batch(texts)
         )
+        if lexical_scores is not None:
+            scores = [float(score) + lexical for score, lexical in zip(scores, lexical_scores)]
         ranked = sorted(
             zip(scores, result), key=lambda item: float(item[0]), reverse=True
         )
@@ -485,10 +506,10 @@ def list_skills(category: Optional[str] = None, query: Optional[str] = None,
 
 
 def is_hou_free_skill(skill_name: str) -> bool:
-    """docs 类 Skill 只读本地文档、不调用 hou，可在后台线程运行。"""
+    """仅内置 docs Skill 可绕过主线程分派。"""
     _load_all()
     mod = _registry.get(skill_name)
-    if mod is None:
+    if _registry_sources.get(skill_name, {}).get("source") not in {"builtin_descriptor", "builtin_legacy"}:
         return False
     return getattr(mod, "SKILL_INFO", {}).get("category") == "docs"
 
@@ -503,17 +524,16 @@ def run_skill(skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
     Returns:
         skill 返回的字典，或包含 error 的字典
     """
+    access_error = _skill_access_error(skill_name)
+    if access_error:
+        return access_error
     _load_all()
-
-    if not _is_skill_enabled(skill_name):
-        return {"error_kind": "skill_disabled", "error": f"Skill 已禁用: {skill_name}"}
 
     mod = _registry.get(skill_name)
     if mod is None:
-        available = ", ".join(_registry.keys()) or "(无)"
         return {
             "error_kind": "skill_not_found",
-            "error": f"Skill 不存在: {skill_name}\n可用 skill: {available}",
+            "error": f"Skill 不存在: {skill_name}；用 list_skills 查看可用 Skill。",
         }
 
     if isinstance(mod, SkillDescriptor):
@@ -556,6 +576,9 @@ def run_skill(skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
 
 def get_skill_instructions(skill_name: str) -> Dict[str, Any]:
     """Return one descriptor Skill's instructions without executing its entrypoint."""
+    access_error = _skill_access_error(skill_name)
+    if access_error:
+        return access_error
     _load_all()
     skill = _registry.get(skill_name)
     if not isinstance(skill, SkillDescriptor):

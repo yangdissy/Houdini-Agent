@@ -4,6 +4,7 @@ from houdini_agent.core.prompt_manager import (
     PromptSection,
     build_budgeted_system_prompt,
     build_system_prompt_sections,
+    warm_labs_catalog_cache,
 )
 
 
@@ -19,6 +20,16 @@ def test_core_prompt_contains_only_required_sections():
         'guidance_core',
     ]
     assert all(section.required for section in sections)
+
+
+def test_batch_build_allows_discovery_before_first_scene_write():
+    for full in (False, True):
+        sections = build_system_prompt_sections(with_thinking=False, full_rules=full, language='en')
+        prompt = ''.join(section.content for section in sections).lower()
+        assert 'first scene write must be create_nodes_batch' in prompt
+        assert 'first tool call must be create_nodes_batch' not in prompt
+        assert 'discover missing tools' in prompt
+        assert 'create_nodes_batch(dry_run=true)' in prompt
 
 
 def test_full_prompt_adds_extended_guidance_once(monkeypatch):
@@ -177,3 +188,45 @@ def test_budget_keeps_required_sections_whole_and_omits_optional(monkeypatch):
     assert result.prompt == 'PERSONACORE-RULE-MUST-STAY-WHOLE'
     assert result.kept_section_ids == ['persona', 'guidance_core']
     assert result.omitted_section_ids == ['guidance_extended']
+    assert result.over_budget_by == 22
+
+
+def test_prompt_build_does_not_initialize_doc_index(monkeypatch):
+    monkeypatch.setattr(
+        'houdini_agent.core.prompt_manager._LABS_CATALOG_CACHE', None,
+    )
+    monkeypatch.setattr(
+        'houdini_agent.utils.doc_rag.get_doc_index',
+        lambda: (_ for _ in ()).throw(AssertionError('doc index initialized')),
+    )
+
+    sections = build_system_prompt_sections(
+        with_thinking=False, full_rules=True, language='en',
+    )
+
+    assert 'labs_catalog' not in [section.section_id for section in sections]
+
+
+def test_labs_catalog_is_loaded_once_and_reused(monkeypatch):
+    calls = []
+
+    class FakeIndex:
+        def get_labs_catalog(self):
+            calls.append('loaded')
+            return 'CATALOG'
+
+    monkeypatch.setattr(
+        'houdini_agent.core.prompt_manager._LABS_CATALOG_CACHE', None,
+    )
+    monkeypatch.setattr(
+        'houdini_agent.utils.doc_rag.get_doc_index', lambda: FakeIndex(),
+    )
+
+    assert warm_labs_catalog_cache() == 'CATALOG'
+    assert warm_labs_catalog_cache() == 'CATALOG'
+    sections = build_system_prompt_sections(
+        with_thinking=False, full_rules=True, language='en',
+    )
+
+    assert calls == ['loaded']
+    assert 'labs_catalog' in [section.section_id for section in sections]

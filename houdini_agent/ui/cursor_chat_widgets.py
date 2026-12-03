@@ -906,7 +906,8 @@ class AIResponse(QtWidgets.QWidget):
     
     createWrangleRequested = QtCore.Signal(str)  # vex_code
     nodePathClicked = QtCore.Signal(str)         # 节点路径被点击
-    feedbackGiven = QtCore.Signal(bool)          # 用户反馈 True=👍 False=👎
+    feedbackGiven = QtCore.Signal(object)
+    feedbackReady = QtCore.Signal()
 
     def __init__(self, parent=None, session_node_map: dict = None):
         super().__init__(parent)
@@ -1013,6 +1014,21 @@ class AIResponse(QtWidgets.QWidget):
         status_row.addWidget(self._thumb_down_btn)
 
         self._summary_layout.addLayout(status_row)
+        self._feedback_calls = []
+        self._feedback_details = QtWidgets.QWidget()
+        feedback_row = QtWidgets.QHBoxLayout(self._feedback_details)
+        feedback_row.setContentsMargins(0, 0, 0, 0)
+        self._feedback_reason = QtWidgets.QComboBox()
+        self._feedback_reason.addItems(['原因（可选）', '理解错了', '结果不对', '做了不该做的事', '太慢或卡住'])
+        self._feedback_note = QtWidgets.QLineEdit()
+        self._feedback_note.setMaxLength(500)
+        self._feedback_note.setPlaceholderText('补充说明（可选，回车保存）')
+        self._feedback_note.returnPressed.connect(lambda: self.feedbackGiven.emit(False))
+        self._feedback_reason.activated.connect(lambda *_: self.feedbackGiven.emit(False))
+        feedback_row.addWidget(self._feedback_reason)
+        feedback_row.addWidget(self._feedback_note, 1)
+        self._summary_layout.addWidget(self._feedback_details)
+        self._feedback_details.hide()
         
         # ★ 独立的停止/警示横幅（默认隐藏）—— 与 status_label / content_label
         #   完全解耦，finalize 不会改写它，避免"执行完成/no_reply/Stopped"覆盖提醒。
@@ -1128,6 +1144,7 @@ class AIResponse(QtWidgets.QWidget):
         self.status_label.setText(tr('exec.tool', tool_name))
     
     def add_tool_result(self, tool_name: str, result: str):
+        self._feedback_calls.append({'tool': tool_name, 'result_excerpt': result[:300]})
         """添加工具结果"""
         success = not result.startswith("[err]") and not result.startswith("错误") and not result.startswith("Error")
         clean_result = result.removeprefix("[ok] ").removeprefix("[err] ")
@@ -1419,9 +1436,10 @@ class AIResponse(QtWidgets.QWidget):
             self._copy_btn.setVisible(True)
 
         # ★ 有工具调用时显示反馈按钮（纯问答无 episodic 记忆可反馈）
-        if self._has_execution:
+        if self._has_execution or self._clean_content(self._content):
             self._thumb_up_btn.setVisible(True)
             self._thumb_down_btn.setVisible(True)
+            self.feedbackReady.emit()
 
         # ★ finalize 后用完整正文重渲染一次，避免流式半截 Markdown 影响最终 UI
         content = self._clean_content(self._content)
@@ -1449,18 +1467,21 @@ class AIResponse(QtWidgets.QWidget):
     def _on_feedback(self, positive: bool):
         """用户点击 👍/👎：toggle 逻辑 + 更新按钮视觉 + 发出信号"""
         # 再次点击同一按钮 = 取消反馈
-        if self._feedback_state is positive:
-            self._feedback_state = None
-        else:
-            self._feedback_state = positive
+        self._set_feedback_state(None if self._feedback_state is positive else positive)
+        self.feedbackGiven.emit(self._feedback_state)
+
+    def _set_feedback_state(self, value):
+        self._feedback_state = value
+        self._feedback_details.setVisible(value is False)
+        if value is not False:
+            self._feedback_reason.setCurrentIndex(0)
+            self._feedback_note.clear()
         # 更新按钮选中态
         self._thumb_up_btn.setProperty("active", self._feedback_state is True)
         self._thumb_down_btn.setProperty("active", self._feedback_state is False)
         for btn in (self._thumb_up_btn, self._thumb_down_btn):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        if self._feedback_state is not None:
-            self.feedbackGiven.emit(self._feedback_state)
 
 
 # ============================================================

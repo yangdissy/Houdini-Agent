@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, List, Mapping, Optional
 
 from .cache_records import DEFAULT_TOKEN_STATS, SessionCacheRecord
 
@@ -18,9 +18,11 @@ class SessionState:
     context_summary: str = ''
     token_stats: Dict[str, Any] = field(default_factory=lambda: DEFAULT_TOKEN_STATS.copy())
     todo_data: List[Dict[str, Any]] = field(default_factory=list)
+    context_anchor: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_legacy_dict(cls, session_id: str, data: Mapping[str, Any]) -> "SessionState":
+        anchor = data.get('context_anchor')
         return cls(
             session_id=session_id,
             created_at=data.get('created_at') or datetime.now().isoformat(),
@@ -28,6 +30,7 @@ class SessionState:
             context_summary=data.get('context_summary', ''),
             token_stats=data.get('token_stats') or DEFAULT_TOKEN_STATS.copy(),
             todo_data=data.get('todo_data', []),
+            context_anchor=anchor if isinstance(anchor, dict) else None,
         )
 
     @classmethod
@@ -39,6 +42,7 @@ class SessionState:
             context_summary=record.context_summary,
             token_stats=record.token_stats,
             todo_data=record.todo_data,
+            context_anchor=record.context_anchor,
         )
 
     def update_legacy_dict(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -49,6 +53,8 @@ class SessionState:
             'context_summary': self.context_summary,
             'token_stats': self.token_stats,
         })
+        if self.context_anchor is not None:
+            data['context_anchor'] = dict(self.context_anchor)
         return data
 
     def to_cache_record(self) -> SessionCacheRecord:
@@ -60,4 +66,5 @@ class SessionState:
             context_summary=self.context_summary,
             todo_data=self.todo_data,
             token_stats=self.token_stats,
+            context_anchor=self.context_anchor,
         )

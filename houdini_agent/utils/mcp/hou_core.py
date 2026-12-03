@@ -451,6 +451,31 @@ def snapshot_node_layout(nodes: list) -> Tuple[
     return node_ids, edges, original_positions
 
 
+def snapshot_layout_context(nodes: list) -> Tuple[
+    List[Dict[str, Any]], List[Tuple[str, str]],
+]:
+    """Read the unselected sibling nodes and the wires between them and the selection."""
+    selected = {node.path() for node in nodes}
+    obstacles = []
+    for sibling in nodes[0].parent().children():
+        path = sibling.path()
+        if path not in selected:
+            pos = sibling.position()
+            obstacles.append({
+                "id": path, "x": float(pos[0]), "y": float(pos[1]),
+                "width": _estimated_width(path),
+            })
+    external_edges = []
+    for node in nodes:
+        for input_node in node.inputs() or []:
+            if input_node is not None and input_node.path() not in selected:
+                external_edges.append((input_node.path(), node.path()))
+        for output_node in node.outputs() or []:
+            if output_node.path() not in selected:
+                external_edges.append((node.path(), output_node.path()))
+    return obstacles, external_edges
+
+
 def _layout_columns(
     nodes: list,
     spacing: float = 1.0,
@@ -460,13 +485,119 @@ def _layout_columns(
     if not nodes:
         return
     node_ids, edges, original_positions = snapshot_node_layout(nodes)
+    obstacles, external_edges = snapshot_layout_context(nodes)
     plan = plan_node_layout(
         node_ids, edges, original_positions, method="tidy", spacing=spacing,
         anchor_position=anchor_position,
+        obstacles=obstacles, external_edges=external_edges,
     )
     for node in nodes:
         x, y = plan["positions"].get(node.path(), (0.0, 0.0))
         node.setPosition(hou.Vector2(x, y))
+
+
+_TIDY_H_SPACING = 5.5
+_TIDY_V_SPACING = 2.0
+
+
+def _estimated_width(node_id: str) -> float:
+    return max(3.2, len(node_id.rsplit('/', 1)[-1]) * 0.12 + 2.4)
+
+
+def _fit_groups_into_network(
+    positions: Dict[str, Tuple[float, float]],
+    edges: List[Tuple[str, str, int]],
+    external_edges: List[Tuple[str, str]],
+    obstacles: List[Dict[str, Any]],
+    spacing: float,
+) -> Dict[str, Tuple[float, float]]:
+    """Move each connected group next to the existing nodes it is wired to, clear of the rest."""
+    scale = max(float(spacing or 1.0), 0.2)
+    column = _TIDY_H_SPACING * scale
+    # 1.5 keeps a group placed under its upstream outside the 1.4 vertical overlap band
+    v_gap = max(_TIDY_V_SPACING * scale, 1.5)
+
+    fixed = []
+    outside = {}
+    for item in obstacles:
+        x, y = float(item.get("x", 0.0)), float(item.get("y", 0.0))
+        outside[item.get("id")] = (x, y)
+        fixed.append((x, y, float(item.get("width", 3.2)), float(item.get("height", 1.2))))
+
+    upstream: Dict[str, List[Tuple[float, float]]] = {}
+    downstream: Dict[str, List[Tuple[float, float]]] = {}
+    for src, dst in external_edges:
+        if src in outside and dst in positions:
+            upstream.setdefault(dst, []).append(outside[src])
+        elif dst in outside and src in positions:
+            downstream.setdefault(src, []).append(outside[dst])
+
+    linked: Dict[str, set] = {node_id: set() for node_id in positions}
+    for src, dst, _ in edges:
+        if src in linked and dst in linked:
+            linked[src].add(dst)
+            linked[dst].add(src)
+
+    # Groups wired to existing nodes are placed one by one; the rest keep their tidy arrangement.
+    groups: List[List[str]] = []
+    loose: List[str] = []
+    seen: set = set()
+    for node_id in positions:
+        if node_id in seen:
+            continue
+        group, stack = [], [node_id]
+        seen.add(node_id)
+        while stack:
+            current = stack.pop()
+            group.append(current)
+            fresh = sorted(linked[current] - seen)
+            seen.update(fresh)
+            stack.extend(fresh)
+        if any(member in upstream or member in downstream for member in group):
+            groups.append(group)
+        else:
+            loose.extend(group)
+    if loose:
+        groups.append(loose)
+
+    result = dict(positions)
+    for group in groups:
+        ups = [(spot, positions[m]) for m in group for spot in upstream.get(m, ())]
+        downs = [(spot, positions[m]) for m in group for spot in downstream.get(m, ())]
+        dx = dy = 0.0
+        if ups or downs:
+            links = ups + downs
+            dx = sum(spot[0] - own[0] for spot, own in links) / float(len(links))
+            dy = (
+                min(spot[1] - own[1] for spot, own in ups) - v_gap if ups
+                else max(spot[1] - own[1] for spot, own in downs) + v_gap
+            )
+
+        # Sideways offsets that would put a group node on top of a fixed one.
+        blocked = []
+        for member in group:
+            x, y = positions[member][0] + dx, positions[member][1] + dy
+            width = _estimated_width(member)
+            for fixed_x, fixed_y, fixed_width, fixed_height in fixed:
+                if abs(y - fixed_y) < (1.2 + fixed_height) / 2.0 + 0.2:
+                    reach = max(column, (width + fixed_width) / 2.0 + 0.35)
+                    blocked.append((fixed_x - x - reach, fixed_x - x + reach))
+        merged: List[List[float]] = []
+        for start, end in sorted(blocked):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        offset = next(
+            (end if end <= -start else start for start, end in merged if start < 0.0 < end),
+            0.0,
+        )
+
+        for member in group:
+            x, y = positions[member][0] + dx + offset, positions[member][1] + dy
+            result[member] = (x, y)
+            fixed.append((x, y, _estimated_width(member), 1.2))
+    return result
 
 
 def plan_node_layout(
@@ -478,6 +609,7 @@ def plan_node_layout(
     anchor_position: Optional[Tuple[float, float]] = None,
     pinned_node_ids: Optional[set] = None,
     obstacles: Optional[List[Dict[str, Any]]] = None,
+    external_edges: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Compute one reusable layout plan without calling Houdini APIs."""
     normalized_method = "tidy" if method in ("auto", "columns") else method
@@ -491,6 +623,11 @@ def plan_node_layout(
         )
     else:
         raise ValueError(f"布局方法不支持纯计算预览: {method}")
+
+    if obstacles:
+        positions = _fit_groups_into_network(
+            positions, edges, external_edges or [], obstacles, spacing,
+        )
 
     pinned = set(pinned_node_ids or ()) & set(node_ids)
     for node_id in pinned:
@@ -614,8 +751,8 @@ def _compute_tidy_layout(
     spacing = max(float(spacing or 1.0), 0.2)
     # h_sp: Houdini 节点宽度约 70px (~3.2 hou units)，标签最多 ~20 chars (~2.4 hou units)。
     # 5.5 units 保证最短标签不重叠；长标签通过后续 collision pass 继续推开。
-    h_sp = 5.5 * spacing
-    v_sp = 2.0 * spacing
+    h_sp = _TIDY_H_SPACING * spacing
+    v_sp = _TIDY_V_SPACING * spacing
     order = {node_id: idx for idx, node_id in enumerate(node_ids)}
     node_set = set(node_ids)
     filtered_edges = [

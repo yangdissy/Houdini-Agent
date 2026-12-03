@@ -40,11 +40,10 @@ class NodeContextBar(QtWidgets.QFrame):
 
         lay.addStretch()
 
-        ref_btn = QtWidgets.QPushButton("↻")
+        ref_btn = QtWidgets.QPushButton("R")
         ref_btn.setFixedSize(22, 22)
         ref_btn.setFlat(True)
         ref_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        ref_btn.setToolTip(tr('context.refresh.tooltip'))
         ref_btn.setObjectName("ctxRefreshBtn")
         ref_btn.clicked.connect(self.refreshRequested.emit)
         lay.addWidget(ref_btn)
@@ -470,7 +469,7 @@ SLASH_COMMANDS = [
     ("create_skill", "🛠", "创建 Skill",   "Create Skill",     "描述需求并生成可审查的 Skill 草案", "Describe and draft a reviewable Skill", "scene"),
     # ── 工具 ──
     ("status",    "📊",  "系统状态",     "System Status",    "查看记忆/成长/上下文统计",   "View memory/growth/context stats", "tool"),
-    ("diagnostics", "🧪", "导出诊断",     "Diagnostics",      "导出策略/trace诊断 JSON",    "Export policy/trace diagnostics JSON", "tool"),
+    ("diagnostics", "🧪", "保存纠错数据", "Save troubleshooting data", "保存对话、诊断和事件日志，显示保存路径", "Save chat, diagnostics and events and show their paths", "tool"),
     ("export",    "💾",  "导出训练",     "Export Training",  "导出对话为训练数据",         "Export conversation as training data", "tool"),
     ("image",     "🖼",  "附加图片",     "Attach Image",     "从文件选择图片附加到消息",   "Select image to attach",       "tool"),
     ("help",      "❓",  "帮助",         "Help",             "显示所有可用斜杠命令",       "Show all available commands",   "tool"),

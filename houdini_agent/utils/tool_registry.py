@@ -85,7 +85,7 @@ _READONLY_TOOLS = frozenset({
     'check_errors',
     'verify_network', 'web_search', 'fetch_webpage',
     'search_local_doc', 'get_houdini_node_doc', 'list_skills',
-    'capture_viewport', 'visual_review', 'search_memory', 'preview_layout_nodes',
+    'capture_viewport', 'visual_review', 'capture_network', 'search_memory', 'preview_layout_nodes',
     'get_operation_status', 'list_operation_receipts',
     'inspect_tool_contract', 'search_tool_contracts', 'read_tool_result',
     'inspect_python', 'inspect_frame_range_risk',
@@ -154,6 +154,7 @@ _MUTATING_TOOLS = frozenset({
 
 _EXECUTION_BARRIER_TOOLS = frozenset(
     set(_MUTATING_TOOLS) | {
+        "cook_node",
         "set_update_mode", "temporary_auto_validate_geometry",
         "perf_start_profile", "perf_stop_and_report",
     }
@@ -197,7 +198,7 @@ _DEFAULT_HISTORY_QUERY_TOOLS = frozenset({
     'search_local_doc', 'get_houdini_node_doc',
     'execute_python', 'execute_shell', 'web_search', 'fetch_webpage',
     'run_skill', 'list_skills',
-    'capture_viewport', 'visual_review',
+    'capture_viewport', 'visual_review', 'capture_network',
 })
 
 _DEFAULT_COMPRESSION_OPERATION_TOOLS = frozenset({
@@ -668,12 +669,29 @@ class ToolRegistry:
                 if is_async:
                     async_tools.add(meta.name)
 
-                # 只读工具默认可去重；异步工具不参与当前轮去重缓存。
+                # 只读工具默认可去重；异步工具以及实时/轮询/有状态只读工具不参与去重缓存。
+                _no_dedup_readonly = {
+                    "visual_review", "capture_viewport", "capture_network",
+                    "get_operation_status", "list_operation_receipts", "search_memory",
+                }
+                _static_doc_readonly = {
+                    "search_node_types", "semantic_search_nodes",
+                    "search_local_doc", "get_houdini_node_doc",
+                    "list_skills", "inspect_tool_contract",
+                    "search_tool_contracts", "read_tool_result",
+                    "build_pdg_expression",
+                }
                 if readonly and not is_async:
-                    if meta.name not in {"visual_review", "capture_viewport"}:
+                    if meta.name not in _no_dedup_readonly:
                         dedup_tools.add(meta.name)
                     batch_readonly_tools.add(meta.name)
-                    if meta.cache_invalidation:
+                    # 所有依赖 Houdini 场景状态的只读查询（含 USD/LOP、TOP/PDG、inspect_python 等）
+                    # 在场景变更/执行屏障后都应失效，防止跨写脏读。
+                    if meta.cache_invalidation or (
+                        meta.name in dedup_tools
+                        and meta.runtime == "houdini"
+                        and meta.name not in _static_doc_readonly
+                    ):
                         cache_invalidate_tools.add(meta.name)
 
                 # 网络写操作会导致结构缓存失效。
@@ -861,7 +879,7 @@ class ToolRegistry:
             'verify_network', 'visual_review',
         },
         'visual': {
-            'visual_review',
+            'visual_review', 'capture_network',
         },
         'connection': {
             'get_node_connections', 'suggest_connection',
@@ -928,7 +946,7 @@ class ToolRegistry:
         },
         'layout': {
             'layout_nodes', 'create_network_box', 'add_nodes_to_box',
-            'set_network_box_comment', 'preview_layout_nodes',
+            'set_network_box_comment', 'preview_layout_nodes', 'capture_network',
         },
         'usd': {
             'get_usd_prim_info', 'get_usd_layer_stack',

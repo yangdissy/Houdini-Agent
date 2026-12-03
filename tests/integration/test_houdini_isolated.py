@@ -16,7 +16,7 @@ SCENARIO_SCRIPT = Path(__file__).parent / "houdini_scenarios.py"
     "scenario",
     [
         "mutation_undo", "update_mode_restore", "hip_save_reload",
-        "schema_handler_contract", "failure_recovery",
+        "schema_handler_contract", "failure_recovery", "iterative_scene_edits",
     ],
 )
 def test_real_houdini_scenario(hython_executable, tmp_path, scenario):

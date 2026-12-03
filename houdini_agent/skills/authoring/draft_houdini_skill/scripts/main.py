@@ -221,6 +221,7 @@ def _interview(name, intent, category, parameters, examples, requires_hou,
 def run(name=None, intent=None, category=None, parameters=None, examples=None, requires_hou=None,
         modifies_scene=None, risk_level=None, answers=None, confirmed=False):
     """Return a reviewable Skill draft without writing or executing it."""
+    design = None
     direct_draft = name is not None and intent is not None and category is not None and answers is None
     if not direct_draft:
         question, design = _interview(
@@ -272,7 +273,7 @@ def run(name=None, intent=None, category=None, parameters=None, examples=None, r
         review_checks.append("Return a blueprint only; execute it through create_nodes_batch with dry_run=True first.")
 
     evals = [
-        {"id": index + 1, "prompt": str(prompt), "expected_output": intent}
+        {"id": index + 1, "prompt": str(prompt), "expected_output": design["expected_result"] if design else intent}
         for index, prompt in enumerate((examples or [])[:3]) if str(prompt).strip()
     ]
     skill_markdown, skill_source = _render_skill(
@@ -280,6 +281,9 @@ def run(name=None, intent=None, category=None, parameters=None, examples=None, r
         bool(requires_hou), bool(modifies_scene),
     )
     skill_root = f"houdini_agent/skills/{category}/{name}"
+    if design:
+        skill_markdown += f"\n## Expected result\n\n{design['expected_result']}\n\n## Stop conditions\n\n{design['boundaries']}\n"
+        review_checks.append(f"Verify stop conditions: {design['boundaries']}")
     return {
         "status": "ready",
         "name": name,

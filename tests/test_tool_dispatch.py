@@ -83,6 +83,51 @@ class ToolDispatchPathTest(unittest.TestCase):
         # 不强制 result，只验证对象具备该派发入口且未被迁移破坏
         self.assertTrue(hasattr(tab, "_execute_tool_with_policy"))
 
+    def test_capture_network_frames_then_grabs_in_a_second_main_thread_call(self):
+        runner = mock.Mock()
+        runner._agent_mode = True
+        runner._plan_mode = False
+        runner._confirm_mode = False
+        runner._houdini_main_thread_executor = None
+        runner.client.is_stop_requested.return_value = False
+        runner._authorize_registry_dispatch.return_value = {
+            "allowed": True,
+            "meta": mock.Mock(runtime="houdini", requires_confirmation=False),
+        }
+        runner._execute_tool_in_main_thread.side_effect = [
+            {"success": True, "_capture_pending": True},
+            {"success": True, "result": "captured"},
+        ]
+        args = {"node_paths": ["/obj/geo1/box1"]}
+
+        with mock.patch("houdini_agent.core.tool_execution_mixin.time.sleep") as sleep:
+            result = AITab._execute_tool_impl(runner, "capture_network", args)
+
+        self.assertEqual(result["result"], "captured")
+        self.assertEqual(runner._execute_tool_in_main_thread.call_args_list, [
+            mock.call("capture_network", args),
+            mock.call("capture_network", {"node_paths": ["/obj/geo1/box1"], "_stage": "grab"}),
+        ])
+        sleep.assert_called_once()
+
+    def test_capture_network_failure_while_framing_skips_the_grab_call(self):
+        runner = mock.Mock()
+        runner._agent_mode = True
+        runner._plan_mode = False
+        runner._confirm_mode = False
+        runner._houdini_main_thread_executor = None
+        runner.client.is_stop_requested.return_value = False
+        runner._authorize_registry_dispatch.return_value = {
+            "allowed": True,
+            "meta": mock.Mock(runtime="houdini", requires_confirmation=False),
+        }
+        runner._execute_tool_in_main_thread.return_value = {"success": False, "error": "no editor"}
+
+        result = AITab._execute_tool_impl(runner, "capture_network", {})
+
+        self.assertEqual(result["error"], "no editor")
+        runner._execute_tool_in_main_thread.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

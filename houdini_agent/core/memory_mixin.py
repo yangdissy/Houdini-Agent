@@ -55,6 +55,13 @@ class MemoryMixin:
                     print("[Memory] 团队记忆快照已同步")
                 except Exception as e:
                     print(f"[Memory] 团队记忆启动同步跳过 (非致命): {e}")
+                try:
+                    from .prompt_manager import warm_labs_catalog_cache
+
+                    if warm_labs_catalog_cache():
+                        self._promptCatalogReady.emit()
+                except Exception as e:
+                    print(f"[Prompts] Labs catalog 预热跳过 (非致命): {e}")
             except Exception as e:
                 print(f"[Memory] 初始化失败 (非致命): {e}")
                 self._memory_initialized = False
@@ -506,7 +513,7 @@ class MemoryMixin:
             episodic_id = reflect_result.get('episodic_id')
             if episodic_id:
                 try:
-                    self._episodicRecorded.emit(episodic_id)
+                    self._episodicRecorded.emit(episodic_id, result.get('_feedback_token', ''))
                 except Exception:
                     pass
 

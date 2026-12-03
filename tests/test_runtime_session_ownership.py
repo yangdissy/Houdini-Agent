@@ -35,12 +35,16 @@ class _Response:
     def __init__(self):
         self.finalized = False
         self.statuses = []
+        self.warning = None
 
     def finalize(self):
         self.finalized = True
 
     def add_status(self, status):
         self.statuses.append(status)
+
+    def show_warning(self, text):
+        self.warning = text
 
 
 class _Client:
@@ -226,7 +230,8 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
             "role": "assistant", "content": "[Error] boom",
         })
         self.assertEqual(runtime._sessions["B"]["conversation_history"], history_b)
-        self.assertEqual(response_a.statuses, ["Error: boom"])
+        self.assertEqual(response_a.statuses, ["请求失败"])
+        self.assertEqual(response_a.warning, "boom")
         self.assertIsNone(runtime._agent_session_id)
         self.assertEqual(runtime._session_id, "B")
 

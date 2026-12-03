@@ -566,6 +566,14 @@ class ToolExecutionMixin:
                 from ..skills import is_hou_free_skill
                 if is_hou_free_skill((kwargs or {}).get("skill_name", "")):
                     return self._execute_tool_in_bg(tool_name, kwargs)
+
+            if tool_name == "capture_network":
+                # Houdini 只在主线程空闲时重绘网络编辑器：先框选，让出主线程，再抓图
+                framed = self._execute_tool_in_main_thread(tool_name, kwargs)
+                if not framed.get("_capture_pending"):
+                    return framed
+                time.sleep(0.3)
+                return self._execute_tool_in_main_thread(tool_name, dict(kwargs, _stage="grab"))
             
             # 其他工具需要在主线程执行（Houdini hou 模块操作）
             return self._execute_tool_in_main_thread(tool_name, kwargs)
@@ -638,12 +646,22 @@ class ToolExecutionMixin:
             ]
         return [self._execute_tool_with_todo(tool_name, **dict(kwargs or {})) for tool_name, kwargs in batch]
 
-    def _on_execute_tool_batch_main_thread(self, batch: list):
+    @QtCore.Slot()
+    def _on_execute_tool_batch_main_thread(self, batch=None):
         """在主线程批量执行只读工具的槽函数
 
         所有工具在主线程依次执行（它们是快速的只读查询），
         然后将结果列表一次性放入队列返回给调用线程。
         """
+        if batch is None:
+            pending_q = getattr(self, '_pending_tool_batch_queue', None)
+            if pending_q is not None:
+                try:
+                    batch = pending_q.get_nowait()
+                except Exception:
+                    return
+            else:
+                return
         executor = getattr(self, '_houdini_main_thread_executor', None)
         operation_id = None
         request_batch = []
@@ -805,8 +823,8 @@ class ToolExecutionMixin:
             return None
         return {'created': created, 'deleted': deleted}
 
-    @QtCore.Slot(str, dict)
-    def _on_execute_tool_main_thread(self, tool_name: str, kwargs: dict):
+    @QtCore.Slot()
+    def _on_execute_tool_main_thread(self, tool_name=None, kwargs=None):
         """在主线程执行工具（槽函数）
         
         注意：此方法在主线程中执行，直接操作 Houdini API 是安全的。
@@ -823,6 +841,14 @@ class ToolExecutionMixin:
         执行完毕后恢复原模式。这样 setDisplayFlag/connect 等操作不会
         立即触发耗时的场景 cook，避免阻塞主线程导致死锁。
         """
+        if tool_name is None and kwargs is None:
+            pending_q = getattr(self, '_pending_tool_request_queue', None)
+            if pending_q is None:
+                return
+            try:
+                tool_name, kwargs = pending_q.get_nowait()
+            except Exception:
+                return
         # ★ 主线程断言（调试辅助：如果在非主线程执行，输出警告）
         _app = QtWidgets.QApplication.instance()
         if _app and _app.thread() != QtCore.QThread.currentThread():

@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Diagnostics export payload tests."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 from tests.test_import_smoke import (
     _install_hou_stub,
@@ -19,6 +21,37 @@ from houdini_agent.ui.ai_tab import AITab
 
 
 class DiagnosticsPayloadTest(unittest.TestCase):
+    def test_diagnostics_command_saves_and_reports_session_paths(self):
+        tab = object.__new__(AITab)
+        tab._session_id = 'selected'
+        tab._conversation_history = [{'role': 'user', 'content': '请检查节点'}]
+        tab._sessions = {'selected': {'conversation_history': tab._conversation_history}}
+        tab.session_tabs = Mock()
+        tab.session_tabs.count.return_value = 1
+        tab.session_tabs.tabData.return_value = 'selected'
+        tab.session_tabs.tabText.return_value = 'Chat 1'
+        tab._save_current_session_state = Mock()
+        tab._add_user_message = Mock()
+        tab._add_ai_response = Mock()
+        tab._build_diagnostics_payload = lambda: {
+            'calls': [], 'policy': {'timeline': []}, 'harness': {'executor_trace': []},
+            'external_jobs': {'events': [], 'runtime_configured': False}}
+        with TemporaryDirectory() as folder:
+            tab._cache_dir = Path(folder)
+            events = tab._get_session_diagnostics_jsonl_path()
+            events.write_text('{"event_type":"failure"}\n', encoding='utf-8')
+            self.assertTrue(tab._execute_slash_command(*tab._parse_slash_command('/diagnostics')))
+            tab._add_user_message.assert_called_once_with('[/diagnostics]')
+            reply = tab._add_ai_response.return_value.set_content.call_args[0][0]
+            chat = Path(folder) / 'session_selected.json'
+            diagnostics, = events.parent.glob('diagnostics_selected_*.json')
+            self.assertIn('请检查节点', chat.read_text(encoding='utf-8'))
+            self.assertEqual([json.loads(line)['event_type'] for line in events.read_text().splitlines()],
+                             ['failure', 'diagnostics_requested'])
+            for path in (chat, diagnostics, events):
+                self.assertIn(str(path.resolve()), reply)
+            self.assertFalse(list(Path(folder).rglob('*.zip')))
+
     def test_payload_omits_conversation_content_and_bounds_records(self):
         tab = object.__new__(AITab)
         tab._session_id = "abc123"
@@ -33,7 +66,6 @@ class DiagnosticsPayloadTest(unittest.TestCase):
             {"role": "assistant", "content": "secret assistant reply"},
         ]
         tab._is_running = False
-        tab._harness_v2_enabled = True
         tab._policy_retry_limit = 2
         tab._pending_user_switch = None
         tab._token_stats = {"total_tokens": 12}

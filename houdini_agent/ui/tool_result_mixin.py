@@ -21,6 +21,14 @@ class ToolResultMixin:
         """添加工具结果到执行流程（自动压缩长结果）"""
         result_text = str(result.get('result', result.get('error', '')))
         success = result.get('success', True)
+        if name in ('run_skill', 'get_skill_instructions') and isinstance(arguments, dict):
+            resp = self._agent_response or self._current_response
+            if resp is not None and hasattr(resp, '_feedback_calls'):
+                params = arguments.get('params') or {}
+                resp._feedback_calls.append({'tool': name, 'skill': arguments.get('skill_name'),
+                                             'success': result.get('success'),
+                                             'flags': {key: value for key, value in params.items()
+                                                       if type(value) is bool} if isinstance(params, dict) else {}})
         
         # ★ 从工具结果和参数中提取节点路径，用于后处理裸节点名
         self._collect_node_paths_from_tool(result, arguments)
@@ -47,7 +55,7 @@ class ToolResultMixin:
                 invoke_on_main(self, "_add_tool_result_ui", name, short)
                 # ★ 如果 execute_python 导致了节点变更，额外生成 checkpoint
                 if result.get('_node_changes'):
-                    self._addNodeOperation.emit(name, result)
+                    self._emit_node_operation(name, result)
                 return
         
         # === execute_shell 专用展示 ===
@@ -68,14 +76,14 @@ class ToolResultMixin:
         
         # ★ 通用节点变更检测：任何工具如果通过 before/after 快照检测到节点变更，生成 checkpoint
         if result.get('_node_changes') and result.get('success'):
-            self._addNodeOperation.emit(name, result)
+            self._emit_node_operation(name, result)
         
         # 检查是否是节点操作，需要高亮显示
         # 但如果是失败的操作，也要显示错误信息
         if name in ('create_node', 'create_nodes_batch', 'create_wrangle_node', 'delete_node', 'set_node_parameter'):
             if result.get('success'):
-                # 成功时使用节点操作标签（直接传 dict，避免 JSON 序列化开销）
-                self._addNodeOperation.emit(name, result)
+                # 成功时使用节点操作标签（通过线程安全队列传递 dict，避免 PySide6 Signal(object) 崩溃）
+                self._emit_node_operation(name, result)
                 # 同时设置 ToolCallItem 结果（折叠式，可展开查看完整内容）
                 invoke_on_main(self, "_add_tool_result_ui", name, f"[ok] {result_text}")
                 return
@@ -284,10 +292,24 @@ class ToolResultMixin:
             self._streaming_preview_tool = ""
             self._streaming_last_code = ""
 
-    @QtCore.Slot(str, str)
-    def _on_add_node_operation(self, name: str, result: dict):
+    def _emit_node_operation(self, name: str, result: dict):
+        """线程安全地将节点操作载荷入队并发射无参信号（规避 PySide6 跨线程 Signal(object/dict) 段错误）。"""
+        import queue as _q
+        self.__dict__.setdefault('_pending_node_op_queue', _q.Queue()).put((name, result))
+        self._addNodeOperation.emit()
+
+    @QtCore.Slot()
+    def _on_add_node_operation(self, name=None, result=None):
         """处理节点操作高亮显示"""
         try:
+            if name is None and result is None:
+                pending_q = getattr(self, '_pending_node_op_queue', None)
+                if pending_q is None:
+                    return
+                try:
+                    name, result = pending_q.get_nowait()
+                except Exception:
+                    return
             # ★ 工具执行完毕 → 结束流式预览
             if name in self._VEX_TOOLS:
                 self._finalize_streaming_preview()

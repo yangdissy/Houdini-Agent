@@ -296,7 +296,17 @@ class RuntimeStateMixin:
         finally:
             self._pre_agent_update_mode = None
 
-    def _on_agent_done(self, result: dict):
+    @QtCore.Slot()
+    def _on_agent_done(self, result=None):
+        if result is None:
+            pending_q = getattr(self, '_pending_agent_done_queue', None)
+            if pending_q is not None:
+                try:
+                    result = pending_q.get_nowait()
+                except Exception:
+                    result = None
+        if not isinstance(result, dict):
+            result = {}
         self._fire_session_hook('on_session_end', self._agent_session_id or self._session_id)
 
         self._main_thread_busy = False
@@ -324,10 +334,27 @@ class RuntimeStateMixin:
 
         tool_calls_history = result.get('tool_calls_history', [])
         new_messages = result.get('new_messages', [])
-        if new_messages:
+        compacted_history = result.get('compacted_history')
+        if result.get('compacted') and isinstance(compacted_history, list) and compacted_history:
+            history[:] = []
+            for message in compacted_history:
+                if not isinstance(message, dict):
+                    continue
+                clean = message.copy()
+                clean.pop('reasoning_content', None)
+                clean.pop('thinking_blocks', None)
+                if clean.get('role') == 'assistant' and isinstance(clean.get('content'), str):
+                    clean['content'] = strip_memory_usage(clean['content']).strip()
+                history.append(clean)
+            self._ctx_anchor = None
+            target_sid = self._agent_session_id or self._session_id
+            if target_sid in getattr(self, '_sessions', {}):
+                self._sessions[target_sid]['context_anchor'] = None
+        elif new_messages:
             for message in new_messages:
                 clean = message.copy()
                 clean.pop('reasoning_content', None)
+                clean.pop('thinking_blocks', None)
                 if clean.get('role') == 'assistant' and isinstance(clean.get('content'), str):
                     clean['content'] = strip_memory_usage(clean['content']).strip()
                 if message is new_messages[-1] and message.get('role') == 'assistant' and not message.get('tool_calls'):
@@ -396,7 +423,8 @@ class RuntimeStateMixin:
             stats['output_tokens'] += usage.get('completion_tokens', 0)
             stats['reasoning_tokens'] = stats.get('reasoning_tokens', 0) + usage.get('reasoning_tokens', 0)
             stats['cache_read'] += usage.get('cache_hit_tokens', 0)
-            stats['cache_write'] += usage.get('cache_miss_tokens', 0)
+            stats['cache_write'] = stats.get('cache_write', 0) + usage.get('cache_write_tokens', 0)
+            stats['cache_miss'] = stats.get('cache_miss', 0) + usage.get('cache_miss_tokens', 0)
             stats['total_tokens'] += usage.get('total_tokens', 0)
             stats['requests'] += 1
 
@@ -409,6 +437,7 @@ class RuntimeStateMixin:
                 cache_hit=usage.get('cache_hit_tokens', 0),
                 cache_miss=usage.get('cache_miss_tokens', 0),
                 reasoning_tokens=usage.get('reasoning_tokens', 0),
+                cache_write=usage.get('cache_write_tokens', 0),
             )
             stats['estimated_cost'] = stats.get('estimated_cost', 0.0) + this_cost
 
@@ -416,6 +445,37 @@ class RuntimeStateMixin:
             if not hasattr(self, '_call_records'):
                 self._call_records = []
             self._call_records.extend(new_call_records)
+            # ★ 更新真实 API 上下文 token 锚点（最近一次请求的 input + (output - reasoning)）
+            last_valid_rec = None
+            for rec in reversed(new_call_records):
+                if isinstance(rec, dict) and int(rec.get('input_tokens') or 0) > 0:
+                    last_valid_rec = rec
+                    break
+            if last_valid_rec is not None:
+                rec_in = int(last_valid_rec.get('input_tokens') or 0)
+                rec_out = int(last_valid_rec.get('output_tokens') or 0)
+                rec_reason = int(last_valid_rec.get('reasoning_tokens') or 0)
+                actual_ctx = max(0, rec_in + max(0, rec_out - rec_reason))
+                anchor = {
+                    'tokens': actual_ctx,
+                    'hist_len': len(history),
+                }
+                try:
+                    if hasattr(self, '_calculate_heuristic_context_tokens') and (
+                        not self._agent_session_id or self._agent_session_id == self._session_id
+                    ):
+                        h_est = self._calculate_heuristic_context_tokens()
+                        if h_est > 0:
+                            ratio = round(min(2.0, max(0.2, float(actual_ctx) / float(h_est))), 3)
+                            anchor['ratio'] = ratio
+                            self._ctx_ratio = ratio
+                except Exception:
+                    pass
+                target_sid = self._agent_session_id or self._session_id
+                if target_sid in getattr(self, '_sessions', {}):
+                    self._sessions[target_sid]['context_anchor'] = anchor
+                if not self._agent_session_id or self._agent_session_id == self._session_id:
+                    self._ctx_anchor = anchor
             call_rows = []
             for record in new_call_records:
                 if not isinstance(record, dict):
@@ -444,13 +504,15 @@ class RuntimeStateMixin:
                 self._update_token_stats_display()
 
             cache_hit = usage.get('cache_hit_tokens', 0)
+            cache_write = usage.get('cache_write_tokens', 0)
             cache_miss = usage.get('cache_miss_tokens', 0)
+            prompt_toks = usage.get('prompt_tokens', 0) or (cache_hit + cache_write + cache_miss)
             cache_rate = usage.get('cache_hit_rate', 0)
             harness_trace = usage.get('harness_trace', [])
 
-            if cache_hit > 0 or cache_miss > 0:
+            if cache_hit > 0 and prompt_toks > 0:
                 rate_percent = cache_rate * 100
-                self._addStatus.emit(f"Cache: {cache_hit}/{cache_hit+cache_miss} ({rate_percent:.0f}%)")
+                self._addStatus.emit(f"Cache: {cache_hit}/{prompt_toks} ({rate_percent:.0f}%)")
 
             if harness_trace:
                 if not hasattr(self, '_harness_trace_records'):
@@ -509,6 +571,7 @@ class RuntimeStateMixin:
             reflect_result['final_content'] = final_content
             reflect_result['_memory_recall'] = getattr(self, '_pending_memory_reinforcement', None) or {}
             reflect_result['_memory_session_id'] = self._agent_session_id or self._session_id
+            reflect_result['_feedback_token'] = getattr(self._agent_response or self._current_response, '_feedback_token', '')
             self._pending_memory_reinforcement = None
             def do_reflect():
                 self._reflect_after_task(reflect_result, reflect_params)
@@ -548,7 +611,8 @@ class RuntimeStateMixin:
         try:
             if response:
                 response.finalize()
-                response.add_status(f"Error: {error}")
+                response.add_status(tr('status.error'))
+                response.show_warning(error)
         except RuntimeError:
             pass
 

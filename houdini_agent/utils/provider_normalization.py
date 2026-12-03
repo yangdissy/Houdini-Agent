@@ -20,6 +20,7 @@ class ModelCapabilities:
     glm47: bool
     temperature_one: bool
     max_tokens_parameter: str
+    omit_temperature: bool = False
 
 
 def normalize_model_id(model: str) -> str:
@@ -42,6 +43,7 @@ def model_capabilities(model: str) -> ModelCapabilities:
     lowered = model_id.lower()
     deepseek_v4 = "deepseek-v4" in lowered
     deepseek_v4_pro = deepseek_v4 and "v4-pro" in lowered
+    omit_temperature = lowered.startswith(("o1", "o3", "o4"))
     temperature_one = (
         "k2" in lowered
         or lowered.startswith("k3")
@@ -61,11 +63,30 @@ def model_capabilities(model: str) -> ModelCapabilities:
         glm47=lowered == "glm-4.7",
         temperature_one=temperature_one,
         max_tokens_parameter=max_tokens_parameter,
+        omit_temperature=omit_temperature,
     )
 
 
+def uses_native_thinking(provider: str, model: str, enable_thinking: bool = True) -> bool:
+    """判断当前 (provider, model) 是否走原生推理/thinking 协议，无需注入 <think> XML 样板。"""
+    if not enable_thinking:
+        return False
+    provider_id = (provider or "openai").lower()
+    caps = model_capabilities(model)
+    if caps.reasoning or caps.omit_temperature:
+        return True
+    if protocol_for(provider_id, model) == "anthropic":
+        return True
+    if provider_id in ("deepseek", "siliconflow") and caps.deepseek_v4:
+        return True
+    return False
+
+
 def payload_temperature(model: str, temperature: Optional[float]) -> Optional[float]:
-    if model_capabilities(model).temperature_one:
+    caps = model_capabilities(model)
+    if caps.omit_temperature:
+        return None
+    if caps.temperature_one:
         return 1
     if temperature is None:
         return None
@@ -91,7 +112,10 @@ def normalize_openai_parameters(
     if max_tokens:
         parameters[capabilities.max_tokens_parameter] = max_tokens
 
-    if capabilities.model.lower().startswith("gpt-5.6") and tools_present:
+    if tools_present and (
+        capabilities.model.lower().startswith("gpt-5.6")
+        or (provider_id == "of3d" and capabilities.model.lower().startswith("gpt-6-"))
+    ):
         parameters["reasoning_effort"] = "none"
 
     if capabilities.glm47 and provider_id == "glm" and enable_thinking:

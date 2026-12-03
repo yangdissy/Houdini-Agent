@@ -312,4 +312,4 @@ KazamaSuichiku (upstream) · fork adaptations by yangdi
 
 ## License
 
-MIT
+Houdini-Agent's own code is licensed under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version (`GPL-3.0-or-later`). Third-party components retain their respective licenses. This change does not revoke the MIT license for copies previously distributed under it.

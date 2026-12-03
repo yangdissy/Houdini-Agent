@@ -12,6 +12,7 @@
 import os
 import re
 import hashlib
+import threading
 import numpy as np
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
@@ -31,6 +32,7 @@ _MODEL_CACHE_DIR = Path(__file__).parent.parent.parent / "cache" / "memory" / "e
 # 全局单例
 # ============================================================
 _embedder_instance = None
+_embedder_lock = threading.Lock()
 
 
 class LocalEmbedder:
@@ -348,6 +350,19 @@ class LocalEmbedder:
 
         return tokens
 
+    def lexical_query_pattern(self, text: str) -> re.Pattern:
+        """Match full query words, CJK bigrams or their bilingual aliases before hashing."""
+        terms = set()
+        for token, weight in self._tokenize_bilingual(text):
+            if weight < 2.5 or token in {"什么", "怎么", "如何", "哪些", "what", "how", "which"}:
+                continue
+            term = token.partition(":")[2] if token.startswith("alias:") else token
+            if self._CJK_RE.fullmatch(term):
+                terms.add(re.escape(term))
+            else:
+                terms.add(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+        return re.compile("|".join(sorted(terms)) or r"(?!)", re.IGNORECASE)
+
     def _encode_fallback(self, text: str) -> np.ndarray:
         """双语词法哈希向量。
 
@@ -426,5 +441,7 @@ def get_embedder(model_name: str = DEFAULT_MODEL) -> LocalEmbedder:
     """获取全局 Embedding 编码器实例（单例）"""
     global _embedder_instance
     if _embedder_instance is None:
-        _embedder_instance = LocalEmbedder(model_name)
+        with _embedder_lock:
+            if _embedder_instance is None:
+                _embedder_instance = LocalEmbedder(model_name)
     return _embedder_instance
