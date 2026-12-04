@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Structured post-write verification for external MCP mutation candidates."""
 
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.test_import_smoke import _install_hou_stub, _install_thirdparty_stubs
 
@@ -43,6 +44,35 @@ class _Node:
 
 
 class ExternalMCPMutationVerificationTest(unittest.TestCase):
+    def test_final_wiring_reads_target_slot_and_upstream_output_without_cook(self):
+        client = object.__new__(HoudiniMCP)
+        source = _Node("/obj/geo/split1")
+        target = Mock()
+        target.path.return_value = "/obj/geo/merge1"
+        wire = Mock()
+        wire.inputIndex.return_value = 2
+        wire.inputNode.return_value = source
+        wire.outputIndex.return_value = 1
+        target.inputConnections.return_value = (wire,)
+        target.errors.return_value = target.warnings.return_value = ()
+        nodes = {target.path(): target, source.path(): source}
+        edge = {"from": source.path(), "output": 1, "to": target.path(), "input": 2}
+        args = {"node_paths": list(nodes), "expected_connections": [edge]}
+        with patch("houdini_agent.utils.mcp.client.hou") as host:
+            host.node.side_effect = nodes.get
+            result = client._tool_validate_node_network(args)
+            self.assertEqual(json.loads(result["result"])["verified_connections"], [edge])
+            wire.outputIndex.return_value = 0
+            mismatch = client._tool_validate_node_network(args)
+            self.assertFalse(mismatch["success"])
+            self.assertIn(source.path() + "[0]", mismatch["error"])
+            self.assertIn(target.path() + "[2]", mismatch["error"])
+            wire.inputIndex.return_value = 1
+            self.assertIn("disconnected", client._tool_validate_node_network(args)["error"])
+            target.inputConnections.side_effect = RuntimeError("unavailable")
+            self.assertFalse(client._tool_validate_node_network(args)["success"])
+        target.cook.assert_not_called()
+
     def test_create_nodes_batch_enforces_hard_limits_before_mutation(self):
         client = object.__new__(HoudiniMCP)
         calls = []

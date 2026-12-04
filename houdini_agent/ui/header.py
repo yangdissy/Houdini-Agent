@@ -6,7 +6,7 @@ Header UI 构建 — 顶部设置栏（模型选择、Provider、Web/Think 开�
 样式由全局 style_template.qss 通过 objectName 选择器控制。
 """
 
-from houdini_agent.qt_compat import QtWidgets, QtCore
+from houdini_agent.qt_compat import QtWidgets, QtCore, QtGui
 from .i18n import tr, get_language, set_language, language_changed
 from ..utils.dev_feature_toggles import is_dev_reload_enabled
 from ..utils.team_memory_settings import is_team_export_enabled, set_team_export_enabled
@@ -26,7 +26,7 @@ class HeaderMixin:
     """顶部设置栏构建与交互逻辑"""
 
     def _build_header(self) -> QtWidgets.QWidget:
-        """顶部设置栏 — 单行：Provider + Model + keyStatus + Web + Think + ⋯ 溢出菜单"""
+        """顶部设置栏 — 单行：Provider + Model + keyStatus + ⋯ 溢出菜单"""
         header = QtWidgets.QFrame()
         header.setObjectName("headerFrame")
         
@@ -34,7 +34,7 @@ class HeaderMixin:
         outer.setContentsMargins(8, 4, 8, 4)
         outer.setSpacing(0)
         
-        # -------- 单行：Provider + Model + keyStatus + Web + Think + ⋯ --------
+        # -------- 单行：Provider + Model + keyStatus + ⋯ --------
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
         
@@ -233,16 +233,15 @@ class HeaderMixin:
         row.addWidget(self.user_label)
         
         # Web / Think 开关
-        self.web_check = QtWidgets.QCheckBox("Web")
-        self.web_check.setObjectName("chkWeb")
+        action_type = QtGui.QAction if hasattr(QtGui, 'QAction') else QtWidgets.QAction
+        self.web_check = action_type(self)
+        self.web_check.setCheckable(True)
         self.web_check.setChecked(True)
-        row.addWidget(self.web_check)
         
-        self.think_check = QtWidgets.QCheckBox("Think")
-        self.think_check.setObjectName("chkThink")
+        self.think_check = action_type(self)
+        self.think_check.setCheckable(True)
         self.think_check.setChecked(True)
         self.think_check.setToolTip(tr('header.think.tooltip'))
-        row.addWidget(self.think_check)
         
         # ⋯ 溢出菜单按钮
         self.btn_overflow = QtWidgets.QPushButton("···")
@@ -298,6 +297,24 @@ class HeaderMixin:
         # OF3D 内置 key，不暴露 API Key 入口
         if self._current_provider() != 'of3d':
             menu.addAction(tr('header.menu.api_key'), self.btn_key.click)
+        if self._current_provider() == 'of3d' and self.model_combo.currentText().startswith('gpt-'):
+            effort_menu = menu.addMenu(tr('header.menu.reasoning_effort'))
+            effort_menu.setEnabled(not self._is_running)
+            for level in ('default', 'low', 'medium', 'high'):
+                label = tr('header.menu.server_default') if level == 'default' else level.capitalize()
+                action = effort_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(self.client.of3d_reasoning_effort == level)
+                action.triggered.connect(lambda checked=False, value=level: self._set_of3d_reasoning_effort(value))
+            effort_menu.addSeparator()
+            self.think_check.setText(tr('header.menu.reasoning_summary'))
+            effort_menu.addAction(self.think_check)
+        else:
+            self.think_check.setText(tr('header.menu.enable_think'))
+            menu.addAction(self.think_check)
+        tools_menu = menu.addMenu(tr('header.menu.tools'))
+        self.web_check.setText(tr('header.menu.allow_web'))
+        tools_menu.addAction(self.web_check)
         menu.addAction(tr('header.menu.cache'), self.btn_cache.click)
         menu.addAction(tr('header.menu.optimize'), self.btn_optimize.click)
         menu.addAction(tr('correction.menu_label'), self._slash_diagnostics)

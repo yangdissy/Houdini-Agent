@@ -215,6 +215,42 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
         self.assertIsNone(runtime._agent_session_id)
         self.assertEqual(runtime._session_id, "B")
 
+    def test_request_assembled_after_switch_reads_only_origin_history(self):
+        from unittest import mock
+        from houdini_agent.core.memory_mixin import MemoryMixin
+        from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+
+        runtime = _Runtime()
+        runtime._context_summary = 'summary of A'
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            self._start_on_a_then_switch_to_b(runtime)
+        runtime._context_summary = 'summary of B'
+        runtime._cached_prompt_no_think = 'system'
+        runtime._get_personality_injection = runtime._get_user_rules_injection = lambda: ''
+        runtime._build_manual_mode_directive = lambda **kwargs: ''
+        runtime._fix_message_alternation = lambda messages: messages
+        runtime._auto_rag_retrieve = lambda *args, **kwargs: ''
+        runtime._activate_long_term_memory = lambda message, scene_context: MemoryMixin._build_memory_query(runtime, message)
+        runtime._get_context_reminder = lambda: ''
+        runtime._select_agent_tools_for_message = lambda *args, **kwargs: []
+        runtime._auto_optimize = False
+        runtime.client = mock.Mock()
+        runtime.client.is_stop_requested.return_value = False
+        runtime._agentError = mock.Mock()
+        runtime.token_optimizer = mock.Mock()
+        with mock.patch('houdini_agent.core.send_orchestrator_mixin.finalize_context_request',
+                        side_effect=RuntimeError('stop before provider')) as finalize:
+            SendOrchestratorMixin._run_agent(runtime, dict(provider='test', model='test', use_agent=True,
+                use_web=False, use_think=False, context_limit=16000, user_message='continue'))
+        runtime._agentError.emit.assert_called_once_with('RuntimeError: stop before provider')
+        messages = finalize.call_args.args[0].messages()
+        contents = [message['content'] for message in messages]
+        self.assertIn('from A', contents)
+        self.assertIn('continue\nfrom A', contents)
+        self.assertIn('summary of A', contents)
+        self.assertNotIn('from B', str(contents))
+        self.assertNotIn('summary of B', contents)
+
     def test_agent_error_after_switch_updates_origin_session_only(self):
         runtime = _Runtime()
         history_a = runtime._sessions["A"]["conversation_history"]

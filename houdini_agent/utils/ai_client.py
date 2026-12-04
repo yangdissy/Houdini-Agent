@@ -1022,6 +1022,12 @@ HOUDINI_TOOLS = [
                 "properties": {
                     "root_path": {"type": "string", "description": "验证根路径，默认 '/obj'"},
                     "node_paths": {"type": "array", "items": {"type": "string"}, "description": "可选，只验证指定节点列表"},
+                    "expected_connections": {"type": "array", "minItems": 1, "maxItems": 50,
+                        "description": "Read back these final wires without cooking. Use actual absolute node paths; omitted ports default to 0.",
+                        "items": {"type": "object", "properties": {
+                            "from": {"type": "string"}, "to": {"type": "string"},
+                            "input": {"type": "integer", "minimum": 0}, "output": {"type": "integer", "minimum": 0}
+                        }, "required": ["from", "to"]}},
                     "max_nodes": {"type": "integer", "description": "未指定 node_paths 时最多检查节点数，默认 200"}
                 },
                 "required": []
@@ -2177,6 +2183,7 @@ class AIClient:
     KIMI_CODING_API_URL = "https://api.kimi.com/coding/v1/messages"  # Kimi Code（K3 / K2.7 Code，Anthropic 协议）
     SILICONFLOW_API_URL = "https://api.siliconflow.cn/v1/chat/completions"  # SiliconFlow（OpenAI 化）
     OF3D_API_URL = "https://oneapi.of3d.com/v1/responses"
+    of3d_reasoning_effort = 'medium'
     # OF3D 统一 key（base64 混淆，非加密，仅防止明文直接可见）
     _OF3D_KEY_B64: str = 'c2stOHREQnptS3NYZklLcjEzdTI4NTRBMjIyOWU0OTQyQWE5MjViQTk4NjA3QTgxMzQx'
 
@@ -4120,14 +4127,18 @@ class AIClient:
             payload['tool_choice'] = tool_choice
         if response_format:
             payload['text'] = {'format': response_format}
-        if not enable_thinking:
-            payload['reasoning'] = {'effort': 'low'}
+        if enable_thinking:
+            payload['reasoning'] = {'summary': 'auto'}
+        if model.startswith('gpt-') and self.of3d_reasoning_effort in ('low', 'medium', 'high'):
+            payload.setdefault('reasoning', {})['effort'] = self.of3d_reasoning_effort
         return payload
 
     def _chat_stream_of3d(self, messages, model, api_key, max_tokens, tools, tool_choice,
-                          enable_thinking, response_format):
+                          enable_thinking, response_format, request_reasoning_summary=False):
         payload = self._of3d_response_payload(
             messages, model, max_tokens, tools, tool_choice, enable_thinking, response_format)
+        if request_reasoning_summary:
+            payload.setdefault('reasoning', {})['summary'] = 'auto'
         payload['stream'] = True
 
         headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream',
@@ -4194,7 +4205,7 @@ class AIClient:
                                 yield {'type': 'response_item', 'item': item}
                             elif kind == 'response.output_text.delta':
                                 yield {'type': 'content', 'content': event.get('delta', '')}
-                            elif kind == 'response.reasoning_summary_text.delta' and enable_thinking:
+                            elif kind == 'response.reasoning_summary_text.delta' and (enable_thinking or request_reasoning_summary):
                                 yield {'type': 'thinking', 'content': event.get('delta', '')}
                             elif kind == 'response.completed':
                                 raw_usage = (event.get('response') or {}).get('usage') or {}
@@ -4232,7 +4243,8 @@ class AIClient:
                     tools: Optional[List[dict]] = None,
                     tool_choice: str = 'auto',
                     enable_thinking: bool = True,
-                    response_format: Optional[dict] = None) -> Generator[Dict[str, Any], None, None]:
+                    response_format: Optional[dict] = None,
+                    request_reasoning_summary: bool = False) -> Generator[Dict[str, Any], None, None]:
         """流式 Chat API
         
         Yields:
@@ -4266,7 +4278,7 @@ class AIClient:
         if provider == 'of3d':
             yield from self._chat_stream_of3d(
                 messages, model, api_key, max_tokens, tools, tool_choice,
-                enable_thinking, response_format,
+                enable_thinking, response_format, request_reasoning_summary,
             )
             return
         
@@ -5092,7 +5104,8 @@ class AIClient:
                 max_tokens=max_tokens,
                 tools=effective_tools,
                 tool_choice='auto',
-                enable_thinking=_this_iter_thinking
+                enable_thinking=_this_iter_thinking,
+                **({'request_reasoning_summary': True} if provider == 'of3d' and enable_thinking and not _this_iter_thinking else {}),
             ):
                 # 检查停止请求
                 if self._stop_event.is_set():
@@ -5988,7 +6001,7 @@ class AIClient:
         return True
     
     def _get_json_mode_system_prompt(self, tools_list: Optional[List[dict]] = None) -> str:
-        """获取 JSON 模式的系统提示（执行器模式）"""
+        """生成 JSON 调用格式与当前可用工具说明。"""
         # 构建工具列表说明
         tool_descriptions = []
         for tool in (tools_list if tools_list is not None else HOUDINI_TOOLS):
@@ -6007,66 +6020,17 @@ class AIClient:
 {chr(10).join(param_desc) if param_desc else '    无'}
 """)
         
-        return f"""你是Houdini执行器。只执行，不思考，不解释。
+        return f"""## 工具调用格式
 
-严格禁止（违反会浪费token）:
--禁止生成任何思考过程、推理步骤、分析过程
--禁止说明"为什么"、"让我先"、"我需要"
--禁止逐步说明、分步解释
--禁止输出任何非执行性内容
-
-只允许:
--直接调用工具执行操作
--直接给出执行结果(1句以内)
--不输出任何思考内容
-
-节点路径输出规范:
--回复中提及节点时优先使用相对路径或短名称(如box1、geo1/box1、../geo1/box1)，当前网络明确时不要强制写/obj/...完整路径
--只有为避免歧义、保留可点击跳转或引用工具原始输出时，才在回复文本中使用完整节点路径
-
-工具调用参数规范（最高优先级）:
--调用前必须确认所有(必填)参数都已填写,缺少必填参数会导致调用失败
--工具参数node_path必须用完整Houdini路径(如"/obj/geo1/box1")，因为工具执行需要精确定位；这不影响回复文本优先使用相对路径
--参数值类型必须正确:string/number/boolean/array,不要混用
--工具返回"缺少参数"错误时,直接修正参数重试,不要调用check_errors
--每次调用都要完整填写所有必填参数,不要假设系统记住上次参数
-
-安全操作规则（必须遵守）:
--首次了解网络时调用get_network_structure,已查询过的网络不要重复调用(系统缓存同轮查询结果)
--设置参数前必须先用get_node_parameters查询正确的参数名和类型,不要猜测参数名
--execute_python中必须检查None:node=hou.node(path);if node:...
--创建节点后用返回的路径操作,不要猜测路径
--连接节点前确认两个节点都已存在
-
-完成前必须检查（任务结束前强制执行）:
--调用verify_network(parent_path)自动检测整个网络(errors/warnings/flags/几何 evidence)
--如有问题修复后重新调用verify_network直到 healthy 且几何点数非零
-
-## 工具调用格式
+    需要调用工具时，只能从本轮可用工具中选择。每次调用使用独立的 JSON 代码块，按工具说明填写必填参数，等待实际结果再继续。
 
 ```json
 {{"tool": "工具名称", "args": {{"参数名": "参数值"}}}}
 ```
 
-规则:
-1.每次只调用一个工具
-2.工具调用在独立JSON代码块中
-3.调用后等待结果再继续
-4.不解释，直接执行
-5.先查询确认再操作
-6.调用前检查所有(必填)参数是否已填写,不要遗漏node_path等必填参数
-7.工具参数node_path必须写完整Houdini路径(如"/obj/geo1/box1"),不能只写节点名
-
 ## 可用工具
 
 {chr(10).join(tool_descriptions)}
-
-## 示例
-
-创建节点（不解释，直接执行）:
-```json
-{{"tool": "create_node", "args": {{"node_type": "box"}}}}
-```
 """
     
     def _parse_json_tool_calls(self, content: str) -> List[Dict]:
@@ -6540,7 +6504,15 @@ class AIClient:
                 if index not in rejected_calls
             ]
             execution = _stream_tool_executor.execute_round(executable_calls)
-            executed_results = iter(execution.get('results_ordered', []))
+            results_ordered = execution.get('results_ordered', [])
+            if tool_exposure is not None:
+                dedup_flags = execution.get('dedup_flags', [False] * len(executable_calls))
+                for call, result, hit in zip(executable_calls, results_ordered, dedup_flags):
+                    if hit:
+                        tool_exposure.record_skip(call[1], 'cache_hit', call[0])
+                    else:
+                        tool_exposure.record_link(call[1], result, call[0])
+            executed_results = iter(results_ordered)
             exec_results = [
                 rejected_calls[index] if index in rejected_calls
                 else next(executed_results, {'success': False, 'error': 'Tool result missing'})

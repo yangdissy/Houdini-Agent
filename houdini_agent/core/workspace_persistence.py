@@ -73,29 +73,38 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
     manifest_tabs = []
     staged_files = []
     empty_files = []
-    for sid, label in tabs:
-        state = states.get(sid)
-        if not sid or state is None:
-            continue
-        target = cache_dir / f'session_{sid}.json'
-        if not state.conversation_history:
-            empty_files.append(target)
-            continue
-        staged = cache_dir / f'.{target.name}.{uuid.uuid4().hex}.stage'
-        atomic_write_json(staged, state.to_cache_record().to_cache_data())
-        staged_files.append((staged, target))
-        manifest_tabs.append({'session_id': sid, 'tab_label': label, 'file': target.name})
-
     manifest_target = cache_dir / MANIFEST_NAME
     staged_manifest = cache_dir / f'.{manifest_target.name}.{uuid.uuid4().hex}.stage'
-    atomic_write_json(staged_manifest, build_manifest(manifest_tabs, requested_id))
 
     backups = []
     retained_backups = set()
     try:
-        for staged, target in staged_files:
+        for sid, label in tabs:
+            state = states.get(sid)
+            if not sid or state is None:
+                continue
+            target = cache_dir / f'session_{sid}.json'
+            if not state.conversation_history:
+                empty_files.append(target)
+                continue
+            staged = cache_dir / f'.{target.name}.{uuid.uuid4().hex}.stage'
+            staged_files.append((staged, target, state))
+            atomic_write_json(staged, state.to_cache_record().to_cache_data())
+            manifest_tabs.append({'session_id': sid, 'tab_label': label, 'file': target.name})
+        atomic_write_json(staged_manifest, build_manifest(manifest_tabs, requested_id))
+
+        for staged, target, state in staged_files:
             backup = cache_dir / f'.{target.name}.{uuid.uuid4().hex}.rollback'
             if target.exists():
+                with target.open(encoding='utf-8') as stream:
+                    existing = json.load(stream)
+                history = state.conversation_history
+                saved_history = existing.get('conversation_history', [])
+                if (existing.get('session_id') == state.session_id
+                        and existing.get('created_at') == state.created_at
+                        and len(saved_history) > len(history)
+                        and saved_history[:len(history)] == history):
+                    continue
                 shutil.copy2(str(target), str(backup))
             else:
                 backup = None
@@ -123,7 +132,7 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                 pass
         raise
     finally:
-        for staged, _ in staged_files:
+        for staged, _, _ in staged_files:
             if staged.exists():
                 staged.unlink()
         if staged_manifest.exists():

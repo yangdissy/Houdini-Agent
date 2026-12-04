@@ -180,12 +180,14 @@ class ToolResultMixin:
         'sopoutput', 'command', 'expr', 'expression',
     })
 
-    @QtCore.Slot(str, str, str)
-    def _on_tool_args_delta(self, tool_name: str, delta: str, accumulated: str):
+    @QtCore.Slot(str, str, str, str)
+    def _on_tool_args_delta(self, session_id: str, tool_name: str, delta: str, accumulated: str):
         """主线程 slot：处理 tool_call 参数增量，流式预览 VEX 代码 / Plan 生成进度"""
         try:
             # ★ Plan 模式：create_plan 参数流式 → 创建/更新流式卡片
             if tool_name == 'create_plan':
+                if not session_id or session_id != self._session_id or session_id != self._agent_session_id:
+                    return
                 # 首次收到 create_plan 参数 → 立即创建流式卡片
                 if self._streaming_plan_card is None:
                     self._on_create_streaming_plan()

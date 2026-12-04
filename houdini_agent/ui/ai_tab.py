@@ -161,7 +161,7 @@ class AITab(
     _autoTitleDone = QtCore.Signal(str, str)   # 自动标题生成完成: (session_id, title)
     _confirmToolRequest = QtCore.Signal()  # 确认模式：请求确认（参数通过属性传递，避免 QueuedConnection dict 问题）
     _confirmToolResult = QtCore.Signal(bool)        # 确认模式：结果 (True=执行, False=取消)
-    _toolArgsDelta = QtCore.Signal(str, str, str)   # 流式 VEX 预览: (tool_name, delta, accumulated)
+    _toolArgsDelta = QtCore.Signal(str, str, str, str)   # 流式 VEX 预览: (session_id, tool_name, delta, accumulated)
     _showPlanning = QtCore.Signal(str)              # 显示 "Planning..." 进度 (progress_text)
     _createStreamingPlan = QtCore.Signal()           # 创建流式 Plan 预览卡片
     _updateStreamingPlan = QtCore.Signal(str)        # 更新流式 Plan 预览卡片内容 (accumulated_json)
@@ -259,7 +259,7 @@ class AITab(
         
         # ★ 睡眠机制计数器
         self._sleep_msg_counter = 0       # 当前 session 累计用户消息数
-        self._sleep_in_progress = False   # 防止并发睡眠
+        self._sleep_lock = threading.Lock()
 
         # 用户切换请求（在停止后执行）
         self._pending_user_switch: Optional[str] = None
@@ -672,7 +672,8 @@ class AITab(
         # 切换提供商或模型或 Think 时自动保存偏好
         self.provider_combo.currentIndexChanged.connect(self._save_model_preference)
         self.model_combo.currentIndexChanged.connect(self._save_model_preference)
-        self.think_check.stateChanged.connect(self._save_model_preference)
+        self.think_check.toggled.connect(self._save_model_preference)
+        self.web_check.toggled.connect(self._save_model_preference)
         self.mode_combo.currentIndexChanged.connect(self._save_model_preference)
         self.read_combo.currentIndexChanged.connect(self._save_model_preference)
         self.input_edit.sendRequested.connect(self._on_send)

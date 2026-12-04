@@ -350,7 +350,8 @@ class AgentRequestAssemblyTest(unittest.TestCase):
                               if message['role'] == 'system'
                               and message['content'].startswith('Current Model Vision Capability:')]
                 self.assertEqual(len(directives), 1)
-                self.assertIn('supports_vision=%s' % str(supports_vision).lower(), directives[0])
+                self.assertEqual(directives[0], 'Current Model Vision Capability: supports_vision=%s.'
+                                 % str(supports_vision).lower())
                 self.assertEqual('visual_review' in {tool['function']['name'] for tool in request.tools},
                                  supports_vision)
                 self.assertTrue(request.budget_result.within_budget)
@@ -358,11 +359,6 @@ class AgentRequestAssemblyTest(unittest.TestCase):
                                     for message in counted_messages[0]))
                 self.assertEqual(request.budget_result.final_tokens,
                                  count_tokens(request.messages, request.tools))
-                if not supports_vision:
-                    self.assertIn('inconclusive', directives[0])
-                    self.assertIn('technical', directives[0])
-                    self.assertIn('Do not automatically capture_viewport', directives[0])
-                    self.assertIn('explicitly requests a saved screenshot', directives[0])
         self.assertEqual(prefix, [{'role': 'system', 'content': 'shared cached rules'}])
 
     def test_selected_tools_are_not_expanded_without_registry_supplements(self):

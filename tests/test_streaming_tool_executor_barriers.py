@@ -12,6 +12,21 @@ def _call(index, name, args=None):
 
 
 class StreamingToolExecutorBarrierTest(unittest.TestCase):
+    def test_partial_batch_keeps_slots_without_replaying_calls(self):
+        first = {"success": True, "result": "first"}
+        third = {"success": True, "result": "third"}
+        calls = []
+        def batch(requests):
+            calls.append(requests)
+            return [first, None, third]
+
+        executor = StreamingToolExecutor(lambda *args: calls.append(args), None, None, batch)
+        outcome = executor.execute_round([_call(index, "inspect_node", {"index": index}) for index in range(4)])
+        missing = {"success": False, "error": "Tool result missing"}
+        self.assertEqual(outcome["results_ordered"], [first, missing, third, missing])
+        self.assertEqual(outcome["failed_count"], 2)
+        self.assertEqual(len(calls), 1)
+
     def test_viewport_recapture_always_executes_with_registry_profile(self):
         registry = ToolRegistry()
         names = ("visual_review", "capture_viewport", "inspect_node", "set_node_parameter")

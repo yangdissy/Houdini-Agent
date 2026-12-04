@@ -15,9 +15,12 @@ from houdini_agent.core.houdini_main_thread_executor import OPERATION_ID_KEY
 
 class ToolExecutionMixin:
     def _registry_execution_mode(self) -> str:
-        execution_context = getattr(self, '_last_agent_params', {}).get('execution_context') or {}
+        params = getattr(self, '_last_agent_params', {})
+        execution_context = params.get('execution_context') or {}
         if execution_context.get('type') == 'confirmed_plan':
             return "plan_executing"
+        if getattr(self, '_agent_session_id', None) and isinstance(params, dict) and 'plan_mode' in params:
+            return 'plan_planning' if params['plan_mode'] else ('agent' if params['use_agent'] else 'ask')
         if self._plan_mode:
             return "plan_planning" if self._plan_phase == "planning" else "plan_executing"
         return "agent" if self._agent_mode else "ask"
@@ -398,7 +401,7 @@ class ToolExecutionMixin:
                 }
         
         # ★ Plan 规划阶段安全守卫
-        if self._plan_mode and self._plan_phase == 'planning':
+        if ToolExecutionMixin._registry_execution_mode(self) == 'plan_planning':
             # run_skill 在规划阶段仅允许只读 skill（risk_level == 'low'）：
             # 只读 skill（get_node_card / analyze_* / inspect_*）可分析现网、查真实参数以设计计划；
             # 会改场景/建图的 skill（setup_*，risk_level != low）留到执行阶段。

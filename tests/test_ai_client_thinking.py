@@ -22,6 +22,24 @@ def _call(tool_name, args=None):
 
 
 class AIClientThinkingHintTest(unittest.TestCase):
+    def test_of3d_default_effort_is_medium(self):
+        client = AIClient.__new__(AIClient)
+        for thinking in (False, True):
+            payload = client._of3d_response_payload([], 'gpt-6.2-sol', None, None, 'auto', thinking, None)
+            self.assertEqual(payload['reasoning']['effort'], 'medium')
+
+    def test_of3d_effort_is_independent_of_thinking_summary(self):
+        client = AIClient.__new__(AIClient)
+        for level in ('default', 'low', 'medium', 'high'):
+            client.of3d_reasoning_effort = level
+            for thinking in (False, True):
+                with self.subTest(level=level, thinking=thinking):
+                    payload = client._of3d_response_payload(
+                        [], 'gpt-6.2-sol', None, None, 'auto', thinking, None)
+                    reasoning = payload.get('reasoning', {})
+                    self.assertEqual(reasoning.get('effort'), None if level == 'default' else level)
+                    self.assertEqual(reasoning.get('summary'), 'auto' if thinking else None)
+
     def test_of3d_responses_stream_preserves_tool_history(self):
         client = AIClient.__new__(AIClient)
         client._get_api_key = lambda provider: "test-key"
@@ -208,6 +226,29 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(client.chat_stream.call_count, 1)
 
+    def test_comment_only_request_keeps_verification_scope_across_tool_protocols(self):
+        from houdini_agent.core.prompt_manager import build_system_prompt_sections
+
+        core = ''.join(section.content for section in build_system_prompt_sections(False, False, 'en'))
+        for mode in ('agent_loop_stream', 'agent_loop_json_mode'):
+            with self.subTest(mode=mode):
+                client = self._loop_client([
+                    [{"type": "content", "content": "Done."}, {"type": "done", "usage": {}}],
+                ])
+                result = getattr(client, mode)(
+                    messages=[{"role": "system", "content": core},
+                              {"role": "user", "content": "Only update the node comment."}],
+                    tools_override=[], model="test-model", provider="test-provider",
+                )
+                self.assertTrue(result['ok'])
+                sent = client.chat_stream.call_args_list[0].kwargs['messages']
+                instructions = '\n'.join(msg['content'] for msg in sent if msg['role'] == 'system')
+                self.assertIn('do not cook geometry merely to validate these edits', instructions)
+                self.assertNotIn('几何点数非零', instructions)
+                self.assertNotIn('function calling only', instructions)
+                if mode == 'agent_loop_json_mode':
+                    self.assertIn('```json', instructions)
+
     def test_json_mode_retries_false_missing_write_tool_claim(self):
         tool = {
             "type": "function",
@@ -390,6 +431,48 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(calls, ["execute_python"])
         self.assertEqual(result["final_content"].strip(), "Complete.")
+
+    def test_mixed_round_pairs_and_audits_native_and_json(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        names = ('inspect_node', 'list_skills', 'unexposed_tool')
+        schemas = [{'type': 'function', 'function': {'name': name, 'description': name, 'parameters': {}}}
+                   for name in names]
+        for native in (True, False):
+            with self.subTest(native=native):
+                registry = ToolRegistry()
+                registry.register_core_tools(schemas)
+                events = []
+                exposure = ToolExposureState(registry, schemas[:2], record_event=events.append)
+                handler = mock.Mock(side_effect=lambda name, args: {
+                    'success': True, 'result': 'value-' + name, 'audit_call_id': 'audit-' + name,
+                })
+                streams = []
+                for round_names in ([names[0]], [names[1], names[2], names[0]]):
+                    if native:
+                        chunks = [self._tool_call_chunk('id-' + str(index), name)
+                                  for index, name in enumerate(round_names)]
+                    else:
+                        chunks = [{'type': 'content', 'content': '\n'.join(
+                            '```json\n{"tool":"%s","args":{}}\n```' % name for name in round_names)}]
+                    streams.append(chunks + [{'type': 'done', 'usage': {}}])
+                streams.append([{'type': 'content', 'content': 'Complete.'}, {'type': 'done', 'usage': {}}])
+                client = self._loop_client(streams)
+                client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=schemas[:2],
+                             tool_exposure=exposure, model='test-model', provider='test-provider')
+                self.assertTrue(result['ok'])
+                self.assertEqual([call.args[0] for call in handler.call_args_list], list(names[:2]))
+                hits = [event for event in events if event.get('execution_status') == 'cache_hit']
+                self.assertEqual([(event['tool'], event['provider_tool_call_id']) for event in hits],
+                                 [(names[0], 'id-2' if native else '')])
+                mixed = result['tool_calls_history'][-3:]
+                self.assertEqual([call['tool_name'] for call in mixed], [names[1], names[2], names[0]])
+                self.assertEqual([call['result'].get('result') or call['result'].get('error_code') for call in mixed],
+                                 ['value-list_skills', 'tool_not_exposed', 'value-inspect_node'])
 
     def test_native_discovery_refreshes_schemas_only_after_current_response(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState

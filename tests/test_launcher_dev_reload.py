@@ -12,6 +12,16 @@ import houdini_agent_launcher
 
 
 class LauncherDevReloadTest(unittest.TestCase):
+    def test_visible_window_is_reused_before_module_reload(self):
+        window = mock.Mock()
+        old_main = types.SimpleNamespace(_main_window=window)
+        with mock.patch.dict(sys.modules, {'houdini_agent.main': old_main}), mock.patch.dict(
+            os.environ, {'HOUDINI_AGENT_DEV_RELOAD': '1'}
+        ):
+            self.assertIs(houdini_agent_launcher.launch_houdini_agent(), window)
+            self.assertIs(sys.modules['houdini_agent.main'], old_main)
+        window.activateWindow.assert_called_once()
+
     def test_dev_launch_clears_all_package_modules_and_disables_nested_reload(self):
         saved_modules = {
             name: module
@@ -27,10 +37,14 @@ class LauncherDevReloadTest(unittest.TestCase):
         stale_plugin = types.ModuleType("plugins.example")
         sys.modules[stale_plugin.__name__] = stale_plugin
         observed_reload_values = []
+        hidden_window = mock.Mock()
+        hidden_window.isVisible.return_value = False
+        sys.modules['houdini_agent.main'] = types.SimpleNamespace(_main_window=hidden_window)
 
         fake_main = types.ModuleType("houdini_agent.main")
 
         def show_tool():
+            self.assertIs(fake_main._main_window, hidden_window)
             observed_reload_values.append(os.environ.get("HOUDINI_AGENT_DEV_RELOAD"))
             return "window"
 

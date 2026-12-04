@@ -63,6 +63,15 @@ def test_heightfield_pipeline_can_include_erosion():
     assert "erosion" in {item["id"] for item in result["nodes"]}
 
 
+def test_heightfield_final_check_tracks_actual_blueprint_edges():
+    for erosion in (True, False):
+        result = heightfield_terrain("island", erosion=erosion)
+        check = result["final_wiring_check"]
+        assert check["connections"] == result["connections"]
+        assert any(edge["to"] == "erosion" for edge in check["connections"]) == erosion
+        assert "actual" in check["instructions"]
+
+
 def test_export_pipeline_selects_format_and_path():
     result = export_pipeline("/obj/geo1/OUT", "abc", "hero", 1, 48)
     _assert_blueprint(result)

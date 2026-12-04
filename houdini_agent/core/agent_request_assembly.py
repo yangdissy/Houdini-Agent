@@ -28,19 +28,8 @@ _INTERNAL_FIELDS = frozenset({
 })
 
 _VISION_CAPABILITY_DIRECTIVES: Dict[bool, str] = {
-    True: (
-        'Current Model Vision Capability: supports_vision=true. '
-        'Review attached viewport images against the requested goal and report technical facts '
-        'separately. Screenshot success alone is not verification; use inconclusive when evidence is missing.'
-    ),
-    False: (
-        'Current Model Vision Capability: supports_vision=false. '
-        'Complete applicable technical checks and preserve their findings. For a viewport-visible task, '
-        'report visual_observations as not reviewed and the visual verdict as inconclusive; '
-        'recommend a vision-capable model. Do not automatically capture_viewport or repeatedly discover '
-        'visual_review. Use capture_viewport only when the user explicitly requests a saved screenshot '
-        'with output_path; that file is not model visual verification.'
-    ),
+    True: 'Current Model Vision Capability: supports_vision=true.',
+    False: 'Current Model Vision Capability: supports_vision=false.',
 }
 
 

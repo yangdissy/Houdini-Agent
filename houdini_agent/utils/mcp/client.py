@@ -2176,6 +2176,7 @@ class HoudiniMCP:
 
             if depth >= max_depth:
                 if item["child_count"]:
+                    truncated = True
                     item["children_truncated"] = True
                 return item
 
@@ -5892,6 +5893,32 @@ class HoudiniMCP:
             node_paths=node_paths,
             max_nodes=int(args.get("max_nodes", 200) or 200),
         )
+        if ok and "expected_connections" in args:
+            edges = args["expected_connections"]
+            if not isinstance(edges, list) or not 1 <= len(edges) <= 50:
+                return {"success": False, "error": "expected_connections requires 1-50 wires"}
+            verified = []
+            for edge in edges:
+                if not isinstance(edge, dict) or not all(isinstance(edge.get(key), str) and edge[key].startswith("/") for key in ("from", "to")):
+                    return {"success": False, "error": "Expected absolute from/to paths for each wire"}
+                source, target = edge["from"], edge["to"]
+                slot, port = edge.get("input", 0), edge.get("output", 0)
+                if any(type(index) is not int or index < 0 for index in (slot, port)):
+                    return {"success": False, "error": "Wire ports must be non-negative integers"}
+                expected = f"{source}[{port}] -> {target}[{slot}]"
+                try:
+                    downstream = hou.node(target)
+                    if downstream is None:
+                        return {"success": False, "error": f"Cannot verify {expected}: destination missing"}
+                    wire = next((item for item in downstream.inputConnections() if item.inputIndex() == slot), None)
+                    actual = (wire.inputNode().path(), wire.outputIndex()) if wire is not None else None
+                except Exception as exc:
+                    return {"success": False, "error": f"Cannot verify {expected}: {exc}"}
+                if actual != (source, port):
+                    observed = f"{actual[0]}[{actual[1]}]" if actual else "disconnected"
+                    return {"success": False, "error": f"Expected {expected}; observed {observed} at {target}[{slot}]"}
+                verified.append({"from": actual[0], "output": actual[1], "to": target, "input": slot})
+            data["verified_connections"] = verified
         if ok:
             return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
         return {"success": False, "error": str(data.get("error", "验证网络失败"))}
@@ -7216,15 +7243,17 @@ class HoudiniMCP:
 
         ok, data = self.check_node_errors(node_path)
         text = self._format_node_errors_text(data) if ok else data.get("error", "检查错误失败")
-        needs_cook = None
-        try:
-            needs_cook = bool(target.needsToCook())
-        except Exception:
-            pass
-        freshness_status = "stale" if needs_cook else ("fresh" if needs_cook is False else "unknown")
-        health = "unhealthy" if data.get("error_count", 0) else (
-            "healthy" if freshness_status == "fresh" else "unknown"
-        )
+        freshness_status = "unknown"
+        health = "unknown"
+        if ok:
+            try:
+                freshness_status = "stale" if target.needsToCook() else "fresh"
+            except Exception:
+                pass
+            if data.get("error_count", 0):
+                health = "unhealthy"
+            elif freshness_status == "fresh":
+                health = "healthy"
         return {
             "success": ok,
             "result": text,

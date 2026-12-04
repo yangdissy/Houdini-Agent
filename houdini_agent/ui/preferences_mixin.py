@@ -128,19 +128,28 @@ class PreferencesMixin:
         settings.setValue("last_provider", provider)
         settings.setValue("last_model", model)
         settings.setValue("use_think", self.think_check.isChecked())
+        settings.setValue("use_web", self.web_check.isChecked())
         settings.setValue("last_mode_index", self.mode_combo.currentIndex())
         settings.setValue("last_read_mode_index", self.read_combo.currentIndex())
+
+    def _set_of3d_reasoning_effort(self, level: str):
+        self.client.of3d_reasoning_effort = level
+        QSettings("HoudiniAI", "Assistant").setValue("of3d_reasoning_effort", level)
 
     def _load_model_preference(self, restore_provider: bool = False):
         """加载模型选择偏好"""
         settings = QSettings("HoudiniAI", "Assistant")
         last_provider = settings.value("last_provider", "")
         last_model = settings.value("last_model", "")
+        level = settings.value("of3d_reasoning_effort", "medium")
+        self.client.of3d_reasoning_effort = level if level in ('default', 'low', 'medium', 'high') else 'medium'
 
         use_think = settings.value("use_think", True)
+        use_web = settings.value("use_web", True, type=bool)
         if isinstance(use_think, str):
             use_think = use_think.lower() == 'true'
         self.think_check.setChecked(bool(use_think))
+        self.web_check.setChecked(use_web)
 
         mode_index = settings.value("last_mode_index", 1)
         try:

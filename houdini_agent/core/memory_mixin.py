@@ -22,7 +22,7 @@ from ..utils.memory_store import get_memory_store
 from ..utils.memory_quality import load_quality_policy
 from ..utils.token_optimizer import message_content_text
 from ..utils.reward_engine import get_reward_engine
-from ..utils.reflection import get_reflection_module
+from ..utils.reflection import LIGHT_SLEEP_INTERVAL, get_reflection_module
 from ..utils.growth_tracker import get_growth_tracker, TaskMetric
 from ..utils.memory_activation import (
     MemoryActivationCandidate, MemoryActivationSelector, parse_memory_usage, strip_memory_usage,
@@ -35,6 +35,57 @@ class MemoryMixin:
     # ==========================================================
     # ★ 大脑启发式长期记忆系统
     # ==========================================================
+
+    def _maintain_sleep_memory(self, history, session_id, model, provider, *, deep, count_turn=False):
+        reflection = self._reflection_module
+        if not self._memory_initialized or not reflection:
+            return
+        if count_turn:
+            self._sleep_msg_counter += 1
+        if not deep:
+            if self._sleep_msg_counter % LIGHT_SLEEP_INTERVAL:
+                return
+            history = self._collect_recent_rounds(history, LIGHT_SLEEP_INTERVAL)
+            if not history:
+                return
+
+        client = self.client
+        lock = self._sleep_lock
+        if not lock.acquire(blocking=deep):
+            return
+
+        def run():
+            try:
+                if deep:
+                    self._addStatus.emit("😴 深度睡眠：正在整理全部上下文为长期记忆...")
+                    result = reflection.deep_sleep(session_id=session_id, all_messages=history,
+                                                   ai_client=client, model=model, provider=provider)
+                else:
+                    result = reflection.light_sleep(session_id=session_id, recent_messages=history,
+                                                    ai_client=client, model=model, provider=provider)
+                if not result.get("success"):
+                    return
+                if deep:
+                    rules = len(result.get("new_rules", []))
+                    strategies = len(result.get("new_strategies", []))
+                    self._addStatus.emit(f"😴 深度睡眠完成: {rules} 条经验 + {strategies} 条策略已写入长期记忆")
+                else:
+                    self._addStatus.emit("💤 浅睡眠完成，经验已写入长期记忆")
+                from ..utils.team_memory_export import maybe_export_team_memory
+                maybe_export_team_memory(self._username, self._memory_store)
+            except Exception as exc:
+                print(f"[Sleep] 记忆维护异常: {exc}")
+            finally:
+                lock.release()
+
+        if deep:
+            run()
+        else:
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except Exception as exc:
+                lock.release()
+                print(f"[Sleep] 浅睡眠线程启动失败: {exc}")
 
     def _init_memory_system(self):
         """初始化长期记忆系统（后台线程，不阻塞 UI）"""
@@ -134,7 +185,9 @@ class MemoryMixin:
     def _build_memory_query(self, user_message: str, scene_context: dict = None) -> str:
         """构建当前请求的召回查询，并补充上一条用户目标。"""
         query_parts = [user_message]
-        for message in reversed(getattr(self, '_conversation_history', []) or []):
+        history = (self._agent_history if getattr(self, '_agent_session_id', None)
+               else getattr(self, '_conversation_history', []))
+        for message in reversed(history or []):
             if message.get('role') != 'user':
                 continue
             previous_goal = message_content_text(message.get('content')).strip()

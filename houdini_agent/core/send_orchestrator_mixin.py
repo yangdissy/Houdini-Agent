@@ -102,6 +102,8 @@ class SendOrchestratorMixin:
         }
         if agent_params_overrides:
             agent_params.update(agent_params_overrides)
+        if agent_params['plan_mode'] and not agent_params.get('execution_context'):
+            self._plan_phase = 'planning'
         current_user_message = (
             user_message if user_message is not None else self._latest_user_message()
         )
@@ -204,7 +206,8 @@ class SendOrchestratorMixin:
             # 「好，开始执行」这类短消息没有意图关键词，会丢掉上一轮已确定要用的工具（如 execute_python），
             # 所以把上一条用户消息和上一条助手回复一并纳入意图判定。
             context_parts = [user_message or ""]
-            history = getattr(self, '_conversation_history', None) or []
+            history = (self._agent_history if getattr(self, '_agent_session_id', None)
+                       else getattr(self, '_conversation_history', []))
 
             def _texts(role):
                 return [
@@ -287,7 +290,9 @@ class SendOrchestratorMixin:
         execution_context = agent_params.get('execution_context') or {}
         confirmed_plan_execution = execution_context.get('type') == 'confirmed_plan'
         confirm_mode = agent_params.get('confirm_mode', True)
-        self._harness_state = HarnessRuntimeState(session_id=self._agent_session_id or self._session_id)
+        session_id = self._agent_session_id
+        history = self._agent_history
+        self._harness_state = HarnessRuntimeState(session_id=session_id)
         if self._append_session_diagnostics_records([{
             'event_type': 'run_start', 'run_id': self._harness_state.run_id,
         }], session_id=self._harness_state.session_id) is False:
@@ -312,7 +317,7 @@ class SendOrchestratorMixin:
             _use_xml_think = bool(use_think) and not _uses_native_thinking(provider, model, use_think)
             # 对话已有历史（续接轮）→ 用核心规则子集，节省 ~2000 tokens/轮，提升 cache 命中率
             # 首轮（无历史或全是 system 消息）→ 用完整规则，确保 AI 掌握所有约束
-            _has_prior_history = has_prior_completed_turn(self._conversation_history)
+            _has_prior_history = has_prior_completed_turn(history)
             if _has_prior_history:
                 sys_prompt = (
                     self._cached_prompt_core_think
@@ -329,7 +334,6 @@ class SendOrchestratorMixin:
             if confirmed_plan_execution:
                 sys_prompt = sys_prompt + tr('ai.plan_mode_execution_prompt')
             elif plan_mode:
-                self._plan_phase = 'planning'
                 sys_prompt = sys_prompt + tr('ai.plan_mode_planning_prompt')
             
             # ★ Agent 模式：追加复杂任务建议切换 Plan 的提示
@@ -382,7 +386,7 @@ class SendOrchestratorMixin:
             # - 压缩只在超限时由 _progressive_trim / auto_optimize 处理
             
             history_to_send = prepare_history_for_request(
-                self._conversation_history,
+                history,
                 supports_vision=supports_vision,
                 fix_alternation=self._fix_message_alternation,
                 tool_result_text=lambda name, content: tr('ai.tool_result', name, content),
@@ -400,7 +404,7 @@ class SendOrchestratorMixin:
                 rag_context = self._auto_rag_retrieve(
                     user_last_msg,
                     scene_context=scene_context,
-                    conversation_len=len(self._conversation_history),
+                    conversation_len=len(history),
                 )
                 if rag_context:
                     dynamic_sections.append(DynamicContextSection(
@@ -422,7 +426,7 @@ class SendOrchestratorMixin:
             # 5. ★ Plan 上下文注入（仅在 Plan 执行阶段 + 当前 session 匹配时）
             if confirmed_plan_execution:
                 try:
-                    plan_ctx = self._get_plan_manager().get_plan_for_context(self._session_id)
+                    plan_ctx = self._get_plan_manager().get_plan_for_context(session_id)
                     if plan_ctx:
                         dynamic_sections.append(DynamicContextSection(
                             'plan', [{'role': 'system', 'content': plan_ctx}], 2
@@ -445,51 +449,12 @@ class SendOrchestratorMixin:
                 history_messages=history_to_send,
                 dynamic_sections=dynamic_sections,
             )
-            if getattr(self, '_context_summary', ''):
+            if self._agent_context_summary:
                 context_assembly.summary_message = {
                     'role': 'system',
-                    'content': self._context_summary,
+                    'content': self._agent_context_summary,
                 }
             messages = context_assembly.messages()
-            
-            # ================================================================
-            # ★ 睡眠机制：浅睡眠（每 N 轮用户提问触发）
-            # ================================================================
-            if self._memory_initialized and self._reflection_module:
-                self._sleep_msg_counter += 1
-                from ..utils.reflection import LIGHT_SLEEP_INTERVAL
-                if self._sleep_msg_counter % LIGHT_SLEEP_INTERVAL == 0 and not self._sleep_in_progress:
-                    # 收集最近 N 轮的消息用于浅睡眠总结
-                    _sleep_messages = self._collect_recent_rounds(
-                        self._conversation_history, LIGHT_SLEEP_INTERVAL
-                    )
-                    if _sleep_messages:
-                        _sleep_sid = self._session_id
-                        _sleep_model = model
-                        _sleep_provider = provider
-                        _sleep_client = self.client
-                        _sleep_reflection = self._reflection_module
-                        def _do_light_sleep():
-                            self._sleep_in_progress = True
-                            try:
-                                result = _sleep_reflection.light_sleep(
-                                    session_id=_sleep_sid,
-                                    recent_messages=_sleep_messages,
-                                    ai_client=_sleep_client,
-                                    model=_sleep_model,
-                                    provider=_sleep_provider,
-                                )
-                                if result.get("success"):
-                                    self._addStatus.emit("💤 浅睡眠完成，经验已写入长期记忆")
-                                    try:
-                                        from ..utils.team_memory_export import maybe_export_team_memory
-                                        maybe_export_team_memory(self._username, self._memory_store)
-                                    except Exception:
-                                        pass
-                            finally:
-                                self._sleep_in_progress = False
-                        sleep_thread = threading.Thread(target=_do_light_sleep, daemon=True)
-                        sleep_thread.start()
             
             # 工具必须先选定，messages 与实际 tools 才能共同参与预算。
             from ..utils.tool_registry import get_tool_registry
@@ -510,57 +475,33 @@ class SendOrchestratorMixin:
             )
             tools = self._tool_exposure.snapshot()
 
+            should_compress = False
             if self._auto_optimize:
                 current_tokens = self.token_optimizer.calculate_message_tokens(messages, tools=tools)
                 should_compress, _ = self.token_optimizer.should_compress(current_tokens, context_limit)
-                if should_compress:
-                    # ★ 深度睡眠：压缩前将完整上下文写入长期记忆
-                    if self._memory_initialized and self._reflection_module and not self._sleep_in_progress:
-                        self._addStatus.emit("😴 深度睡眠：正在整理全部上下文为长期记忆...")
-                        try:
-                            self._sleep_in_progress = True
-                            deep_result = self._reflection_module.deep_sleep(
-                                session_id=self._session_id,
-                                all_messages=self._conversation_history,
-                                ai_client=self.client,
-                                model=model,
-                                provider=provider,
-                            )
-                            if deep_result.get("success"):
-                                n_rules = len(deep_result.get("new_rules", []))
-                                n_strats = len(deep_result.get("new_strategies", []))
-                                self._addStatus.emit(
-                                    f"😴 深度睡眠完成: {n_rules} 条经验 + {n_strats} 条策略已写入长期记忆"
-                                )
-                                try:
-                                    from ..utils.team_memory_export import maybe_export_team_memory
-                                    maybe_export_team_memory(self._username, self._memory_store)
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            print(f"[Sleep] 深度睡眠异常: {e}")
-                        finally:
-                            self._sleep_in_progress = False
-                    
-                    old_tokens = current_tokens
-                    summarize_tool_content = self.client._summarize_tool_content if hasattr(self.client, '_summarize_tool_content') else None
-                    pruning_policy = self.token_optimizer.budget.automatic_pruning_policy(
-                        self._optimization_strategy
-                    )
-                    prune_context_assembly_to_token_target(
-                        context_assembly,
-                        int(context_limit * pruning_policy.target_ratio),
-                        self.token_optimizer.calculate_message_tokens,
-                        tools=tools,
-                        min_rounds=2,
-                        summarize_fn=summarize_tool_content,
-                        keep_current_image=supports_vision,
-                    )
-                    messages = context_assembly.messages()
-                    new_tokens = self.token_optimizer.calculate_message_tokens(messages, tools=tools)
-                    saved = old_tokens - new_tokens
-                    if saved > 0:
-                        self._addStatus.emit(tr('opt.auto_status', saved))
+            if self._memory_initialized:
+                self._maintain_sleep_memory(history, session_id, model, provider,
+                                            deep=should_compress, count_turn=True)
+            if should_compress:
+                old_tokens = current_tokens
+                summarize_tool_content = self.client._summarize_tool_content if hasattr(self.client, '_summarize_tool_content') else None
+                pruning_policy = self.token_optimizer.budget.automatic_pruning_policy(
+                    self._optimization_strategy
+                )
+                prune_context_assembly_to_token_target(
+                    context_assembly,
+                    int(context_limit * pruning_policy.target_ratio),
+                    self.token_optimizer.calculate_message_tokens,
+                    tools=tools,
+                    min_rounds=2,
+                    summarize_fn=summarize_tool_content,
+                    keep_current_image=supports_vision,
+                )
+                messages = context_assembly.messages()
+                new_tokens = self.token_optimizer.calculate_message_tokens(messages, tools=tools)
+                saved = old_tokens - new_tokens
+                if saved > 0:
+                    self._addStatus.emit(tr('opt.auto_status', saved))
             
             # ⚠️ 使用从主线程传入的参数（不直接访问 Qt 控件）
             # provider, model, use_web, use_agent 已在方法开头从 agent_params 获取
@@ -613,7 +554,7 @@ class SendOrchestratorMixin:
             _state_parts = []
             if confirmed_plan_execution:
                 try:
-                    _p_ctx = self._get_plan_manager().get_plan_for_context(self._session_id)
+                    _p_ctx = self._get_plan_manager().get_plan_for_context(session_id)
                     if _p_ctx:
                         _state_parts.append(_p_ctx)
                 except Exception:
@@ -669,7 +610,7 @@ class SendOrchestratorMixin:
                         if n not in _silent else None
                     ),
                     on_tool_args_delta=lambda name, delta, acc: (
-                        self._toolArgsDelta.emit(name, delta, acc)
+                        self._toolArgsDelta.emit(session_id, name, delta, acc)
                     ),
                     on_iteration_start=_on_iter,
                     on_plan_incomplete=_plan_resume_callback,
@@ -702,7 +643,7 @@ class SendOrchestratorMixin:
                         if n not in self._SILENT_TOOLS else None
                     ),
                     on_tool_args_delta=lambda name, delta, acc: (
-                        self._toolArgsDelta.emit(name, delta, acc)
+                        self._toolArgsDelta.emit(session_id, name, delta, acc)
                     ),
                     on_iteration_start=_on_iter,
                     **_compaction_kwargs,

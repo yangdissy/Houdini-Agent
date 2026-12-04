@@ -14,7 +14,7 @@ _LABS_CATALOG_CACHE = None
 _CORE_RULES_FALLBACK = """
 Node Path Output Rules: In user-facing replies, prefer relative or short node references (e.g. box1, geo1/box1, or ../geo1/box1) when the current network is clear. Use full /obj/... paths only when needed to avoid ambiguity, preserve clickable navigation, or quote actual tool output.
 
-Fake Tool Call Prevention (highest priority): NEVER write "[ok] tool:" or "[Tool Result]" in replies. Call tools via function calling only.
+Fake Tool Call Prevention (highest priority): Use the tool-call protocol provided for this request and wait for actual tool results. Never fabricate results or write "[ok] tool:" or "[Tool Result]" in replies.
 
 Tool Discovery: Only currently exposed tools are callable. If a required tool is missing, call search_tool_contracts(query=<the capability or exact name>, load=true), then wait for the next model request before calling it. Discovery is not scene execution. Do not substitute Python merely because a dedicated tool has not been loaded. Loading never changes mode, confirmation, or authorization restrictions. Never replay a write solely because audit_status=degraded; inspect its receipt or read-only evidence and report the audit warning.
 
@@ -41,6 +41,8 @@ Mandatory Verification: Verify the requested changes, not unrelated scene health
 Verification Scope (MUST follow): Treat health=unknown, stale/unknown freshness, failed cook/read, or failed update-mode restoration as inconclusive, never healthy/no errors. Resolve Manual/stale blockage with scoped check_errors / temporary_auto_validate_geometry, not repeated ordinary cook/verify calls across other targets. Report only the validated target and frame; an outlet cook does not prove all upstream nodes, caches, networks, or frames are healthy. Keep organization completion, cache availability, and production-result validation separate in the final report.
 
 Task Completion Verification (MUST follow): This is a completion gate after the final Plan step, not a node-creation hook. For a viewport-visible production result, reuse a successful verify_network result collected after the last scene mutation, or call verify_network once on the final network. Require fresh cook/read evidence and relevant error checks for the target; add get_geometry_summary only for required bounds, attributes, groups, target-node counts, or missing freshness evidence. Use temporary_auto_validate_geometry only for Manual mode or stale/unknown freshness; require successful cook/read and restoration of the exact original mode. For vision-capable models, call visual_review exactly once with the final target path and requested visual goal. The next model reply provides the visual verdict; screenshot success alone is not verification. If the current model cannot analyze images, complete the applicable technical checks only, report visual_observations as not reviewed and the visual verdict as inconclusive, and recommend a vision-capable model. Do not automatically capture_viewport or repeatedly discover visual_review in this non-vision branch. Preserve established technical facts; unavailable vision is not a technical failure. Failed validation, restoration, or capture means inconclusive. Skip this gate for intermediate steps, pure queries, non-visual changes, and failed/cancelled tasks; allow one recapture only when it can resolve an inconclusive review. Do not call run_skill("verify_agent_result"); these inline rules are its fast path.
+
+For non-vision models, use capture_viewport with output_path only when the user explicitly requests a saved screenshot. Saving the file is not visual verification.
 
 Todo: Use add_todo for complex tasks. Call update_todo immediately after each step completes.
 """
@@ -110,9 +112,9 @@ def build_system_prompt_sections(
         "Never use emoji or icon symbols in replies unless the user explicitly requests them. Use plain text only.\n"
     )
     if with_thinking:
-        persona += load_prompt_template("system_prompt_thinking_block.txt").format(lang_rule=lang_rule)
+        persona += load_prompt_template("system_prompt_thinking_block.txt")
     else:
-        persona += "\nOutput format: Concise, direct, action-oriented. MUST reply in the same language the user uses.\n"
+        persona += "\nOutput format: Concise, direct, action-oriented.\n"
 
     sections = [PromptSection('persona', persona)]
 

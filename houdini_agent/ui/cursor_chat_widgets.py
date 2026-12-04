@@ -8,6 +8,7 @@ from typing import List, Optional
 from houdini_agent.qt_compat import QtWidgets, QtCore, QtGui, safe_single_shot
 from ..utils.memory_activation import strip_memory_usage
 
+from .cursor_rules_editor_dialog import IMELineEdit
 from .cursor_theme import CursorTheme
 from .i18n import tr
 from .node_links import _linkify_node_paths, _linkify_node_paths_plain
@@ -1020,7 +1021,7 @@ class AIResponse(QtWidgets.QWidget):
         feedback_row.setContentsMargins(0, 0, 0, 0)
         self._feedback_reason = QtWidgets.QComboBox()
         self._feedback_reason.addItems(['原因（可选）', '理解错了', '结果不对', '做了不该做的事', '太慢或卡住'])
-        self._feedback_note = QtWidgets.QLineEdit()
+        self._feedback_note = IMELineEdit()
         self._feedback_note.setMaxLength(500)
         self._feedback_note.setPlaceholderText('补充说明（可选，回车保存）')
         self._feedback_note.returnPressed.connect(lambda: self.feedbackGiven.emit(False))

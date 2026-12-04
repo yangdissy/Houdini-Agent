@@ -24,8 +24,13 @@ def run(terrain_name, size=1000, resolution=1024, erosion=True):
         node("output", "null", f"OUT_{name.upper()}"),
     ])
     ids.extend(["mask", "scatter", "output"])
+    connections = chain(*ids)
     return build_blueprint(
-        "heightfield_terrain", "/obj", nodes, chain(*ids),
-        "Create inside a geometry/SOP network rather than directly under /obj if the dry run rejects SOP nodes. Review erosion cost before cooking.",
+        "heightfield_terrain", "/obj", nodes, connections,
+        "Create inside a geometry/SOP network rather than directly under /obj if the dry run rejects SOP nodes. Review erosion cost before cooking. Apply final_wiring_check at final validation.",
+        final_wiring_check={
+            "tool": "validate_node_network", "connections": connections,
+            "instructions": "After verify_network, resolve every from/to ID to the actual created node path. Pass the resolved edges as expected_connections, with the created paths as node_paths. If a binding is uncertain or validation fails, do not report verified wiring.",
+        },
         terrain_name=name, size=size, resolution=resolution, final_node_id="output",
     )

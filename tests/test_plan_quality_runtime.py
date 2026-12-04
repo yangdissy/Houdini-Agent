@@ -223,6 +223,8 @@ class PlanQualityGateTest(unittest.TestCase):
             manager = PlanManager(Path(temp_dir))
             old_plan = manager.create_plan("session", _plan_data())
             tab = PlanMixin()
+            tab._agent_session_id = "session"
+            tab._planCreated = mock.Mock()
             tab._session_id = "session"
             tab._plan_manager = manager
             tab._restore_plan_projection = mock.Mock()
@@ -298,7 +300,7 @@ class PlanEvidenceTest(unittest.TestCase):
     def make_tab(self, manager):
         tab = PlanMixin()
         tab._session_id = "session"
-        tab._agent_session_id = None
+        tab._agent_session_id = "session"
         tab._plan_manager = manager
         tab._updatePlanStep = mock.Mock()
         tab._restore_plan_projection = mock.Mock()
@@ -564,6 +566,39 @@ class PlanLifecycleTest(unittest.TestCase):
 
             self.assertIn("计划尚未完成", message)
             self.assertEqual(manager.load_plan("session")["steps"][0]["status"], "running")
+
+    def test_background_plan_notifications_leave_visible_session_untouched(self):
+        with TemporaryDirectory() as temp_dir:
+            manager = PlanManager(Path(temp_dir))
+            manager.create_plan('B', _plan_data())
+            other = manager.load_plan('B')
+            tab = PlanMixin()
+            tab._plan_manager = manager
+            tab._session_id, tab._agent_session_id = 'B', 'A'
+            tab._planCreated = mock.Mock()
+            tab._updatePlanStep = mock.Mock()
+            tab._renderPlanViewer = mock.Mock()
+            tab._projected_plan_key = ('B', other['plan_id'])
+            tab._active_plan_viewer = mock.Mock()
+            tab._plan_phase = 'awaiting_confirmation'
+
+            result = tab._handle_create_plan(_plan_data())
+            self.assertTrue(result['success'], result)
+            tab._planCreated.emit.assert_called_once_with('A')
+            tab._agent_session_id = None
+            tab._on_plan_created('A')
+            tab._on_render_plan_viewer(manager.load_plan('A'))
+            tab._on_update_plan_step('A', result['plan_id'], 'step-1', 'running', '')
+            tab._active_plan_viewer.update_step_status.assert_not_called()
+            tab._renderPlanViewer.emit.assert_not_called()
+            self.assertEqual(tab._projected_plan_key, ('B', other['plan_id']))
+            self.assertEqual(manager.load_plan('B'), other)
+
+            tab._session_id = 'A'
+            tab._restore_plan_projection()
+            self.assertEqual(tab._plan_phase, 'awaiting_confirmation')
+            self.assertEqual(tab._pending_plan_viewer_queue.get_nowait()['plan_id'], result['plan_id'])
+            self.assertEqual(manager.confirm_plan('A')['plan_id'], result['plan_id'])
 
     def test_projection_is_derived_per_session_and_after_restart(self):
         with TemporaryDirectory() as temp_dir:

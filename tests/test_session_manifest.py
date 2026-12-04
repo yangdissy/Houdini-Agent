@@ -20,6 +20,8 @@ _install_qt_stubs()
 sys.modules.setdefault("numpy", mock.MagicMock(name="numpy"))
 
 from houdini_agent.ui.ai_tab import AITab
+from houdini_agent.core.main_window import MainWindow
+from houdini_agent.core.workspace_persistence import load_restore_plan
 
 
 class _Tabs:
@@ -42,6 +44,71 @@ class _Noop:
 
 
 class SessionManifestTest(unittest.TestCase):
+    def test_restore_independent_of_window_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = mock.Mock()
+            window._workspace_file = Path(tmp) / 'layout.json'
+            for layout in (None, '{', '{}'):
+                with self.subTest(layout=layout):
+                    if layout is not None:
+                        window._workspace_file.write_text(layout)
+                    window._load_workspace_cache.reset_mock()
+                    MainWindow._load_workspace(window)
+                    window._load_workspace_cache.assert_called_once()
+
+    def test_scene_checkpoint_does_not_consume_exit_save(self):
+        window = mock.Mock(_already_saved=False)
+        with mock.patch('houdini_agent.core.main_window.hou') as hou:
+            MainWindow._on_hip_event(window, hou.hipFileEventType.BeforeLoad)
+        MainWindow._save_workspace_once(window)
+        MainWindow._save_workspace_once(window)
+        self.assertEqual(window._save_workspace.call_count, 2)
+
+    def test_timer_respects_preference_and_unsynced_history(self):
+        tab = mock.Mock(_sessions={'one': {'conversation_history': []}},
+                        _conversation_history=[{'role': 'user', 'content': 'new'}],
+                        _agent_history=None, _auto_save_cache=False)
+        AITab._periodic_save_all(tab)
+        tab._save_session_workspace.assert_not_called()
+        tab._auto_save_cache = True
+        AITab._periodic_save_all(tab)
+        tab._save_session_workspace.assert_called_once()
+
+    def test_background_reply_persisted_to_originating_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tab = mock.Mock(_cache_dir=Path(tmp), _ai_tab_active=True, _agent_session_id='agent',
+                            _session_id='visible', _agent_history=[{'role': 'user', 'content': 'ask'}],
+                            _agent_token_stats={}, _token_stats={}, _auto_save_cache=True,
+                            _memory_initialized=False, _output_buffer='', _pending_memory_reinforcement=None)
+            visible = [{'role': 'user', 'content': 'other'}]
+            tab._sessions = {'agent': {}, 'visible': {'conversation_history': visible}}
+            tab.session_tabs = _Tabs([('agent', 'A'), ('visible', 'B')])
+            tab._replace_file = AITab._replace_file
+            tab._save_session_workspace.side_effect = lambda: AITab._save_session_workspace(tab)
+            tab._strip_fake_tool_results.side_effect = str
+            AITab._on_agent_done(tab, {'final_content': 'answer'})
+            plan = load_restore_plan(Path(tmp))
+            histories = {sid: state.conversation_history for sid, _, state in plan.sessions}
+            self.assertEqual(plan.active_session_id, 'visible')
+            self.assertEqual(histories['visible'], visible)
+            self.assertEqual(histories['agent'][-1], {'role': 'assistant', 'content': 'answer'})
+
+    def test_import_same_session_keeps_original_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'archive_example.json'
+            old = [{'role': 'user', 'content': 'hello'}]
+            full = old + [{'role': 'assistant', 'content': 'answer'}]
+            path.write_text(json.dumps({'session_id': 'original', 'conversation_history': full}))
+            tab = mock.Mock(_session_counter=1, _session_id='original', _conversation_history=old,
+                            _sessions={'original': {'conversation_history': old}})
+            tab._create_session_widgets.return_value = (mock.Mock(), mock.Mock(), mock.Mock())
+            with mock.patch('houdini_agent.core.cache_mixin.QtWidgets.QMessageBox') as dialog:
+                dialog.question.return_value = dialog.Yes
+                self.assertTrue(AITab._load_cache(tab, path))
+            self.assertNotEqual(tab._session_id, 'original')
+            self.assertEqual(tab._sessions['original']['conversation_history'], old)
+            self.assertEqual(tab._sessions[tab._session_id]['conversation_history'], full)
+
     def _saving_tab(self, cache_dir):
         tab = object.__new__(AITab)
         tab._cache_dir = cache_dir
@@ -327,6 +394,7 @@ class SessionManifestTest(unittest.TestCase):
         tab._save_session_workspace = lambda **kwargs: calls.append(kwargs) or True
 
         self.assertTrue(AITab._save_cache(tab))
+        tab._auto_save_cache = True
         AITab._periodic_save_all(tab)
         self.assertTrue(AITab._save_all_sessions(tab))
         AITab._atexit_save(tab)

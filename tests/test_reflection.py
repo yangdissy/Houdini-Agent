@@ -1,8 +1,12 @@
 import json
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
+from houdini_agent.core.memory_mixin import MemoryMixin
+from houdini_agent.utils.reflection import LIGHT_SLEEP_INTERVAL
 from houdini_agent.utils.memory_store import MemoryStore
 from houdini_agent.utils.reflection import DEEP_REFLECT_INTERVAL, ReflectionModule
 from tests.test_team_memory import FakeEmbedder
@@ -24,6 +28,72 @@ class PayloadAIClient:
 class InvalidJSONAIClient:
     def chat_stream(self, **_kwargs):
         yield {"type": "content", "content": '{"semantic_rules": [}'}
+
+
+class SleepMaintenanceTest(unittest.TestCase):
+    def setUp(self):
+        self.panel = MemoryMixin()
+        self.panel._sleep_lock = threading.Lock()
+        self.panel._sleep_msg_counter = LIGHT_SLEEP_INTERVAL - 1
+        self.panel._memory_initialized = True
+        self.panel._reflection_module = Mock()
+        self.panel._reflection_module.light_sleep.return_value = {"success": True}
+        self.panel._reflection_module.deep_sleep.return_value = {"success": True}
+        self.panel.client = Mock()
+        self.panel._addStatus = Mock()
+        self.panel._username = "member"
+        self.panel._memory_store = Mock()
+        self.history = [{"role": "user", "content": "before compression"}]
+
+    def maintain(self, deep, count_turn=False):
+        self.panel._maintain_sleep_memory(self.history, "session", "model", "provider",
+                                          deep=deep, count_turn=count_turn)
+
+    @patch("houdini_agent.utils.team_memory_export.maybe_export_team_memory")
+    def test_compressing_periodic_turn_only_runs_deep(self, export):
+        self.maintain(deep=True, count_turn=True)
+        self.assertEqual(self.panel._sleep_msg_counter, LIGHT_SLEEP_INTERVAL)
+        self.panel._reflection_module.light_sleep.assert_not_called()
+        self.panel._reflection_module.deep_sleep.assert_called_once()
+        export.assert_called_once_with("member", self.panel._memory_store)
+
+    @patch("houdini_agent.utils.team_memory_export.maybe_export_team_memory")
+    def test_reserved_light_sleep_finishes_before_deep(self, export):
+        with patch("houdini_agent.core.memory_mixin.threading.Thread") as worker:
+            self.maintain(deep=False, count_turn=True)
+            worker.return_value.start.assert_called_once()
+            self.assertTrue(self.panel._sleep_lock.locked())
+            run_light = worker.call_args.kwargs["target"]
+        waiting = threading.Event()
+        lock = self.panel._sleep_lock
+
+        def acquire(blocking=True):
+            waiting.set()
+            return lock.acquire(blocking)
+
+        self.panel._sleep_lock = Mock(acquire=acquire, release=lock.release)
+        deep_worker = threading.Thread(target=self.maintain, args=(True,), daemon=True)
+        deep_worker.start()
+        try:
+            self.assertTrue(waiting.wait(2))
+            self.panel._reflection_module.deep_sleep.assert_not_called()
+        finally:
+            run_light()
+            deep_worker.join(2)
+        self.assertFalse(deep_worker.is_alive())
+        self.panel._reflection_module.light_sleep.assert_called_once()
+        self.panel._reflection_module.deep_sleep.assert_called_once()
+        self.assertEqual(export.call_count, 2)
+
+    @patch("houdini_agent.utils.team_memory_export.maybe_export_team_memory")
+    def test_failures_release_ownership(self, export):
+        self.panel._reflection_module.deep_sleep.side_effect = [
+            RuntimeError("reflection failed"), {"success": False}, {"success": True}]
+        export.side_effect = OSError("export failed")
+        for _ in range(3):
+            self.maintain(deep=True)
+            self.assertFalse(self.panel._sleep_lock.locked())
+        export.assert_called_once()
 
 
 class ReflectionTest(unittest.TestCase):

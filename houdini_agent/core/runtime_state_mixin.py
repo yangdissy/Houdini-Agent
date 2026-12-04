@@ -39,6 +39,7 @@ class RuntimeStateMixin:
             self._agent_response = self._current_response
             self._agent_scroll_area = self.scroll_area
             self._agent_history = self._conversation_history
+            self._agent_context_summary = getattr(self, '_context_summary', '')
             self._agent_token_stats = self._token_stats
             self._agent_todo_list = self.todo_list
             self._agent_chat_layout = self.chat_layout
@@ -90,6 +91,7 @@ class RuntimeStateMixin:
             self._agent_response = None
             self._agent_scroll_area = None
             self._agent_history = None
+            self._agent_context_summary = ''
             self._agent_token_stats = None
             self._agent_todo_list = None
             self._agent_chat_layout = None
@@ -585,8 +587,7 @@ class RuntimeStateMixin:
             if agent_sid in self._sessions:
                 self._sessions[agent_sid]['conversation_history'] = history
                 self._sessions[agent_sid]['token_stats'] = stats
-            if agent_sid == self._session_id:
-                self._save_cache()
+            self._save_session_workspace()
 
         self._set_running(False)
         self._hideToolStatus.emit()

@@ -302,18 +302,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 if is_maximized:
                     self.setWindowState(QtCore.Qt.WindowMaximized)
             
-            cache_info = workspace_data.get('cache_info', {})
-            # ★ 始终尝试恢复（不再依赖 has_conversation 标志，
-            #   即使上次退出时所有会话为空，manifest 或 cache_latest 中可能仍有内容）
-            if hasattr(self, 'ai_tab'):
-                # 延迟 200ms 确保 UI 完全初始化完毕
-                QtCore.QTimer.singleShot(200, self._load_workspace_cache)
-            
             print(f"[Workspace] Loaded: {self._workspace_file}")
             
         except Exception as e:
             print(f"[Workspace] Load failed: {str(e)}")
             self.resize(450, 700)
+        finally:
+            self._load_workspace_cache()
     
     def _load_workspace_cache(self):
         """延迟加载工作区缓存"""
@@ -341,7 +336,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             if event_type in (hou.hipFileEventType.BeforeClear,
                               hou.hipFileEventType.BeforeLoad):
-                self._save_workspace_once()
+                if not self._already_saved:
+                    self._save_workspace()
         except Exception:
             pass
     

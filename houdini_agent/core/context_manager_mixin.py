@@ -278,34 +278,12 @@ class ContextManagerMixin:
         ])
         
         # ★ 深度睡眠：_manage_context 压缩前整理全部上下文为长期记忆
-        if self._memory_initialized and self._reflection_module and not self._sleep_in_progress:
+        if self._memory_initialized:
             _params = getattr(self, '_last_agent_params', {})
             if _params:
-                self._addStatus.emit("😴 深度睡眠：正在整理全部上下文为长期记忆...")
-                try:
-                    self._sleep_in_progress = True
-                    deep_result = self._reflection_module.deep_sleep(
-                        session_id=self._session_id,
-                        all_messages=list(history),
-                        ai_client=self.client,
-                        model=_params.get('model', 'deepseek-v4-flash'),
-                        provider=_params.get('provider', 'deepseek'),
-                    )
-                    if deep_result.get("success"):
-                        n_rules = len(deep_result.get("new_rules", []))
-                        n_strats = len(deep_result.get("new_strategies", []))
-                        self._addStatus.emit(
-                            f"😴 深度睡眠完成: {n_rules} 条经验 + {n_strats} 条策略已写入长期记忆"
-                        )
-                        try:
-                            from ..utils.team_memory_export import maybe_export_team_memory
-                            maybe_export_team_memory(self._username, self._memory_store)
-                        except Exception:
-                            pass
-                except Exception as e:
-                    print(f"[Sleep] _manage_context 深度睡眠异常: {e}")
-                finally:
-                    self._sleep_in_progress = False
+                self._maintain_sleep_memory(list(history), self._session_id,
+                                            _params.get('model', 'deepseek-v4-flash'),
+                                            _params.get('provider', 'deepseek'), deep=True)
         
         old_tokens = current_tokens
         
@@ -414,8 +392,9 @@ class ContextManagerMixin:
                 parts.append(f"[TODO] {todo_summary.split(':', 1)[-1] if ':' in todo_summary else todo_summary}")
         
         # 提醒复用上下文（极简）
-        if len(self._conversation_history) > 2:
-            parts.append(f"[{len(self._conversation_history)} messages in context, reuse prior info]")
+        history = self._agent_history if getattr(self, '_agent_session_id', None) else self._conversation_history
+        if len(history) > 2:
+            parts.append(f"[{len(history)} messages in context, reuse prior info]")
         
         return " | ".join(parts) if parts else ""
 

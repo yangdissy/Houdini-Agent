@@ -79,6 +79,16 @@ def launch_houdini_agent():
             traceback.print_exc()
             return None
 
+    previous_window = getattr(sys.modules.get('houdini_agent.main'), '_main_window', None)
+    if previous_window is not None:
+        try:
+            if previous_window.isVisible():
+                previous_window.raise_()
+                previous_window.activateWindow()
+                return previous_window
+        except RuntimeError:
+            previous_window = None
+
     # 开发模式：清理所有即将重新注册的包，避免新父包挂着旧子模块。
     for mod_name in list(sys.modules.keys()):
         if (
@@ -130,6 +140,7 @@ def launch_houdini_agent():
         sys.modules["houdini_agent.main"] = main
         sys.modules["main"] = main
         _spec.loader.exec_module(main)
+        main._main_window = previous_window
 
         # launcher 已完整重建包；避免 main.show_tool() 再做一次局部 reload，
         # 否则 ai_tab 可能绑定到新旧 mixin 类的混合版本。

@@ -439,6 +439,21 @@ class GeometryValidationSignalsTest(unittest.TestCase):
         self.assertEqual(result["health"], "healthy")
         self.assertEqual(result["data"]["error_count"], 0)
         self.assertFalse(result["freshness"]["cook_succeeded"])
+        self.assertEqual(result["freshness"]["status"], "fresh")
+        self.assertEqual(target.cook_calls, [])
+
+    def test_check_errors_auto_read_failure_has_unknown_health_and_freshness(self):
+        target = _Node(_Geometry())
+        mcp_client.hou = _HouStub(_UpdateMode.AutoUpdate, {"/obj/geo1/OUT": target})
+        client = object.__new__(mcp_client.HoudiniMCP)
+        client.check_node_errors = lambda path: (False, {"error": "read failed"})
+
+        result = client._tool_check_errors({"node_path": "/obj/geo1/OUT"})
+
+        self.assertFalse(result["success"])
+        self.assertFalse(result["freshness"]["read_succeeded"])
+        self.assertEqual((result["health"], result["freshness"]["status"]), ("unknown", "unknown"))
+        self.assertEqual(target.cook_calls, [])
 
     def test_check_errors_manual_dirty_non_volume_target_is_cooked(self):
         target = _Node(_Geometry(point_count=4, primitive_count=1, vertex_count=4))

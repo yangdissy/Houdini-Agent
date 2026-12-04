@@ -229,8 +229,14 @@ class CacheHistoryRenderingTest(unittest.TestCase):
         self.assertTrue(placeholder.deleted)
         self.assertIsNone(harness._batch_placeholder)
 
-    def test_batch_yields_after_time_budget(self):
-        harness = _HistoryHarness(61)
+    def test_repeated_yields_preserve_turn_and_widget_order(self):
+        class ContextHistory(_HistoryHarness):
+            def _render_single_group(self, messages, si, ei):
+                super()._render_single_group(messages, si, ei)
+                if si == 29:
+                    self.chat_layout.insertWidget(self.chat_layout.count() - 1, _Widget('context'))
+
+        harness = ContextHistory(61)
 
         with mock.patch(
                 "houdini_agent.ui.history_rendering_mixin.QtCore.QTimer", _BatchTimer), \
@@ -240,14 +246,20 @@ class CacheHistoryRenderingTest(unittest.TestCase):
                     "houdini_agent.ui.history_rendering_mixin.QtWidgets.QLabel", _Label), \
                 mock.patch(
                     "houdini_agent.ui.history_rendering_mixin.time.time",
-                    side_effect=[0.0, 0.009]):
+                    return_value=0.0) as clock:
             harness._render_conversation_history()
             timer = harness._batch_render_timer
+            clock.side_effect = [0.0, 0.009, 1.0, 1.009]
+            timer.timeout.callback()
+            self.assertEqual(harness.values(), list(range(30, 61)))
+            timer.timeout.callback()
+            self.assertEqual(harness.values(), [29, 'context'] + list(range(30, 61)))
+            clock.side_effect = None
+            timer.timeout.callback()
             timer.timeout.callback()
 
-        self.assertEqual(harness.values(), [16] + list(range(31, 61)))
-        self.assertEqual(harness._batch_cursor, 17)
-        self.assertEqual(timer.started, [0, 0])
+        self.assertEqual(harness.values(), list(range(30)) + ['context'] + list(range(30, 61)))
+        self.assertIsNone(harness._batch_render_timer)
 
 
 if __name__ == "__main__":

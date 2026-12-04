@@ -22,6 +22,16 @@ def test_core_prompt_contains_only_required_sections():
     assert all(section.required for section in sections)
 
 
+def test_reply_language_is_independent_of_thinking_format():
+    for language in ('en', 'zh'):
+        for thinking in (False, True):
+            sections = build_system_prompt_sections(thinking, False, language)
+            prompt = ''.join(section.content for section in sections).lower()
+            assert prompt.count('must reply in english for all user-facing text') == int(language == 'en')
+            assert prompt.count('must reply in the same language the user uses') == int(language != 'en')
+            assert '{lang_rule}' not in prompt
+
+
 def test_batch_build_allows_discovery_before_first_scene_write():
     for full in (False, True):
         sections = build_system_prompt_sections(with_thinking=False, full_rules=full, language='en')
@@ -38,7 +48,7 @@ def test_full_prompt_adds_extended_guidance_once(monkeypatch):
         lambda name: {
             'system_prompt_rules_core.txt': 'CORE',
             'system_prompt_rules_extra.txt': 'EXTRA',
-            'system_prompt_thinking_block.txt': 'THINK {lang_rule}',
+            'system_prompt_thinking_block.txt': 'THINK',
         }.get(name, ''),
     )
 
@@ -146,6 +156,8 @@ def test_visual_verification_is_conditional_in_core_full_and_fallback(monkeypatc
         assert 'visual_observations as not reviewed' in prompt
         assert 'visual verdict as inconclusive' in prompt
         assert 'Do not automatically capture_viewport' in prompt
+        assert 'with output_path only when the user explicitly requests a saved screenshot' in prompt
+        assert 'Saving the file is not visual verification' in prompt
         assert 'Preserve established technical facts' in prompt
         assert 'screenshot success alone is not verification' in prompt
         assert 'call capture_viewport to take a viewport screenshot' not in prompt

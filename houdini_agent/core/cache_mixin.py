@@ -2,6 +2,7 @@
 """Cache persistence and history rendering helpers for AITab."""
 
 import json
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -77,7 +78,7 @@ class CacheMixin:
     def _periodic_save_all(self):
         """定期保存所有会话（QTimer 触发 + aboutToQuit 触发）"""
         try:
-            if not self._sessions:
+            if not self._auto_save_cache or not self._sessions:
                 return
             # 只有存在对话时才保存
             has_any = False
@@ -85,7 +86,7 @@ class CacheMixin:
                 if sdata.get('conversation_history'):
                     has_any = True
                     break
-            if not has_any:
+            if not has_any and not self._conversation_history and not self._agent_history:
                 return
             self._save_session_workspace()
         except Exception as e:
@@ -506,6 +507,7 @@ class CacheMixin:
             
             # 非静默或当前会话非空：在新标签页中打开
             self._save_current_session_state()
+            cached_session_id = uuid.uuid4().hex[:8]
             
             # 创建新标签
             self._session_counter += 1

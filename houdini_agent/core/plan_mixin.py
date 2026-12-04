@@ -54,6 +54,10 @@ class PlanMixin:
 
     def _restore_plan_projection(self):
         """Derive the UI phase and projection from the current session's Plan file."""
+        if (getattr(self, '_streaming_plan_card', None) is not None
+            and self._streaming_plan_session != self._session_id):
+            self._streaming_plan_card.deleteLater()
+            self._streaming_plan_card = None
         plan = self._get_plan_manager().load_plan(self._session_id)
         status = plan.get('status', 'draft') if plan else ''
         plan_key = (
@@ -89,10 +93,11 @@ class PlanMixin:
     def _handle_create_plan(self, kwargs: dict) -> dict:
         """处理 create_plan 工具调用（后台线程）"""
         try:
-            plan_data = self._get_plan_manager().create_plan(self._session_id, kwargs)
-            self._restore_plan_projection()
-            # 切换状态：Planning → Generating（Plan 已完成构建）
-            self._showGenerating.emit()
+            session_id = self._agent_session_id
+            if not session_id:
+                return {"success": False, "error": "No active Plan session"}
+            plan_data = self._get_plan_manager().create_plan(session_id, kwargs)
+            self._planCreated.emit(session_id)
             return {
                 "success": True,
                 "plan_id": plan_data["plan_id"],
@@ -109,7 +114,9 @@ class PlanMixin:
     def _handle_update_plan_step(self, kwargs: dict) -> dict:
         """处理 update_plan_step 工具调用（后台线程）"""
         try:
-            session_id = getattr(self, '_agent_session_id', None) or self._session_id
+            session_id = self._agent_session_id
+            if not session_id:
+                return {"success": False, "error": "No active Plan session"}
             step_id = kwargs.get('step_id', '')
             status = kwargs.get('status')
             if not isinstance(step_id, str) or not step_id.strip() or status not in {"running", "done", "error", "blocked"}:
@@ -134,14 +141,13 @@ class PlanMixin:
             display_summary = result_summary
             if status == "done":
                 display_summary = (display_summary + "\n" + tr('ai.plan_acceptance_unverified')).strip()
-            self._updatePlanStep.emit(step_id, status, display_summary)
+            self._updatePlanStep.emit(session_id, plan['plan_id'], step_id, status, display_summary)
             # 检查是否全部完成
             all_steps = plan.get('steps', [])
             done_count = sum(1 for s in all_steps if s.get('status') == 'done')
             error_count = sum(1 for s in all_steps if s.get('status') == 'error')
             total = len(all_steps)
 
-            self._restore_plan_projection()
             if plan.get('status') == 'completed':
                 return {
                     **state,
@@ -357,6 +363,7 @@ class PlanMixin:
                 self._streaming_plan_card.deleteLater()
 
             card = StreamingPlanCard(parent=self.chat_container)
+            self._streaming_plan_session = self._session_id
             self._streaming_plan_card = card
             self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
             self._scroll_to_bottom(force=True)
@@ -407,7 +414,10 @@ class PlanMixin:
                 plan_data = pending_q.get_nowait()
             except Exception:
                 return
-        if not isinstance(plan_data, dict):
+        if not isinstance(plan_data, dict) or plan_data.get('session_id') != self._session_id:
+            return
+        if (getattr(self, '_projected_plan_key', None) == (self._session_id, plan_data.get('plan_id'))
+                and self._active_plan_viewer is not None):
             return
         try:
             if self._streaming_plan_card is not None:
@@ -432,10 +442,20 @@ class PlanMixin:
         except Exception as e:
             print(f"[Plan] Render PlanViewer error: {e}")
 
-    @QtCore.Slot(str, str, str)
-    def _on_update_plan_step(self, step_id: str, status: str, result_summary: str):
+    @QtCore.Slot(str)
+    def _on_plan_created(self, session_id: str):
+        if session_id and session_id == self._session_id:
+            self._restore_plan_projection()
+            if session_id == self._agent_session_id:
+                self._showGenerating.emit()
+
+    @QtCore.Slot(str, str, str, str, str)
+    def _on_update_plan_step(self, session_id: str, plan_id: str, step_id: str, status: str, result_summary: str):
         """主线程：更新 PlanViewer 卡片中的步骤状态"""
-        if self._active_plan_viewer:
+        if not session_id or session_id != self._session_id:
+            return
+        self._restore_plan_projection()
+        if self._active_plan_viewer and self._projected_plan_key == (session_id, plan_id):
             try:
                 self._active_plan_viewer.update_step_status(step_id, status, result_summary)
             except Exception as e:
@@ -530,7 +550,8 @@ class PlanMixin:
             return None
         try:
             plan_manager = self._get_plan_manager()
-            plan = plan_manager.load_plan(self._session_id)
+            session_id = getattr(self, '_agent_session_id', None) or self._session_id
+            plan = plan_manager.load_plan(session_id)
             if not plan:
                 return None
             steps = plan.get('steps', [])
@@ -561,7 +582,7 @@ class PlanMixin:
                 f'"{s.get("title", s.get("description", s["id"]))}"'
                 for s in pending_steps[:5]
             )
-            plan_ctx = plan_manager.get_plan_for_context(self._session_id)
+            plan_ctx = plan_manager.get_plan_for_context(session_id)
             resume_msg = (
                 f"[Plan Incomplete] 计划尚未完成！已完成 {done_count}/{total} 步。\n"
                 f"未完成步骤: {pending_names}\n"

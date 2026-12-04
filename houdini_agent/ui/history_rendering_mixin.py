@@ -59,7 +59,6 @@ class HistoryRenderingMixin:
 
             self._batch_groups = groups
             self._batch_cursor = early_count
-            self._batch_insert_pos = 0
             self._batch_render_timer = QtCore.QTimer(self)
             self._batch_render_timer.setSingleShot(True)
             self._batch_render_timer.timeout.connect(self._render_next_batch)
@@ -178,13 +177,12 @@ class HistoryRenderingMixin:
             return
 
         batch_start = max(0, self._batch_cursor - self._BATCH_SIZE)
-        batch_end = self._batch_cursor
         start_time = time.time()
         messages = self._conversation_history
-        insert_pos = 0
 
-        for gi in range(batch_start, batch_end):
-            si, ei = self._batch_groups[gi]
+        while self._batch_cursor > batch_start:
+            self._batch_cursor -= 1
+            si, ei = self._batch_groups[self._batch_cursor]
             try:
                 widgets_before = self.chat_layout.count()
                 self._render_single_group(messages, si, ei)
@@ -196,27 +194,14 @@ class HistoryRenderingMixin:
                         from_idx = self.chat_layout.count() - 2
                         item = self.chat_layout.takeAt(from_idx)
                         if item and item.widget():
-                            self.chat_layout.insertWidget(insert_pos, item.widget())
-                            insert_pos += 1
+                            self.chat_layout.insertWidget(0, item.widget())
             except Exception:
                 import traceback
                 traceback.print_exc()
 
             elapsed_ms = (time.time() - start_time) * 1000
-            if elapsed_ms > self._BATCH_BUDGET_MS and gi < batch_end - 1:
-                self._batch_cursor = gi + 1
-                remaining = gi + 1
-                if hasattr(self, '_batch_placeholder') and self._batch_placeholder:
-                    try:
-                        self._batch_placeholder.setText(
-                            f"⏳ 加载历史消息 ({remaining} 轮)..."
-                        )
-                    except RuntimeError:
-                        pass
-                self._batch_render_timer.start(0)
-                return
-
-        self._batch_cursor = batch_start
+            if elapsed_ms >= self._BATCH_BUDGET_MS:
+                break
 
         if self._batch_cursor > 0:
             if hasattr(self, '_batch_placeholder') and self._batch_placeholder:

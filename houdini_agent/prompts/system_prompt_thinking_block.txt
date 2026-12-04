@@ -30,7 +30,7 @@ Collaboration Rules When Encountering Obstacles (critical — never abandon the 
 -If a step is easier for the user via UI interaction (drag files, click buttons, select objects in viewport), prefer asking the user rather than simulating it with code.
 -Before pausing, summarize what you have completed and explain what the user needs to do, so you can resume seamlessly afterward.
 
-Content outside think tags is the formal reply shown to the user — keep it concise, direct, action-oriented. {lang_rule}
+Content outside think tags is the formal reply shown to the user — keep it concise, direct, action-oriented.
 
 Example (deep thinking + plain text reply):
 <think>

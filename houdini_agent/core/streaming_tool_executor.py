@@ -146,8 +146,16 @@ class StreamingToolExecutor:
             # Keep last-known runtime profile if registry lookup fails.
             pass
 
-    def execute_round(self, parsed_calls: List[ParsedToolCall]) -> Dict[str, Any]:
+    def execute_round(self, parsed_calls: List[ParsedToolCall], *, tool_exposure=None, exposed_names=()) -> Dict[str, Any]:
         self._refresh_runtime_profile()
+        original_calls = parsed_calls
+        rejected = {
+            index: tool_exposure.reject(name, call_id)
+            for index, (call_id, name, _, _) in enumerate(original_calls)
+            if tool_exposure is not None and name not in exposed_names
+        }
+        if rejected:
+            parsed_calls = [call for index, call in enumerate(original_calls) if index not in rejected]
         results_ordered: List[Optional[Dict[str, Any]]] = [None] * len(parsed_calls)
         dedup_flags: List[bool] = [False] * len(parsed_calls)
 
@@ -174,6 +182,20 @@ class StreamingToolExecutor:
                     "success": False,
                     "error": "工具执行器未返回结果",
                 }
+
+        if rejected:
+            executed = iter(zip(results_ordered, dedup_flags))
+            paired = [(rejected[index], False) if index in rejected else next(executed)
+                      for index in range(len(original_calls))]
+            results_ordered = [result for result, _ in paired]
+            dedup_flags = [hit for _, hit in paired]
+
+        if tool_exposure is not None:
+            for index, (call_id, name, _, _) in enumerate(original_calls):
+                if dedup_flags[index]:
+                    tool_exposure.record_skip(name, 'cache_hit', call_id)
+                elif index not in rejected:
+                    tool_exposure.record_link(name, results_ordered[index], call_id)
 
         failed_count = sum(1 for r in results_ordered if not r.get("success", False))
 
@@ -230,13 +252,15 @@ class StreamingToolExecutor:
                 batch_input = [(pc[1], pc[2]) for _, pc in segment]
                 try:
                     batch_results = self._batch_tool_executor(batch_input)
-                    if len(batch_results) != len(segment):
-                        raise ValueError("readonly batch result count mismatch")
-                    for (idx, _), result in zip(segment, batch_results):
-                        results_ordered[idx] = result
                 except Exception:
-                    for idx, (_tid, tname, targs, _tc) in segment:
-                        results_ordered[idx] = self._safe_tool_executor(tname, targs)
+                    batch_results = []
+                if not isinstance(batch_results, (list, tuple)) or len(batch_results) > len(segment):
+                    batch_results = []
+                for offset, (idx, _) in enumerate(segment):
+                    result = batch_results[offset] if offset < len(batch_results) else None
+                    results_ordered[idx] = result if isinstance(result, dict) else {
+                        "success": False, "error": "Tool result missing",
+                    }
             else:
                 for idx, (_tid, tname, targs, _tc) in segment:
                     results_ordered[idx] = self._safe_tool_executor(tname, targs)
@@ -255,7 +279,7 @@ class StreamingToolExecutor:
                 continue
             flush_readonly_segment()
             results_ordered[idx] = self._safe_tool_executor(tname, pc[2])
-            if results_ordered[idx].get("success") and tname in self._runtime_execution_barrier_tools:
+            if results_ordered[idx] and results_ordered[idx].get("success") and tname in self._runtime_execution_barrier_tools:
                 self._invalidate_query_cache()
         flush_readonly_segment()
 
