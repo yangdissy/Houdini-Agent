@@ -277,18 +277,25 @@ class ContextManagerMixin:
             }
         ])
         
-        # ★ 深度睡眠：_manage_context 压缩前整理全部上下文为长期记忆
-        if self._memory_initialized:
-            _params = getattr(self, '_last_agent_params', {})
-            if _params:
-                self._maintain_sleep_memory(list(history), self._session_id,
-                                            _params.get('model', 'deepseek-v4-flash'),
-                                            _params.get('provider', 'deepseek'), deep=True)
+        def commit_history(messages, removed_rounds=0):
+            if messages == history:
+                return
+            params = getattr(self, '_last_agent_params', {})
+            if self._memory_initialized and params:
+                session_id = getattr(self, '_agent_session_id', None) or self._session_id
+                affected = [original for index, (original, candidate) in
+                            enumerate(zip(original_rounds, rounds))
+                            if index < removed_rounds or original != candidate]
+                self._maintain_sleep_memory(flatten_context_rounds(affected), session_id,
+                                            params.get('model', 'deepseek-v4-flash'),
+                                            params.get('provider', 'deepseek'), deep=True)
+            history[:] = messages
         
         old_tokens = current_tokens
         
         # --- 按 user 消息划分轮次 ---
-        rounds = plan_context_rounds(history, protect_recent_rounds=0).rounds
+        original_rounds = plan_context_rounds(history, protect_recent_rounds=0).rounds
+        rounds = [[msg.copy() for msg in group] for group in original_rounds]
         
         if len(rounds) <= 2:
             return  # 只有 1-2 轮，不裁剪
@@ -308,8 +315,7 @@ class ContextManagerMixin:
         
         if new_tokens < context_limit * self.token_optimizer.budget.compression_threshold:
             # 压缩 tool 就够了
-            history.clear()
-            history.extend(compressed)
+            commit_history(compressed)
             saved = old_tokens - new_tokens
             if saved > 0:
                 pct = saved / old_tokens * 100 if old_tokens else 0
@@ -345,8 +351,7 @@ class ContextManagerMixin:
                 existing_summary=self._context_summary,
             )
 
-        history.clear()
-        history.extend(result.messages)
+        commit_history(result.messages, result.stats['removed_rounds'])
         self._context_summary = result.summary
         removed_rounds = result.stats['removed_rounds']
         

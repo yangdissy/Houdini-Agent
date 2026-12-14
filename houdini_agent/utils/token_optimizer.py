@@ -445,12 +445,15 @@ def prune_context_assembly_to_token_target(
     min_rounds: int = 2,
     summarize_fn: Optional[Callable[[str, int], str]] = None,
     keep_current_image: bool = True,
+    *,
+    render_messages: Optional[Callable[[ContextAssembly], List[Dict[str, Any]]]] = None,
 ) -> ContextPruneResult:
     """统一退化：旧图片→旧 tool 结果→旧 rounds→按优先级删除 dynamic sections。"""
     tools = tools or []
 
     def count() -> int:
-        return count_tokens_fn(assembly.messages(), tools)
+        messages = render_messages(assembly) if render_messages is not None else assembly.messages()
+        return count_tokens_fn(messages, tools)
 
     messages = flatten_context_rounds(assembly.history_rounds)
     user_indices = [i for i, msg in enumerate(messages) if msg.get('role') == 'user']

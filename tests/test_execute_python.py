@@ -40,7 +40,7 @@ class ExecutePythonTest(unittest.TestCase):
         )
 
         self.assertTrue(success, result["error"])
-        self.assertEqual(result["return_value"], "3")
+        self.assertEqual(result["data"], 3)
 
     def test_function_reads_script_imports_and_variables(self) -> None:
         success, result = self.client.execute_python(
@@ -52,7 +52,7 @@ class ExecutePythonTest(unittest.TestCase):
         )
 
         self.assertTrue(success, result["error"])
-        self.assertEqual(result["return_value"], "3.0")
+        self.assertEqual(result["data"], 3.0)
 
     def test_expression_keeps_hou_available(self) -> None:
         success, result = self.client.execute_python("hou is not None")
@@ -80,6 +80,19 @@ class ExecutePythonTest(unittest.TestCase):
 
         self.assertFalse(success)
         self.assertIn("NameError", result["error"])
+
+    def test_reports_if_code_started_before_failure(self) -> None:
+        writes = []
+        with patch.object(mcp_client, "hou", writes):
+            success, result = self.client.execute_python("hou.append('node')\nresult =")
+            self.assertFalse(success)
+            self.assertEqual(result.get("execution_stage"), "not_started")
+            self.assertEqual(writes, [])
+
+            success, result = self.client.execute_python("hou.append('node')\nresult = object()")
+            self.assertFalse(success)
+            self.assertEqual(result.get("execution_stage"), "result")
+            self.assertEqual(writes, ["node"])
 
     def test_error_keeps_output_and_restores_streams(self) -> None:
         stdout, stderr = mcp_client.sys.stdout, mcp_client.sys.stderr

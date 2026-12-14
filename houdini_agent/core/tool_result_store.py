@@ -49,6 +49,7 @@ class ToolResultStore:
             **{key: result[key] for key in (
                 "audit_status", "audit_warning", "audit_call_id", "replay_safe", "operation_id", "request_ref",
                 "scene_consistency", "thread_still_running", "verification", "error_code",
+                "execution_stage", "recommended_next_action",
             ) if key in result},
         }
 

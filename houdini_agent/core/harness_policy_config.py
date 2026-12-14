@@ -127,11 +127,13 @@ def __getattr__(name: str) -> Any:
 
 EXECUTION_FAILURE_LIMIT = 2
 EXECUTION_ERROR_FAMILY_PATTERN = r"(?m)^\s*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*(?:Error|Exception)|OperationFailed|ObjectWasDeleted|InvalidNodeType):"
-EXECUTION_RECOVERY_TOOLS = frozenset({
+EXECUTION_SCENE_RECOVERY_TOOLS = frozenset({
     "inspect_node",
     "get_parameter_schema",
     "get_network_structure",
     "inspect_python",
+})
+EXECUTION_RECOVERY_TOOLS = EXECUTION_SCENE_RECOVERY_TOOLS | frozenset({
     "get_houdini_node_doc",
     "search_local_doc",
     "search_tool_contracts",
@@ -142,6 +144,11 @@ EXECUTION_FAILURE_RECOVERY_HINT = (
     "Do not keep rewriting code or repeating the call. Inspect the relevant node/parameters "
     "or read the relevant documentation/tool contract with a read-only tool before retrying. "
     "If no new evidence is available, report the blocker to the user."
+)
+PYTHON_SCENE_RECHECK_REQUIRED = "python_scene_recheck_required"
+PYTHON_SCENE_RECHECK_HINT = (
+    "Python has already started and the scene may have changed. "
+    "Inspect the affected scene with a read-only tool such as inspect_node or inspect_python before retrying."
 )
 
 # 静默工具：不在执行列表 UI 中显示

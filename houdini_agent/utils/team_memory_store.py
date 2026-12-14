@@ -38,6 +38,7 @@ from .memory_sqlite import (
     write_embedding_metadata,
 )
 from .team_memory_document import MAX_DIAGNOSTICS, parse_team_export_file
+from .team_memory_lock import publication_lock
 
 _TEAM_DB_DIR = Path(__file__).parent.parent.parent / "cache" / "memory" / "team"
 _TEAM_DB_PATH = _TEAM_DB_DIR / "team_memory.db"
@@ -159,7 +160,12 @@ class TeamMemoryStore:
                 # 只读模式：避免 WAL 写锁，网络盘多进程安全
                 uri = f"file:{self.db_path.as_posix()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=30.0)
-                conn.execute("PRAGMA busy_timeout=30000")
+                try:
+                    conn.execute("PRAGMA busy_timeout=30000")
+                    self.embedding_diagnostic = metadata_diagnostic(read_embedding_metadata(conn), embedding_metadata(self.embedder))
+                except Exception:
+                    conn.close()
+                    raise
                 self._conn = conn
             else:
                 conn, _used_delete = open_sqlite(self.db_path, self._force_delete)
@@ -263,12 +269,12 @@ class TeamMemoryStore:
     def search_semantic(
         self, query: str, top_k: int = 5, category: Optional[str] = None,
     ) -> List[Tuple[TeamSemanticRecord, float]]:
-        if self.embedding_diagnostic:
-            print(f"[TeamMemoryStore] {self.embedding_diagnostic}")
-            return []
-        query_vec = self.embedder.encode(query)
         with self._db_lock:
             conn = self._get_conn()
+            if self.embedding_diagnostic:
+                print(f"[TeamMemoryStore] {self.embedding_diagnostic}")
+                return []
+            query_vec = self.embedder.encode(query)
             if category:
                 rows = conn.execute(
                     "SELECT id, rule, category, abstraction_level, confidence, embedding, "
@@ -300,12 +306,13 @@ class TeamMemoryStore:
         return results
 
     def search_procedural(self, query: str, top_k: int = 3) -> List[Tuple[TeamProceduralRecord, float]]:
-        if self.embedding_diagnostic:
-            print(f"[TeamMemoryStore] {self.embedding_diagnostic}")
-            return []
-        query_vec = self.embedder.encode(query)
         with self._db_lock:
-            rows = self._get_conn().execute(
+            conn = self._get_conn()
+            if self.embedding_diagnostic:
+                print(f"[TeamMemoryStore] {self.embedding_diagnostic}")
+                return []
+            query_vec = self.embedder.encode(query)
+            rows = conn.execute(
                 "SELECT id, strategy_name, description, priority, success_rate, embedding, "
                 "source_users, merged_at FROM team_procedural_memory"
             ).fetchall()
@@ -534,7 +541,12 @@ def rebuild_team_memory(
         export_files: 显式指定要扫描的 (username, path) 列表（测试用，默认扫描
                        cache/users/*/memory/team_export.json）
     """
-    embedder = embedder or get_embedder()
+    live_path = Path(db_path) if db_path is not None else _TEAM_DB_PATH
+    with publication_lock(live_path):
+        return _rebuild_locked(embedder or get_embedder(), live_path, export_files)
+
+
+def _rebuild_locked(embedder, live_path: Path, export_files) -> Dict[str, Any]:
     raw_semantic: List[dict] = []
     raw_procedural: List[dict] = []
     scanned_users = 0
@@ -588,8 +600,6 @@ def rebuild_team_memory(
     for record in merged_procedural:
         record.embedding = embedder.encode(f"{record.strategy_name}: {record.description}")
 
-    live_path = Path(db_path) if db_path is not None else _TEAM_DB_PATH
-    live_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = live_path.with_name(f".{live_path.name}.{uuid.uuid4().hex}.tmp")
     # rebuild 需要写模式（read_only=False），通过 temp_path + os.replace 原子替换
     store = TeamMemoryStore(db_path=temp_path, embedder=embedder, force_delete=True, read_only=False)

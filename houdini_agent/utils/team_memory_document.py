@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .memory_sqlite import EMBEDDING_FORMAT_VERSION
+from .memory_quality import load_quality_policy
 from .security_guard import find_memory_threat
 
 TEAM_EXPORT_SCHEMA_VERSION = 1
@@ -265,10 +266,18 @@ def _parse_procedural(item, version: int) -> Tuple[Optional[dict], Optional[str]
     return (parsed, None, False) if eligible else (None, reason, False)
 
 
+def team_export_max_bytes() -> int:
+    limit = load_quality_policy().get("team_export_max_bytes", MAX_EXPORT_FILE_BYTES)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("team_export_max_bytes must be a positive integer")
+    return limit
+
+
 def parse_team_export_file(path: Path, source_username: str) -> TeamExportParseResult:
     path = Path(path)
+    limit = team_export_max_bytes()
     try:
-        if path.stat().st_size > MAX_EXPORT_FILE_BYTES:
+        if path.stat().st_size > limit:
             return _document_failure(source_username, "file_too_large")
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:

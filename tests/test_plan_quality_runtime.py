@@ -567,6 +567,25 @@ class PlanLifecycleTest(unittest.TestCase):
             self.assertIn("计划尚未完成", message)
             self.assertEqual(manager.load_plan("session")["steps"][0]["status"], "running")
 
+    def test_ai_tab_create_plan_returns_awaiting_confirmation(self):
+        from tests.test_import_smoke import _install_hou_stub
+
+        _install_hou_stub()
+        from houdini_agent.ui.ai_tab import AITab
+
+        with TemporaryDirectory() as temp_dir:
+            tab = AITab.__new__(AITab)
+            tab._plan_manager = PlanManager(Path(temp_dir))
+            tab._agent_session_id = "session"
+
+            result = tab._handle_create_plan(_plan_data())
+
+            self.assertTrue(result["success"], result)
+            self.assertEqual(result["status"], "awaiting_confirmation")
+            saved = tab._plan_manager.load_plan("session")
+            self.assertEqual(saved["plan_id"], result["plan_id"])
+            self.assertEqual(saved["status"], "draft")
+
     def test_background_plan_notifications_leave_visible_session_untouched(self):
         with TemporaryDirectory() as temp_dir:
             manager = PlanManager(Path(temp_dir))

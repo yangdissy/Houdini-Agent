@@ -8,7 +8,7 @@ import uuid
 import time
 
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from houdini_agent.utils.token_optimizer import (
     ContextAssembly,
@@ -40,6 +40,7 @@ class AgentRequest:
     messages: List[dict]
     tools: List[dict]
     budget_result: ContextPruneResult
+    retained_dynamic_sections: FrozenSet[str] = frozenset()
 
 
 class ToolExposureState:
@@ -59,9 +60,25 @@ class ToolExposureState:
         self._lock = threading.RLock()
         self._counter = TokenOptimizer().calculate_message_tokens
         initial_names = {tool.get("function", {}).get("name", "") for tool in initial_tools}
-        self._names = [meta["name"] for meta in registry.list_all() if meta["name"] in registry._expand_tool_dependencies(initial_names)]
-        if self._counter([], tools=self.snapshot()) > self.max_schema_tokens:
-            raise ValueError("Initial tool schemas exceed the request tool budget")
+        initial_names = registry._expand_tool_dependencies(initial_names)
+        self._names = [meta["name"] for meta in registry.list_all() if meta["name"] in initial_names]
+        initial_tokens = self._counter([], tools=self.snapshot())
+        if initial_tokens > self.max_schema_tokens:
+            minimum = {"search_tool_contracts"}
+            if mode == "plan_planning":
+                minimum.update(("create_plan", "ask_question"))
+            elif mode == "plan_executing":
+                minimum.add("update_plan_step")
+            minimum = registry._expand_tool_dependencies(minimum)
+            self._names = [name for name in self._names if name in minimum and self._allowed(name)]
+            tokens = self._counter([], tools=self.snapshot())
+            self._record({"event_type": "tool_exposure", "action": "initial_budget_fallback",
+                          "initial_schema_tokens": initial_tokens, "max_schema_tokens": self.max_schema_tokens,
+                          "schema_tokens": tokens, "retained_tools": list(self._names)})
+            if "search_tool_contracts" not in self._names:
+                raise ValueError("Initial tool schemas exceed the request tool budget and tool discovery is unavailable")
+            if tokens > self.max_schema_tokens:
+                raise ValueError(f"The minimum tool schemas exceed the request tool budget ({tokens} > {self.max_schema_tokens})")
 
     def _allowed(self, name: str) -> bool:
         if self.registry.policy.error or not self.registry.is_tool_allowed_in_mode(name, self.mode):
@@ -339,6 +356,40 @@ def build_context(
     )
 
 
+def render_context(
+    assembly: ContextAssembly,
+    supports_vision: bool,
+    is_reasoning_model: bool,
+) -> Tuple[List[dict], FrozenSet[str]]:
+    """Render provider messages and identify the dynamic sections included in them."""
+    base_messages = [
+        message for message in assembly.prefix_messages
+        if message.get('role') != 'system'
+        or message.get('content') not in _VISION_CAPABILITY_DIRECTIVES.values()
+    ] + [{'role': 'system', 'content': _VISION_CAPABILITY_DIRECTIVES[supports_vision]}]
+    # 动态检索上下文（RAG / 记忆 / Plan / 提醒）改为尾注到最后一条 user 消息，
+    # 避免作为尾部 role='system' 被 Anthropic 提升到顶层 system 打穿前缀缓存，也避免污染历史前缀。
+    if assembly.summary_message is not None:
+        base_messages.append(assembly.summary_message)
+    base_messages.extend(flatten_context_rounds(assembly.history_rounds))
+    dynamic_texts = []
+    extra_non_system = []
+    retained_sections = set()
+    for section in assembly.dynamic_sections:
+        for msg in section.messages:
+            if msg.get('role') == 'system':
+                text = str(msg.get('content') or '').strip()
+                if not text:
+                    continue
+                dynamic_texts.append(text)
+            else:
+                extra_non_system.append(msg)
+            retained_sections.add(section.name)
+    assembled_messages = append_ephemeral_context_to_last_user(base_messages, dynamic_texts)
+    assembled_messages.extend(extra_non_system)
+    return normalize_provider_messages(assembled_messages, is_reasoning_model), frozenset(retained_sections)
+
+
 def finalize_context_request(
     assembly: ContextAssembly,
     selected_tools: Sequence[dict],
@@ -350,11 +401,10 @@ def finalize_context_request(
     summarize_tool_content: Optional[Callable[[str, int], str]],
 ) -> AgentRequest:
     """Finalize an existing context while preserving one owner of provider messages."""
-    assembly.prefix_messages = [
-        message for message in assembly.prefix_messages
-        if message.get('role') != 'system'
-        or message.get('content') not in _VISION_CAPABILITY_DIRECTIVES.values()
-    ] + [{'role': 'system', 'content': _VISION_CAPABILITY_DIRECTIVES[supports_vision]}]
+    def render(current: ContextAssembly) -> List[dict]:
+        messages, _ = render_context(current, supports_vision, is_reasoning_model)
+        return messages
+
     tools = finalize_tools(selected_tools, registry_tools, supports_vision)
     budget_result = prune_context_assembly_to_token_target(
         assembly,
@@ -364,27 +414,12 @@ def finalize_context_request(
         min_rounds=2,
         summarize_fn=summarize_tool_content,
         keep_current_image=supports_vision,
+        render_messages=render,
     )
-    # 动态检索上下文（RAG / 记忆 / Plan / 提醒）改为尾注到最后一条 user 消息，
-    # 避免作为尾部 role='system' 被 Anthropic 提升到顶层 system 打穿前缀缓存，也避免污染历史前缀。
-    base_messages = list(assembly.prefix_messages)
-    if assembly.summary_message is not None:
-        base_messages.append(assembly.summary_message)
-    base_messages.extend(flatten_context_rounds(assembly.history_rounds))
-    dynamic_texts = []
-    extra_non_system = []
-    for section in assembly.dynamic_sections:
-        for msg in section.messages:
-            if msg.get('role') == 'system':
-                text = str(msg.get('content') or '').strip()
-                if text:
-                    dynamic_texts.append(text)
-            else:
-                extra_non_system.append(msg)
-    assembled_messages = append_ephemeral_context_to_last_user(base_messages, dynamic_texts)
-    assembled_messages.extend(extra_non_system)
+    messages, retained_sections = render_context(assembly, supports_vision, is_reasoning_model)
     return AgentRequest(
-        messages=normalize_provider_messages(assembled_messages, is_reasoning_model),
+        messages=messages,
         tools=tools,
         budget_result=budget_result,
+        retained_dynamic_sections=retained_sections,
     )

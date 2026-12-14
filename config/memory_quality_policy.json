@@ -1,5 +1,8 @@
 {
+  "team_export_max_bytes": 16777216,
   "trial_confidence_cap": 0.5,
+  "personal_trial_recall_enabled": true,
+  "personal_trial_min_score": 0.55,
   "promotion_citations": 3,
   "promotion_reward_threshold": 0.6,
   "unused_decay": 0.97,

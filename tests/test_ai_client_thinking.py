@@ -120,6 +120,45 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["type"], "error")
         self.assertIn("model_endpoint_mismatch", events[0]["error"])
+        self.assertNotIn("native_tools_unsupported", events[0])
+
+    def test_stream_marks_only_explicit_native_tools_http_rejections(self):
+        cases = (
+            (400, {"message": "This model does not support tools"}, True),
+            (422, "Tools are not supported by this model.", True),
+            (400, {"message": "Unsupported parameter: 'tools'."}, True),
+            (400, {"message": "This model does not support tools with reasoning_effort"}, False),
+            (400, {"message": "Invalid schema for tools[0]"}, False),
+            (400, {"message": "Unpaired tool_calls in history"}, False),
+            (401, {"message": "Missing API key"}, False),
+            (403, {"message": "This model does not support tools"}, False),
+            (413, {"message": "Payload too large"}, False),
+            (429, {"message": "Rate limit exceeded"}, False),
+        )
+        client = AIClient.__new__(AIClient)
+        client._get_api_key = lambda provider: "test-key"
+        client._get_api_url = lambda provider, model: "http://localhost"
+        client._is_anthropic_protocol = lambda provider, model: provider == "duojie"
+        client._fit_messages_to_request_body_budget = lambda messages, tools: (messages, 0)
+        client._max_retries = 1
+        client._chunk_timeout = 10
+        tools = [{"type": "function", "function": {"name": "inspect_node", "parameters": {"type": "object"}}}]
+        for provider in ("openai", "of3d", "duojie"):
+            for status, error, expected in cases:
+                with self.subTest(provider=provider, status=status, error=error):
+                    response = mock.MagicMock(status_code=status, text=json.dumps({"error": error}))
+                    response.__enter__.return_value = response
+                    response.json.return_value = {"error": error}
+                    client._http_session = mock.Mock()
+                    client._http_session.post.return_value = response
+
+                    events = list(client.chat_stream([{"role": "user", "content": "inspect"}],
+                                                     model="test-model", provider=provider, tools=tools))
+
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0]["type"], "error")
+                    self.assertTrue(events[0]["error"].startswith(f"HTTP {status}:"))
+                    self.assertEqual(events[0].get("native_tools_unsupported", False), expected)
 
     def test_of3d_responses_preserves_reasoning_and_rejects_incomplete(self):
         client = AIClient.__new__(AIClient)
@@ -347,6 +386,11 @@ class AIClientThinkingHintTest(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(calls, ["get_usd_prim_info"])
+        inspect_results = [entry["result"] for entry in result["tool_calls_history"]
+                   if entry["tool_name"] == "get_usd_prim_info"]
+        self.assertEqual(len(inspect_results), 2)
+        self.assertEqual(inspect_results[0]["error_code"], "tool_not_exposed")
+        self.assertTrue(inspect_results[1]["success"])
         first_prompts = [message["content"] for message in requests[0] if message["role"] == "system"]
         second_prompts = [message["content"] for message in requests[1] if message["role"] == "system"]
         self.assertNotIn("**get_usd_prim_info**", '\n'.join(first_prompts))
@@ -466,6 +510,16 @@ class AIClientThinkingHintTest(unittest.TestCase):
                              tool_exposure=exposure, model='test-model', provider='test-provider')
                 self.assertTrue(result['ok'])
                 self.assertEqual([call.args[0] for call in handler.call_args_list], list(names[:2]))
+                links = [event for event in events if event['event_type'] == 'tool_call_link']
+                self.assertEqual(
+                    [(event['call_id'], event['provider_tool_call_id']) for event in links],
+                    [('audit-' + name, 'id-0' if native else '') for name in names[:2]],
+                )
+                rejected = [event for event in events if event.get('error_code') == 'tool_not_exposed']
+                self.assertEqual(
+                    [(event['tool'], event['execution_status'], event['provider_tool_call_id']) for event in rejected],
+                    [(names[2], 'not_started', 'id-1' if native else '')],
+                )
                 hits = [event for event in events if event.get('execution_status') == 'cache_hit']
                 self.assertEqual([(event['tool'], event['provider_tool_call_id']) for event in hits],
                                  [(names[0], 'id-2' if native else '')])
@@ -854,6 +908,56 @@ class AIClientThinkingHintTest(unittest.TestCase):
         ])
         client._get_streaming_tool_executor.return_value.execute_round.assert_not_called()
 
+    def test_auto_falls_back_once_after_explicit_native_tools_rejection(self):
+        schemas = [{"type": "function", "function": {
+            "name": "inspect_node", "description": "Inspect a node", "parameters": {},
+        }}]
+        stream_error = {"type": "error", "error": "HTTP 400: This model does not support tools",
+                        "native_tools_unsupported": True}
+        client = self._loop_client([
+            [stream_error],
+            [{"type": "content", "content": '```json\n{"tool":"inspect_node","args":{}}\n```'},
+             {"type": "done", "usage": {}}],
+            [{"type": "content", "content": "Complete."}, {"type": "done", "usage": {}}],
+        ])
+        on_incomplete = mock.Mock(return_value=None)
+
+        result = client.agent_loop_auto(
+            messages=[{"role": "user", "content": "inspect"}],
+            model="test-model", tools_override=schemas, on_incomplete=on_incomplete,
+        )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("Complete.", result["content"])
+        self.assertEqual([call.kwargs["tools"] for call in client.chat_stream.call_args_list],
+                         [schemas, None, None])
+        executor = client._get_streaming_tool_executor.return_value
+        executor.execute_round.assert_called_once()
+        self.assertEqual(result["tool_calls_history"][0]["tool_name"], "inspect_node")
+        on_incomplete.assert_called_once()
+
+    def test_auto_does_not_fall_back_after_native_output_or_tool_dispatch(self):
+        schemas = [{"type": "function", "function": {"name": "inspect_node"}}]
+        stream_error = {"type": "error", "error": "HTTP 400: This model does not support tools",
+                        "native_tools_unsupported": True}
+        scenarios = (
+            ("content", [[{"type": "content", "content": "Inspecting."}, stream_error]], 0),
+            ("tool_args", [[{"type": "tool_args_delta", "name": "inspect_node"}, stream_error]], 0),
+            ("dispatched", [[self._tool_call_chunk("a"), {"type": "done", "usage": {}}], [stream_error]], 1),
+        )
+        for name, streams, execution_count in scenarios:
+            with self.subTest(name=name):
+                client = self._loop_client(streams + [[stream_error]] * 3)
+                client.agent_loop_json_mode = mock.Mock()
+                result = client.agent_loop_auto(
+                    messages=[{"role": "user", "content": "inspect"}], model="test-model", tools_override=schemas,
+                )
+
+                self.assertFalse(result["ok"])
+                client.agent_loop_json_mode.assert_not_called()
+                executor = client._get_streaming_tool_executor.return_value
+                self.assertEqual(executor.execute_round.call_count, execution_count)
+
     def test_of3d_reasoning_tool_incompatibility_does_not_retry(self):
         errors = (
             "HTTP 400: Function tools with reasoning_effort are not supported for "
@@ -1114,6 +1218,71 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertIn("RESULT_A", tool_msgs.get("a", ""))
         self.assertIn("RESULT_B", tool_msgs.get("b", ""))
         self.assertEqual(len(result["tool_calls_history"]), 2)
+    def test_tool_loop_breaker_preserves_behavior_in_native_and_json(self):
+        inspect = ("inspect_node", {"node_path": "/obj/geo1", "detail": True})
+        reordered = ("inspect_node", {"detail": True, "node_path": "/obj/geo1"})
+        snapshot = ("get_scene_snapshot", {})
+        skill_searches = [("list_skills", {"query": str(index)}) for index in range(8)]
+        distinct_inspections = [("inspect_node", {"node_path": f"/obj/geo{index}"}) for index in range(8)]
+        scenarios = (
+            ("repeat", [[inspect], [reordered], [inspect], [reordered, snapshot]], "重复调用循环"),
+            ("alternate", [[inspect, snapshot, inspect], [snapshot, inspect, snapshot, inspect]], "重复调用循环"),
+            ("skill_budget", [skill_searches[:7], skill_searches[7:]], "Skill 发现预算"),
+            ("normal_batch", [distinct_inspections], None),
+        )
+        for native in (True, False):
+            for scenario, rounds, reason in scenarios:
+                with self.subTest(native=native, scenario=scenario):
+                    streams, outcomes, expected = [], [], []
+                    for round_index, calls in enumerate(rounds):
+                        chunks, results = [], []
+                        for call_index, (name, args) in enumerate(calls):
+                            call_id = f"call-{round_index}-{call_index}"
+                            result_text = f"RESULT_{round_index}_{call_index}"
+                            expected.append((call_id, name, result_text))
+                            results.append({"success": True, "result": result_text})
+                            if native:
+                                chunk = self._tool_call_chunk(call_id, name)
+                                chunk["tool_call"]["function"]["arguments"] = json.dumps(args)
+                                chunks.append(chunk)
+                            else:
+                                content = json.dumps({"tool": name, "args": args})
+                                chunks.append({"type": "content", "content": f"```json\n{content}\n```\n"})
+                        streams.append(chunks + [{"type": "done", "usage": {}}])
+                        outcomes.append({"results_ordered": results, "dedup_flags": [False] * len(results)})
+                    if reason is None:
+                        streams.append([{"type": "content", "content": "Complete."}, {"type": "done", "usage": {}}])
+                    client = self._loop_client(streams)
+                    client._get_streaming_tool_executor.return_value.execute_round.side_effect = outcomes
+                    scripted_stream = client.chat_stream
+                    sent_contents = []
+
+                    def capture_stream(**kwargs):
+                        sent_contents.append(str([message.get("content") for message in kwargs["messages"]]))
+                        return scripted_stream(**kwargs)
+
+                    client.chat_stream = capture_stream
+                    run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                    result = run(messages=[{"role": "user", "content": "Inspect the scene"}],
+                                 model="test-model", provider="test-provider", tools_override=[])
+
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(len(sent_contents), len(streams))
+                    self.assertIn(reason or "Complete.", result["content"])
+                    self.assertEqual(
+                        [(entry["tool_name"], entry["result"]["result"]) for entry in result["tool_calls_history"]],
+                        [(name, text) for _, name, text in expected],
+                    )
+                    if native:
+                        tool_messages = [msg for msg in result["new_messages"] if msg.get("role") == "tool"]
+                        self.assertEqual([msg["tool_call_id"] for msg in tool_messages],
+                                         [call_id for call_id, _, _ in expected])
+                        for msg, (_, _, text) in zip(tool_messages, expected):
+                            self.assertIn(text, msg["content"])
+                    if scenario == "repeat":
+                        self.assertNotIn("[循环检测]", sent_contents[2])
+                        self.assertIn("已连续 3 次", sent_contents[3])
+
 
     def test_lexical_embedder_does_not_probe_semantic_model(self):
         with mock.patch.object(LocalEmbedder, "_try_load_model") as try_load:

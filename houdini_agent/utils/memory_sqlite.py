@@ -53,7 +53,8 @@ def ensure_metadata_table(conn: sqlite3.Connection) -> None:
 
 
 def read_embedding_metadata(conn: sqlite3.Connection) -> Dict[str, str]:
-    ensure_metadata_table(conn)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='embedding_metadata'").fetchone():
+        return {}
     return dict(conn.execute("SELECT key, value FROM embedding_metadata").fetchall())
 
 

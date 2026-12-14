@@ -1,3 +1,6 @@
 {
-  "disabled": []
+  "disabled": [],
+  "disabled_tools": [
+    "skill_houdini_hip_qc"
+  ]
 }

@@ -15,6 +15,7 @@ from houdini_agent.core.agent_request_assembly import (
     normalize_provider_messages,
     prepare_history_for_request,
 )
+from houdini_agent.utils.token_optimizer import DynamicContextSection
 
 
 def _image(text, url):
@@ -105,6 +106,50 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         self.assertEqual(result["result"]["matches"][0]["name"], "get_usd_prim_info")
         chinese = exposure.load("查看 USD 场景", limit=2)
         self.assertTrue(chinese["success"])
+
+    def test_initial_tool_budget_falls_back_and_keeps_discovery_usable(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        schemas = [{"type": "function", "function": {
+            "name": name, "description": description, "parameters": {},
+        }} for name, description in (
+            ("search_tool_contracts", "search"), ("get_usd_prim_info", "prim"),
+            ("get_usd_layer_stack", "large " * 3000),
+        )]
+        registry.register_core_tools(schemas)
+        events = []
+        exposure = ToolExposureState(registry, schemas, max_schema_tokens=200, record_event=events.append)
+
+        self.assertEqual(exposure.exposed_names(), {"search_tool_contracts"})
+        self.assertEqual(events[0]["retained_tools"], ["search_tool_contracts"])
+        self.assertGreater(events[0]["initial_schema_tokens"], events[0]["max_schema_tokens"])
+        self.assertLessEqual(events[0]["schema_tokens"], 200)
+        self.assertTrue(exposure.load("get_usd_prim_info", limit=1)["success"])
+        self.assertEqual(exposure.load("get_usd_layer_stack", limit=1)["error_code"], "tool_schema_budget")
+        with self.assertRaisesRegex(ValueError, "minimum.*budget"):
+            ToolExposureState(registry, schemas, max_schema_tokens=1)
+
+    def test_initial_tool_budget_preserves_mode_and_discovery_permissions(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        schemas = [{"type": "function", "function": {
+            "name": name, "description": "large " * 3000 if name == "get_network_structure" else name,
+            "parameters": {},
+        }} for name in ("search_tool_contracts", "create_plan", "ask_question", "update_plan_step", "get_network_structure")]
+        registry.register_core_tools(schemas)
+        for mode, plan_tools in (("plan_planning", {"ask_question", "create_plan"}),
+                                 ("plan_executing", {"update_plan_step"})):
+            with self.subTest(mode=mode):
+                exposure = ToolExposureState(registry, schemas, mode=mode, max_schema_tokens=500)
+                self.assertEqual(exposure.exposed_names(), plan_tools | {"search_tool_contracts"})
+
+        registry.set_enabled("search_tool_contracts", False)
+        with self.assertRaisesRegex(ValueError, "discovery is unavailable"):
+            ToolExposureState(registry, schemas, max_schema_tokens=500)
 
     def test_tool_discovery_budget_failure_does_not_partially_load_tools(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
@@ -383,6 +428,53 @@ class AgentRequestAssemblyTest(unittest.TestCase):
             [tool['function']['name'] for tool in tools],
             ['create_node', 'plugin_tool'],
         )
+
+    def test_dynamic_context_budget_matches_rendered_request(self):
+        def count_tokens(messages, tools):
+            return sum(8 + len(message.get('content') or '') for message in messages) + len(tools)
+
+        def assemble(section_count, target):
+            assembly = build_context(
+                [{'role': 'system', 'content': 'Shared rules.'}],
+                [{'role': 'user', 'content': 'Build a box.'}],
+                [DynamicContextSection(f'doc_{index}', [{'role': 'system', 'content': 'Use the Box SOP.'}])
+                 for index in range(section_count)],
+            )
+            return finalize_context_request(assembly, [], [], True, False, target, count_tokens, None)
+
+        for section_count, remaining, budget_gap in ((1, 0, 1), (8, 8, 0)):
+            with self.subTest(section_count=section_count):
+                full_request = assemble(section_count, 10000)
+                target = count_tokens(full_request.messages, full_request.tools) - budget_gap
+                request = assemble(section_count, target)
+
+                self.assertTrue(request.budget_result.within_budget)
+                self.assertEqual(request.budget_result.final_tokens, count_tokens(request.messages, request.tools))
+                self.assertEqual(request.messages[-1]['content'].count('Use the Box SOP.'), remaining)
+
+    def test_final_request_reports_only_rendered_dynamic_sections(self):
+        memory_text = '[M1] Use the Box SOP.  '
+
+        def count_tokens(messages, tools):
+            return sum(8 + len(message.get('content') or '') for message in messages)
+
+        def assemble(limit, include_memory=True):
+            sections = [DynamicContextSection('blank', [{'role': 'system', 'content': '   '}], 1)]
+            if include_memory:
+                sections.append(DynamicContextSection('memory', [{'role': 'system', 'content': memory_text}], 0))
+            assembly = build_context([], [{'role': 'user', 'content': 'Earlier notes: ' + memory_text}], sections)
+            return finalize_context_request(assembly, [], [], True, False, limit, count_tokens, None)
+
+        retained = assemble(10000)
+        self.assertEqual(retained.retained_dynamic_sections, {'memory'})
+        self.assertIn(memory_text.strip() + '\n</retrieved_context>', retained.messages[-1]['content'])
+
+        target = assemble(10000, include_memory=False).budget_result.final_tokens
+        pruned = assemble(target)
+        self.assertTrue(pruned.budget_result.within_budget)
+        self.assertIn(memory_text, pruned.messages[-1]['content'])
+        self.assertNotIn('<retrieved_context>', pruned.messages[-1]['content'])
+        self.assertEqual(pruned.retained_dynamic_sections, set())
 
     def test_final_messages_stay_normalized_after_pruning(self):
         assistant_call = {

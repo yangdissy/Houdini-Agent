@@ -271,6 +271,35 @@ class GeometryValidationSignalsTest(unittest.TestCase):
         self.assertTrue(result["restore_attempted"])
         self.assertTrue(result["restore_succeeded"])
 
+    def test_volume_target_never_forced_by_geometry_validation(self):
+        client = self._client_for(_UpdateMode.Manual, _Geometry(primitive_count=1, volume_count=1))
+        node, _ = client._resolve_geometry_node("/obj/geo1/OUT")
+        node.needsToCook = lambda: True
+        for validate in (client._tool_temporary_auto_validate_geometry, client._tool_get_geometry_summary):
+            with self.subTest(tool=validate.__name__):
+                result = validate({"node_path": node.path()})
+                self.assertEqual(node.cook_calls, [])
+                self.assertTrue(result["validation_blocked"])
+                self.assertFalse(result["success"])
+                self.assertEqual(result["health"], "unknown")
+                self.assertEqual(result["freshness"]["status"], "unknown")
+                self.assertIs(mcp_client.hou.updateModeSetting(), _UpdateMode.Manual)
+
+    def test_failed_cook_cannot_validate_cached_nonempty_geometry(self):
+        client = self._client_for(_UpdateMode.AutoUpdate, _Geometry(point_count=8))
+        node, _ = client._resolve_geometry_node("/obj/geo1/OUT")
+        node.needsToCook = lambda: True
+
+        def fail_cook(force=False):
+            raise RuntimeError("test cook failure")
+
+        node.cook = fail_cook
+        result = client._tool_get_geometry_summary({"node_path": node.path(), "include_attributes": False, "include_groups": False, "max_sample_points": 0})
+        self.assertFalse(result["success"])
+        self.assertIn("test cook failure", result["error"])
+        self.assertEqual(result["health"], "unknown")
+        self.assertEqual(result["freshness"]["status"], "unknown")
+
     def test_temporary_auto_validation_preserves_falsy_auto_update_mode(self):
         auto_mode = _FalsyModeValue("AutoUpdate")
 

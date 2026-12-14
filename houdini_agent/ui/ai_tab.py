@@ -165,8 +165,9 @@ class AITab(
     _showPlanning = QtCore.Signal(str)              # 显示 "Planning..." 进度 (progress_text)
     _createStreamingPlan = QtCore.Signal()           # 创建流式 Plan 预览卡片
     _updateStreamingPlan = QtCore.Signal(str)        # 更新流式 Plan 预览卡片内容 (accumulated_json)
+    _planCreated = QtCore.Signal(str)
     _renderPlanViewer = QtCore.Signal()              # Plan 模式：参数通过 _pending_plan_viewer_queue 传递
-    _updatePlanStep = QtCore.Signal(str, str, str)   # Plan 模式：更新步骤状态 (step_id, status, result_summary)
+    _updatePlanStep = QtCore.Signal(str, str, str, str, str)
     _askQuestionRequest = QtCore.Signal()            # 参数通过 _pending_ask_question_queue 传递
     _finishAskQuestionRequest = QtCore.Signal(str, str)
     _episodicRecorded = QtCore.Signal(str, str)
@@ -258,7 +259,6 @@ class AITab(
         self._memory_initialized = False
         
         # ★ 睡眠机制计数器
-        self._sleep_msg_counter = 0       # 当前 session 累计用户消息数
         self._sleep_lock = threading.Lock()
 
         # 用户切换请求（在停止后执行）
@@ -353,6 +353,7 @@ class AITab(
         self._showPlanning.connect(self._on_show_planning)
         self._createStreamingPlan.connect(self._on_create_streaming_plan, QtCore.Qt.QueuedConnection)
         self._updateStreamingPlan.connect(self._on_update_streaming_plan)
+        self._planCreated.connect(self._on_plan_created, QtCore.Qt.QueuedConnection)
         self._renderPlanViewer.connect(self._on_render_plan_viewer, QtCore.Qt.QueuedConnection)
         self._updatePlanStep.connect(self._on_update_plan_step, QtCore.Qt.QueuedConnection)
         self._askQuestionRequest.connect(self._on_render_ask_question, QtCore.Qt.QueuedConnection)

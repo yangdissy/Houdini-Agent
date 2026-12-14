@@ -124,6 +124,44 @@ class StreamingToolExecutorBarrierTest(unittest.TestCase):
         self.assertEqual(calls, ["inspect_node", "set_update_mode", "inspect_node"])
         self.assertFalse(result["dedup_flags"][1])
 
+    def test_python_failure_only_invalidates_reads_when_execution_started(self):
+        registry = ToolRegistry()
+        registry.register_core_tools([
+            {"type": "function", "function": {"name": name, "parameters": {}}}
+            for name in ("inspect_node", "execute_python")
+        ])
+        for stage in ("execution", "result", "not_started"):
+            for cached_before in (True, False):
+                with self.subTest(stage=stage, cached_before=cached_before):
+                    scene = {"value": "before"}
+
+                    def execute(name, args):
+                        if name == "execute_python":
+                            if stage != "not_started":
+                                scene["value"] = "after"
+                            return {"success": False, "execution_stage": stage}
+                        return {"success": True, "result": scene["value"]}
+
+                    executor = StreamingToolExecutor(
+                        execute, None, None,
+                        runtime_profile_provider=registry.build_streaming_executor_profile,
+                    )
+                    args = {"node_path": "/obj/geo1"}
+                    initial_read = _call(1, "inspect_node", args)
+                    write = _call(2, "execute_python", {"code": "update the scene"})
+                    recheck = _call(3, "inspect_node", args)
+                    if cached_before:
+                        executor.execute_round([initial_read])
+                        outcome = executor.execute_round([write, recheck])
+                        index = 1
+                    else:
+                        executor.execute_round([initial_read, write])
+                        outcome = executor.execute_round([recheck])
+                        index = 0
+
+                    self.assertEqual(outcome["results_ordered"][index]["result"], scene["value"])
+                    self.assertEqual(outcome["dedup_flags"][index], stage == "not_started")
+
     def test_cache_hit_is_copied_and_preserves_metadata(self):
         calls = []
         executor = self._executor(calls, {

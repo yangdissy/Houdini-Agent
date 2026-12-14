@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 
@@ -124,6 +124,12 @@ class SemanticRecord:
             self.updated_at = now
         if self.category not in MEMORY_CATEGORIES:
             self.category = "general"
+
+
+@dataclass(frozen=True)
+class SemanticWriteResult:
+    outcome: Literal["created", "merged", "rejected"]
+    record: Optional[SemanticRecord]
 
 
 @dataclass
@@ -645,7 +651,7 @@ class MemoryStore:
         duplicate_threshold: float = 0.80,
         confidence_increment: float = 0.1,
         source: str = "manual",
-    ) -> Tuple[SemanticRecord, bool]:
+    ) -> SemanticWriteResult:
         """写入新规则，或合并重复规则的来源与强化信号。"""
         with self._db_lock:
             if source != "manual":
@@ -655,7 +661,7 @@ class MemoryStore:
                     "decision": "reject" if reason else "trial", "reason": reason or "requires_observation",
                 })
                 if reason:
-                    return record, False
+                    return SemanticWriteResult("rejected", None)
                 record.status = "trial"
                 record.origin = source
                 record.abstraction_level = max(1, record.abstraction_level)
@@ -668,7 +674,7 @@ class MemoryStore:
             )
             if existing is None:
                 self.add_semantic(record, source=source)
-                return record, True
+                return SemanticWriteResult("created", record)
 
             source_episodes = list(dict.fromkeys(
                 existing.source_episodes + record.source_episodes
@@ -693,7 +699,7 @@ class MemoryStore:
             existing.source_episodes = source_episodes
             existing.confidence = confidence
             existing.updated_at = now
-            return existing, False
+            return SemanticWriteResult("merged", existing)
 
     def _automatic_rule_rejection(self, record: SemanticRecord) -> str:
         policy = self.quality_policy
@@ -941,6 +947,25 @@ class MemoryStore:
             results.append((rec, id_to_score[rec.id]))
         results.sort(key=lambda x: x[1], reverse=True)
         return results
+
+    def personal_trial_candidates(self, query: str) -> List[Tuple[SemanticRecord, float]]:
+        if not self.quality_policy["personal_trial_recall_enabled"] or not query.strip():
+            return []
+        ranked = self._rank_by_embedding(
+            table="semantic_memory", query=query,
+            where_sql="status = 'trial' AND abstraction_level IN (2,3) "
+                      "AND category IN ('debug','pitfall','knowledge','workflow','command','general')",
+            where_params=(), top_k=3, weight_col="confidence",
+            weight_fn=lambda sim, conf: sim * (0.5 + 0.5 * conf),
+        )
+        candidates = []
+        for record_id, _, score in ranked:
+            if not math.isfinite(score) or score < self.quality_policy["personal_trial_min_score"]:
+                continue
+            record = self.get_semantic(record_id)
+            if record is not None and record.status == "trial" and not self._automatic_rule_rejection(record):
+                candidates.append((record, score))
+        return candidates
 
     def search_all_levels(
         self, query: str, category: Optional[str] = None,

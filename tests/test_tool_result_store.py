@@ -66,3 +66,16 @@ def test_archival_preserves_audit_and_replay_controls(tmp_path):
     assert result["replay_safe"] is False
     assert result["operation_id"] == "op-1"
     assert result["scene_consistency"] == "unknown"
+
+
+def test_archival_preserves_python_failure_stage(tmp_path):
+    store = ToolResultStore(tmp_path, "session-a", threshold=20)
+    result = store.archive_if_large("execute_python", {
+        "success": False, "error": "x" * 100, "execution_stage": "result",
+        "replay_safe": False, "recommended_next_action": "collect_evidence",
+    })
+
+    assert result["stored"] is True
+    assert result["execution_stage"] == "result"
+    assert result["replay_safe"] is False
+    assert result["recommended_next_action"] == "collect_evidence"

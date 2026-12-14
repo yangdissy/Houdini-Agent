@@ -279,9 +279,16 @@ class StreamingToolExecutor:
                 continue
             flush_readonly_segment()
             results_ordered[idx] = self._safe_tool_executor(tname, pc[2])
-            if results_ordered[idx] and results_ordered[idx].get("success") and tname in self._runtime_execution_barrier_tools:
+            if self._invalidates_query_cache(tname, results_ordered[idx]):
                 self._invalidate_query_cache()
         flush_readonly_segment()
+
+    def _invalidates_query_cache(self, tool_name: str, result: Optional[Dict[str, Any]]) -> bool:
+        if not result or tool_name not in self._runtime_execution_barrier_tools:
+            return False
+        return bool(result.get("success")) or (
+            tool_name == "execute_python" and result.get("execution_stage") in ("execution", "result")
+        )
 
     def _invalidate_query_cache(self):
         keys_to_remove = [
@@ -351,17 +358,13 @@ class StreamingToolExecutor:
         results_ordered: List[Optional[Dict[str, Any]]],
         dedup_flags: List[bool],
     ):
-        # 按实际执行顺序更新缓存：遇到成功的屏障/写操作立即清空场景查询缓存，
+        # 按实际执行顺序更新缓存：遇到可能改变场景的执行屏障立即清空场景查询缓存，
         # 避免同轮 [读A, 改A] 在轮末把修改前的旧读结果重新回填进缓存。
         for idx, (_tid, tname, targs, _tc) in enumerate(parsed_calls):
             result = results_ordered[idx]
             if not result:
                 continue
-            if (
-                not dedup_flags[idx]
-                and tname in self._runtime_execution_barrier_tools
-                and bool(result.get("success"))
-            ):
+            if not dedup_flags[idx] and self._invalidates_query_cache(tname, result):
                 self._invalidate_query_cache()
                 continue
             if (

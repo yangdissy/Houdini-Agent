@@ -22,7 +22,7 @@ from ..utils.memory_store import get_memory_store
 from ..utils.memory_quality import load_quality_policy
 from ..utils.token_optimizer import message_content_text
 from ..utils.reward_engine import get_reward_engine
-from ..utils.reflection import LIGHT_SLEEP_INTERVAL, get_reflection_module
+from ..utils.reflection import get_reflection_module
 from ..utils.growth_tracker import get_growth_tracker, TaskMetric
 from ..utils.memory_activation import (
     MemoryActivationCandidate, MemoryActivationSelector, parse_memory_usage, strip_memory_usage,
@@ -36,18 +36,10 @@ class MemoryMixin:
     # ★ 大脑启发式长期记忆系统
     # ==========================================================
 
-    def _maintain_sleep_memory(self, history, session_id, model, provider, *, deep, count_turn=False):
+    def _maintain_sleep_memory(self, history, session_id, model, provider, *, deep):
         reflection = self._reflection_module
         if not self._memory_initialized or not reflection:
             return
-        if count_turn:
-            self._sleep_msg_counter += 1
-        if not deep:
-            if self._sleep_msg_counter % LIGHT_SLEEP_INTERVAL:
-                return
-            history = self._collect_recent_rounds(history, LIGHT_SLEEP_INTERVAL)
-            if not history:
-                return
 
         client = self.client
         lock = self._sleep_lock
@@ -57,7 +49,7 @@ class MemoryMixin:
         def run():
             try:
                 if deep:
-                    self._addStatus.emit("😴 深度睡眠：正在整理全部上下文为长期记忆...")
+                    self._addStatus.emit("😴 深度睡眠：正在整理即将裁剪的对话为长期记忆...")
                     result = reflection.deep_sleep(session_id=session_id, all_messages=history,
                                                    ai_client=client, model=model, provider=provider)
                 else:
@@ -369,6 +361,14 @@ class MemoryMixin:
                 print(f"[Memory] 团队记忆自动激活跳过 (非致命): {e}")
 
             from ..utils.security_guard import find_memory_threat
+            try:
+                for rec, score in store.personal_trial_candidates(query):
+                    candidates.append(MemoryActivationCandidate(
+                        kind="semantic", text=f"[L{rec.abstraction_level} Trial: unverified] {rec.rule[:120]}",
+                        score=score, confidence=rec.confidence, record_id=rec.id, source=rec, trial=True,
+                    ))
+            except Exception as exc:
+                print(f"[Memory] Personal trial recall skipped: {type(exc).__name__}")
             if not _is_semantic:
                 min_score = load_quality_policy()["fallback_auto_activation_min_score"]
                 candidates = [
@@ -419,25 +419,17 @@ class MemoryMixin:
         Returns:
             最近 N 轮的消息副本列表
         """
-        if not history:
+        if not history or n_rounds < 1:
             return []
-
-        # 按 user 消息划分轮次
-        rounds = []
-        current_round = []
-        for m in history:
-            if m.get('role') == 'user' and current_round:
-                rounds.append(current_round)
-                current_round = []
-            current_round.append(m)
-        if current_round:
-            rounds.append(current_round)
-
-        # 取最近 n_rounds 轮
-        recent = rounds[-n_rounds:] if len(rounds) >= n_rounds else rounds
-        # 展平为消息列表（深拷贝避免修改原始数据）
-        import copy
-        return [copy.copy(m) for rnd in recent for m in rnd]
+        recent = []
+        for message in reversed(history):
+            recent.append(message.copy())
+            if message.get('role') == 'user':
+                n_rounds -= 1
+                if not n_rounds:
+                    break
+        recent.reverse()
+        return recent
 
     def _reflect_after_task(self, result: dict, agent_params: dict):
         """任务完成后的反思钩子 — 在后台线程执行

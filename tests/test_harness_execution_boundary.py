@@ -477,6 +477,7 @@ class GovernedToolExecutorTest(unittest.TestCase):
         result = owner.execute("execute_python", {"code": "pass"}, {"mode": "agent", "run_id": "run-1"})
 
         self.assertFalse(result["success"])
+        self.assertEqual(result["execution_stage"], "not_started")
         self.assertEqual(audits[-1]["error_code"], "confirmation_cancelled")
         self.assertEqual(audits[0]["matched_rules"], ["confirm_write"])
         self.assertEqual(audits[0]["risk_score"], 0.7)

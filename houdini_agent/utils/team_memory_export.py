@@ -35,8 +35,10 @@ from .team_memory_document import (
     build_export_document,
     procedural_eligibility,
     semantic_eligibility,
+    team_export_max_bytes,
 )
-from .team_memory_settings import is_team_export_enabled
+from .team_memory_lock import publication_lock
+from .team_memory_settings import _settings_path, is_team_export_enabled
 
 def _semantic_export_entry(record) -> Optional[dict]:
     if record.status != "active" or not semantic_eligibility(record)[0]:
@@ -110,6 +112,11 @@ def export_team_memory(username: str, store: MemoryStore) -> Optional[Path]:
     若用户已关闭团队记忆共享开关，直接跳过（返回 None）。
     """
     uname = normalize_username(username)
+    with publication_lock(_settings_path(uname)):
+        return _export_locked(uname, store)
+
+
+def _export_locked(uname: str, store: MemoryStore) -> Optional[Path]:
     if not is_team_export_enabled(uname):
         return None
 
@@ -125,7 +132,11 @@ def export_team_memory(username: str, store: MemoryStore) -> Optional[Path]:
     user_paths.ensure_dirs()
     export_path = user_paths.memory_dir() / "team_export.json"
     tmp_path = export_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    limit = team_export_max_bytes()
+    if len(encoded) > limit:
+        raise ValueError(f"Team Memory export not published: {len(encoded)} bytes exceeds limit {limit}")
+    tmp_path.write_bytes(encoded)
     tmp_path.replace(export_path)
     return export_path
 

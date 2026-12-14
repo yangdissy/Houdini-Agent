@@ -90,7 +90,7 @@ class SemanticMemoryTest(unittest.TestCase):
         self.assertFalse(self.store.transition_semantic_status(approved.id, "unknown"))
 
     def test_upsert_duplicate_merges_sources_without_claiming_usage(self):
-        first, created = self.store.upsert_semantic(
+        first = self.store.upsert_semantic(
             SemanticRecord(
                 rule="Validate the node path before cooking",
                 source_episodes=["episode-1"],
@@ -99,7 +99,7 @@ class SemanticMemoryTest(unittest.TestCase):
             ),
             confidence_increment=0.1,
         )
-        second, created_again = self.store.upsert_semantic(
+        second = self.store.upsert_semantic(
             SemanticRecord(
                 rule="Validate the node path before cooking",
                 source_episodes=["episode-2", "episode-1"],
@@ -109,10 +109,11 @@ class SemanticMemoryTest(unittest.TestCase):
             confidence_increment=0.1,
         )
 
-        saved = self.store.get_semantic(first.id)
-        self.assertTrue(created)
-        self.assertFalse(created_again)
-        self.assertEqual(second.id, first.id)
+        self.assertEqual(first.outcome, "created")
+        self.assertEqual(second.outcome, "merged")
+        assert first.record is not None and second.record is not None
+        saved = self.store.get_semantic(first.record.id)
+        self.assertEqual(second.record.id, first.record.id)
         self.assertEqual(self.store.count_semantic(), 1)
         self.assertEqual(saved.source_episodes, ["episode-1", "episode-2"])
         self.assertAlmostEqual(saved.confidence, 0.6)
@@ -134,6 +135,9 @@ class SemanticMemoryTest(unittest.TestCase):
 
         first = reflection.light_sleep("session-1", messages, client, "model", "provider")
         second = reflection.light_sleep("session-1", messages, client, "model", "provider")
+
+        self.assertEqual(first["new_rules"], ["Validate the node path before cooking"])
+        self.assertEqual(second["new_rules"], [])
 
         saved = self.store.get_all_semantic()[0]
         self.assertEqual(self.store.count_semantic(), 1)
@@ -186,8 +190,14 @@ class SemanticMemoryTest(unittest.TestCase):
             "skill_confidence": {},
         })
 
-        reflection._parse_reflection_response(response, [first_episode])
-        reflection._parse_reflection_response(response, [second_episode])
+        with mock.patch.object(reflection, "store", wraps=self.store) as caller_store:
+            rejected = reflection._parse_reflection_response(response, [])
+            created = reflection._parse_reflection_response(response, [first_episode])
+            merged = reflection._parse_reflection_response(response, [second_episode])
+            caller_store.get_semantic.assert_not_called()
+        self.assertEqual(rejected["new_rules"], [])
+        self.assertEqual(created["new_rules"], ["Validate the node path before cooking"])
+        self.assertEqual(merged["new_rules"], [])
 
         saved = self.store.get_all_semantic()[0]
         self.assertEqual(self.store.count_semantic(), 1)

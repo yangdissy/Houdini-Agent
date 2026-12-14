@@ -217,8 +217,10 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
 
     def test_request_assembled_after_switch_reads_only_origin_history(self):
         from unittest import mock
+        from houdini_agent.core.agent_request_assembly import AgentRequest
         from houdini_agent.core.memory_mixin import MemoryMixin
         from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+        from houdini_agent.utils.token_optimizer import ContextPruneResult
 
         runtime = _Runtime()
         runtime._context_summary = 'summary of A'
@@ -233,16 +235,44 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
         runtime._activate_long_term_memory = lambda message, scene_context: MemoryMixin._build_memory_query(runtime, message)
         runtime._get_context_reminder = lambda: ''
         runtime._select_agent_tools_for_message = lambda *args, **kwargs: []
-        runtime._auto_optimize = False
+        runtime._auto_optimize = True
+        runtime._memory_initialized = True
+        runtime._memory_store = None
+        runtime._maintain_sleep_memory = mock.Mock()
+        runtime._optimization_strategy = 'balanced'
+        runtime._SILENT_TOOLS = frozenset()
+        runtime._agent_run_limits = lambda: {}
+        runtime._pending_memory_reinforcement = {'M1': {'kind': 'semantic', 'record_id': 'recall_a'}}
         runtime.client = mock.Mock()
         runtime.client.is_stop_requested.return_value = False
+        runtime.client.agent_loop_auto.side_effect = RuntimeError('stop before provider')
         runtime._agentError = mock.Mock()
         runtime.token_optimizer = mock.Mock()
+        runtime.token_optimizer.calculate_message_tokens.return_value = 100
+        runtime.token_optimizer.should_compress.return_value = (True, None)
+        runtime.token_optimizer.budget.automatic_pruning_policy.return_value.target_ratio = 0.75
+        optimized = mock.Mock()
+        optimized.budget_result.final_tokens = 90
+        pruned = AgentRequest(
+            messages=[{'role': 'user', 'content': 'Earlier notes:\ncontinue\nfrom A'}],
+            tools=[],
+            budget_result=ContextPruneResult(removed_rounds=0, final_tokens=90, target_tokens=16000),
+            retained_dynamic_sections=frozenset(),
+        )
         with mock.patch('houdini_agent.core.send_orchestrator_mixin.finalize_context_request',
-                        side_effect=RuntimeError('stop before provider')) as finalize:
-            SendOrchestratorMixin._run_agent(runtime, dict(provider='test', model='test', use_agent=True,
-                use_web=False, use_think=False, context_limit=16000, user_message='continue'))
-        runtime._agentError.emit.assert_called_once_with('RuntimeError: stop before provider')
+                side_effect=[optimized, pruned] * 3) as finalize:
+            for _ in range(3):
+                SendOrchestratorMixin._run_agent(runtime, dict(provider='test', model='test', use_agent=True,
+                    use_web=False, use_think=False, context_limit=16000, user_message='continue'))
+        self.assertEqual(runtime._agentError.emit.call_args_list,
+                         [mock.call('RuntimeError: stop before provider')] * 3)
+        self.assertEqual(runtime.client.agent_loop_auto.call_count, 3)
+        runtime._maintain_sleep_memory.assert_not_called()
+        self.assertIsNone(runtime._pending_memory_reinforcement)
+        counted = runtime.token_optimizer.calculate_message_tokens.call_args.args[0]
+        self.assertEqual(counted[-1]['role'], 'user')
+        self.assertIn('<retrieved_context>\ncontinue\nfrom A\n</retrieved_context>', counted[-1]['content'])
+        self.assertEqual([call.kwargs['context_limit'] for call in finalize.call_args_list], [12000, 16000] * 3)
         messages = finalize.call_args.args[0].messages()
         contents = [message['content'] for message in messages]
         self.assertIn('from A', contents)
@@ -250,6 +280,85 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
         self.assertIn('summary of A', contents)
         self.assertNotIn('from B', str(contents))
         self.assertNotIn('summary of B', contents)
+
+    def test_light_sleep_uses_five_completed_answers_from_origin_session(self):
+        from unittest import mock
+        from houdini_agent.core.memory_mixin import MemoryMixin
+
+        runtime = _Runtime()
+        runtime._conversation_history.clear()
+        runtime._memory_initialized = True
+        runtime._should_reflect_on_result = lambda result: False
+        runtime._collect_recent_rounds = MemoryMixin._collect_recent_rounds
+        runtime._maintain_sleep_memory = mock.Mock()
+        runtime._last_agent_params = {'model': 'test', 'provider': 'test'}
+        expected = []
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            for index, (ok, answer) in enumerate([(True, 'one'), (False, 'failed'),
+                    (True, ''), (True, 'two'), (True, 'three'), (True, 'four'), (True, 'five')]):
+                question = {'role': 'user', 'content': 'question %s' % index}
+                runtime._conversation_history.append(question)
+                runtime._set_running(True)
+                if ok and answer:
+                    expected.extend([question, {'role': 'assistant', 'content': answer}])
+                if answer == 'five':
+                    runtime.switch_to_b()
+                    runtime._manage_context = lambda: runtime._agent_history.clear()
+                runtime._on_agent_done({'ok': ok, 'final_content': answer})
+                if answer != 'five':
+                    runtime._maintain_sleep_memory.assert_not_called()
+        runtime._maintain_sleep_memory.assert_called_once_with(expected, 'A', 'test', 'test', deep=False)
+        self.assertEqual(runtime._sessions['A']['pending_light_rounds'], [])
+        self.assertNotIn('pending_light_rounds', runtime._sessions['B'])
+
+    def test_deep_sleep_precedes_only_real_history_changes(self):
+        from unittest import mock
+        from houdini_agent.core.context_manager_mixin import ContextManagerMixin
+        from houdini_agent.utils.reflection import ReflectionModule
+        from houdini_agent.utils.token_optimizer import CompressionStrategy, TokenOptimizer
+
+        for case in ('protected', 'tool_summary_only', 'round_prune_with_summary'):
+            with self.subTest(case=case):
+                runtime = _Runtime()
+                history = []
+                for _ in range(2 if case == 'protected' else 4):
+                    history.extend([{'role': 'user', 'content': 'question'},
+                                    {'role': 'assistant', 'content': 'lookup'},
+                                    {'role': 'tool', 'content': 'data'}])
+                history[0 if case == 'round_prune_with_summary' else 2]['content'] = 'original ' * 1000
+                history[1]['content'] = 'unique verified repair'
+                history[-2]['content'] = 'retained ' * 1000
+                original = [msg.copy() for msg in history]
+                runtime._agent_history = history
+                runtime._agent_session_id = 'A'
+                runtime.switch_to_b()
+                runtime._auto_optimize = runtime._memory_initialized = True
+                runtime._plan_mode = runtime._agent_mode = False
+                runtime._context_summary = ''
+                runtime._optimization_strategy = CompressionStrategy.BALANCED
+                runtime._last_agent_params = {'model': 'test', 'provider': 'test'}
+                runtime._get_current_context_limit = lambda: 16000
+                runtime.token_optimizer = TokenOptimizer()
+                runtime.token_optimizer.calculate_message_tokens = lambda msgs: sum(len(msg['content']) for msg in msgs)
+                runtime.client._summarize_tool_content = lambda content, limit: content[:limit]
+                runtime._insert_compression_notice = mock.Mock()
+                runtime._append_session_diagnostics_records = mock.Mock()
+                runtime._maintain_sleep_memory = mock.Mock(side_effect=lambda *args, **kwargs: self.assertEqual(history, original))
+
+                ContextManagerMixin._manage_context(runtime)
+                ContextManagerMixin._manage_context(runtime)
+                if case == 'protected':
+                    runtime._maintain_sleep_memory.assert_not_called()
+                    self.assertEqual(history, original)
+                else:
+                    affected = original[:3 if case == 'tool_summary_only' else 6]
+                    runtime._maintain_sleep_memory.assert_called_once_with(affected, 'A', 'test', 'test', deep=True)
+                    prompt_text = ReflectionModule._messages_to_text(affected, max_chars=8000)
+                    self.assertIn('unique verified repair', prompt_text)
+                    self.assertNotIn('retained', prompt_text)
+                    self.assertNotEqual(history, original)
+                    record = runtime._append_session_diagnostics_records.call_args.args[0][0]
+                    self.assertEqual(record['strategy'], case)
 
     def test_agent_error_after_switch_updates_origin_session_only(self):
         runtime = _Runtime()

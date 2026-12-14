@@ -126,9 +126,9 @@ abstraction_level 必须从 0-5 中选择：
 """
 
 # 深度睡眠 — 上下文压缩时触发
-DEEP_SLEEP_PROMPT = """你是一个 Houdini AI 助手的"深度记忆整理"模块。当前上下文即将被压缩，请从完整对话中提取所有值得永久保留的知识。
+DEEP_SLEEP_PROMPT = """你是一个 Houdini AI 助手的"深度记忆整理"模块。请从即将被移除或摘要替换的对话轮次中提取值得长期保留的知识。
 
-## 完整对话上下文
+## 受压缩影响的对话轮次
 {conversation_text}
 
 ## 要求
@@ -630,17 +630,18 @@ class ReflectionModule:
                 category=rule_data["category"],
                 abstraction_level=rule_data["abstraction_level"],
             )
-            saved, created = self.store.upsert_semantic(
+            write = self.store.upsert_semantic(
                 record,
                 duplicate_threshold=0.80,
                 confidence_increment=0.1,
                 source="reflection",
             )
-            if created:
+            if write.outcome == "created":
                 result["new_rules"].append(rule_text)
                 print(f"[Reflection] 新规则: {rule_text[:50]}...")
-            elif self.store.get_semantic(saved.id) is not None:
-                print(f"[Reflection] 合并已有规则来源: {saved.rule[:50]}...")
+            elif write.outcome == "merged":
+                assert write.record is not None
+                print(f"[Reflection] 合并已有规则来源: {write.record.rule[:50]}...")
 
         # 2. 处理策略更新
         for update in strategy_updates:
@@ -739,13 +740,13 @@ class ReflectionModule:
                     category=rule_data["category"],
                     abstraction_level=rule_data["abstraction_level"],
                 )
-                _, created = self.store.upsert_semantic(
+                write = self.store.upsert_semantic(
                     record,
                     duplicate_threshold=0.80,
                     confidence_increment=0.1,
                     source="light_sleep",
                 )
-                if created:
+                if write.outcome == "created":
                     result["new_rules"].append(rule_text)
 
             # 3. key_facts → 追加为 level=1 核心偏好 semantic 规则
@@ -758,13 +759,13 @@ class ReflectionModule:
                         category="preference",
                         abstraction_level=1,
                     )
-                    _, created = self.store.upsert_semantic(
+                    write = self.store.upsert_semantic(
                         record,
                         duplicate_threshold=0.80,
                         confidence_increment=0.1,
                         source="light_sleep",
                     )
-                    if created:
+                    if write.outcome == "created":
                         result["new_rules"].append(fact[:120])
 
             result["success"] = True
@@ -786,14 +787,14 @@ class ReflectionModule:
         provider: str,
         memory_scope: Optional[Dict[str, str]] = None,
     ) -> Dict:
-        """深度睡眠：上下文压缩前，总结全部上下文写入长期记忆
+        """深度睡眠：上下文压缩前，总结受影响的旧轮次写入长期记忆
 
         当上下文窗口触发自动压缩时强制触发。
-        使用当前 LLM 将整个对话上下文深度总结为长期记忆。
+        使用当前 LLM 提炼被裁剪轮次中的经验。
 
         Args:
             session_id: 会话 ID
-            all_messages: 完整的对话消息列表
+            all_messages: 受影响轮次的原始消息列表
             ai_client: AI 客户端实例
             model: 当前使用的模型
             provider: 当前使用的提供商
@@ -856,13 +857,13 @@ class ReflectionModule:
                     abstraction_level=rule_data["abstraction_level"],
                     scope=scope,
                 )
-                _, created = self.store.upsert_semantic(
+                write = self.store.upsert_semantic(
                     record,
                     duplicate_threshold=0.80,
                     confidence_increment=0.15,
                     source="deep_sleep",
                 )
-                if created:
+                if write.outcome == "created":
                     result["new_rules"].append(rule_text)
 
             # 3. 写入 procedural 策略
@@ -898,13 +899,13 @@ class ReflectionModule:
                         abstraction_level=1,
                         scope=scope,
                     )
-                    _, created = self.store.upsert_semantic(
+                    write = self.store.upsert_semantic(
                         record,
                         duplicate_threshold=0.80,
                         confidence_increment=0.15,
                         source="deep_sleep",
                     )
-                    if created:
+                    if write.outcome == "created":
                         result["new_rules"].append(fact[:120])
 
             result["success"] = True

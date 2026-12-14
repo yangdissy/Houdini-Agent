@@ -515,6 +515,26 @@ _LOOP_SAME_TOOL_SOFT_HINT = 15  # 同工具连续调用 ≥15 次 → 软提示�
 _LOOP_SAME_TOOL_HARD_ABORT = 25  # 同工具连续调用 ≥25 次 → 硬熔断（已禁用，保留常量供恢复）
 _SKILL_DISCOVERY_HARD_ABORT = 8  # list_skills 仅用于发现；连续换参数搜索不会产生新的能力
 
+
+class _ToolLoopTracker:
+    def __init__(self) -> None:
+        self._recent_calls: List[Tuple[str, str]] = []
+        self._same_call_streak = 0
+        self._same_tool_streak = 0
+
+    def observe(self, tool_name: str, arguments: Dict[str, Any]) -> Tuple[int, int, int]:
+        signature = (tool_name, json.dumps(arguments, sort_keys=True))
+        previous = self._recent_calls[-1] if self._recent_calls else None
+        self._same_call_streak = self._same_call_streak + 1 if signature == previous else 1
+        self._same_tool_streak = (
+            self._same_tool_streak + 1 if previous is not None and tool_name == previous[0] else 1
+        )
+        self._recent_calls.append(signature)
+        if len(self._recent_calls) > _LOOP_WINDOW_SIZE:
+            self._recent_calls.pop(0)
+        return self._same_call_streak, self._recent_calls.count(signature), self._same_tool_streak
+
+
 # 单次 Agent 运行的保底上限（防失控）；到达后暂停，用户发送「继续」即开启新一次运行
 DEFAULT_AGENT_MAX_ITERATIONS = 300
 DEFAULT_AGENT_MAX_TOOL_CALLS = 600
@@ -1572,17 +1592,33 @@ HOUDINI_TOOLS = [
         "type": "function",
         "function": {
             "name": "execute_python",
-            "description": "【受治理的最后手段】在 Houdini Python Shell 中执行 Python 代码。是否需要确认由 Harness 治理策略和当前确认模式决定；当策略允许执行时，必须直接调用 execute_python，不要通过文字重复索要授权。通过本工具调用仍会经过参数校验、危险代码拦截、审计和 Harness 决策，不属于绕过治理。专用工具能够完整完成操作时必须优先使用；如果专用工具缺少任务所需的关键能力，则使用 execute_python，例如创建或修改 Spare Parameter、ParmTemplateGroup 等当前没有专用写入接口的 HOM 操作。已有完整专用接口的场景不得改用 Python：VEX 编写使用 create_wrangle_node 或 set_node_parameter(parm_name='snippet')；几何体/属性查询使用 run_skill 或 get_geometry_summary；节点查询使用 inspect_node、get_network_structure 或 find_nodes；节点重命名使用 rename_node。输出较长时支持分页，用相同 code 和不同 page 翻页。",
+            "description": (
+                "【受治理的最后手段】在 Houdini 环境中执行 Python。专用工具不能完整完成任务时必须直接调用 execute_python；"
+                "确认由 Harness 和当前确认模式处理，不要通过文字重复索要授权。工具仍经过参数校验、危险代码拦截、审计和 Harness 决策，不属于绕过治理。"
+                "普通 Spare Parameter 用 upsert_spare_parameter；Ramp、Multiparm 模板或复杂 ParmTemplateGroup 布局才用 Python。"
+                "VEX 写入用 create_wrangle_node 或 set_node_parameter；几何查询用 run_skill 或 get_geometry_summary；"
+                "节点查询用 inspect_node、get_network_structure 或 find_nodes；重命名用 rename_node。"
+                "用户指当前选区时先用 read_selection 确认目标；没有明确目标不写入。写入后从场景读回，用 result 返回路径和验证值。"
+                "如果失败且 execution_stage 为 execution 或 result，场景可能已修改，先只读检查，不要直接重跑。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "要执行的 Python 代码"
+                        "description": "要执行的 Python 代码。语句脚本可将简短的 JSON 数据（最多 4096 字符）赋给 result，第一页将通过 data 返回；不要放 hou 对象。"
+                    },
+                    "inputs": {
+                        "type": "object",
+                        "description": "可选 JSON 对象（最多 4096 字符），脚本通过 inputs 读取，如 inputs['node_path']。用它传入已确认的路径和参数值，而非拼入代码。"
+                    },
+                    "timeout": {
+                        "type": "integer", "minimum": 1, "maximum": 120, "default": 30,
+                        "description": "Python 执行超时秒数，不能中断阻塞的原生 Houdini 调用。"
                     },
                     "page": {
                         "type": "integer",
-                        "description": "页码（从1开始），输出较长时翻页查看后续内容。翻页时必须传入与首次相同的 code"
+                        "description": "第 1 页执行代码；第 2 页及以后只读缓存，须传入相同的 code、inputs 和 timeout。缓存缺失时不会重新执行。"
                     }
                 },
                 "required": ["code"]
@@ -2883,6 +2919,9 @@ class AIClient:
             content = result.get('summary') or result.get('result', '')
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False, default=str)
+            if tool_name in {'execute_python', 'inspect_python'} and 'data' in result:
+                data = json.dumps({'data': result['data']}, ensure_ascii=False)
+                content = f"{data}\n{content}"
             signals = validation_signals(result)
             if signals:
                 content = "[validation " + ", ".join(signals) + "]\n" + content
@@ -2921,6 +2960,11 @@ class AIClient:
         else:
             error = result.get('error', '未知错误')
             signals = validation_signals(result)
+            if tool_name == 'execute_python':
+                if result.get('execution_stage'):
+                    signals.append(f"execution_stage={result['execution_stage']}")
+                if result.get('replay_safe') is False:
+                    signals.extend(('replay_safe=false', 'recommended_next_action=collect_evidence'))
             if tool_name == 'set_node_parameter' and result.get('error_code') in {
                 'parameter_locked', 'parameter_disabled', 'node_inside_locked_hda',
             }:
@@ -3898,6 +3942,30 @@ class AIClient:
             return []
         return AnthropicRequestAdapter.convert_tools(tools)
 
+    @staticmethod
+    def _stream_http_error(response: "requests.Response", attempt: int) -> Dict[str, Any]:
+        try:
+            body = response.json()
+            error = body.get('error') if isinstance(body, dict) else None
+            message = error.get('message') if isinstance(error, dict) else error
+        except ValueError:
+            message = None
+        if not isinstance(message, str) or not message:
+            message = response.text
+
+        status = response.status_code
+        chunk = {'type': 'error', 'error': f'HTTP {status}: {message}'}
+        if attempt == 0 and status in (400, 422) and re.search(
+            r"(?:\bdoes(?: not|n't) support (?:tools|(?:native )?(?:tool|function) calling)"
+            r"|(?:\btools|['\"`]tools['\"`]|\b(?:native )?(?:tool|function) calling) (?:is|are) not supported"
+            r"(?: (?:by|for|with) (?:this|the) (?:model|endpoint|provider))?"
+            r"|\bunsupported parameter:\s*['\"`]?tools['\"`]?)"
+            r"[.!]?$",
+            message.strip(), re.IGNORECASE,
+        ):
+            chunk['native_tools_unsupported'] = True
+        return chunk
+
     def _chat_stream_anthropic(self,
                                 messages: List[Dict[str, Any]],
                                 model: str,
@@ -3939,12 +4007,8 @@ class AIClient:
                     print(f"[AI Client] Anthropic response status: {response.status_code}")
                     
                     if response.status_code != 200:
-                        try:
-                            err = response.json()
-                            err_msg = err.get('error', {}).get('message', response.text)
-                        except Exception:
-                            err_msg = response.text
-                        print(f"[AI Client] Anthropic error: {err_msg}")
+                        error_chunk = self._stream_http_error(response, attempt)
+                        print(f"[AI Client] Anthropic error: {error_chunk['error']}")
                         
                         if response.status_code >= 500 and attempt < self._max_retries - 1:
                             wait = self._retry_delay * (attempt + 1)
@@ -3952,7 +4016,7 @@ class AIClient:
                             time.sleep(wait)
                             continue
                         
-                        yield {"type": "error", "error": f"HTTP {response.status_code}: {err_msg}"}
+                        yield error_chunk
                         return
                     
                     # ── 解析 Anthropic SSE 事件流 ──
@@ -4150,14 +4214,10 @@ class AIClient:
                     timeout=(10, self._chunk_timeout), proxies={'http': None, 'https': None}
                 ) as response:
                     if response.status_code != 200:
-                        try:
-                            error = response.json().get('error', {}).get('message', response.text)
-                        except Exception:
-                            error = response.text
                         if response.status_code >= 500 and attempt < self._max_retries - 1:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
-                        yield {'type': 'error', 'error': f'HTTP {response.status_code}: {error}'}
+                        yield self._stream_http_error(response, attempt)
                         return
 
                     import codecs
@@ -4355,12 +4415,8 @@ class AIClient:
                     print(f"[AI Client] Response status: {response.status_code}")
                     
                     if response.status_code != 200:
-                        try:
-                            err = response.json()
-                            err_msg = err.get('error', {}).get('message', response.text)
-                        except:
-                            err_msg = response.text
-                        print(f"[AI Client] Error: {err_msg}")
+                        error_chunk = self._stream_http_error(response, attempt)
+                        print(f"[AI Client] Error: {error_chunk['error']}")
                         
                         # 5xx 服务端错误（502/503/529 等）可重试
                         if response.status_code >= 500 and attempt < self._max_retries - 1:
@@ -4370,12 +4426,13 @@ class AIClient:
                             continue  # 重试
                         
                         # 某些模型（如 o1/o3/o4 等推理模型）只允许 temperature=1
-                        if ('temperature' in err_msg.lower() or 'only 1' in err_msg.lower()) and payload.get('temperature') != 1:
+                        error_lower = error_chunk['error'].lower()
+                        if ('temperature' in error_lower or 'only 1' in error_lower) and payload.get('temperature') != 1:
                             print(f"[AI Client] Model requires temperature=1, retrying...")
                             payload['temperature'] = 1
                             continue
                         
-                        yield {"type": "error", "error": f"HTTP {response.status_code}: {err_msg}"}
+                        yield error_chunk
                         return
                     
                     # 解析 SSE 流
@@ -4909,11 +4966,7 @@ class AIClient:
         _wrap_up_hinted = False
         _capability_correction_used = False
         _loaded_tool_obligation = frozenset()
-        consecutive_same_calls = 0  # 连续相同调用计数（工具名+参数完全相同）
-        last_call_signature = None
-        recent_call_signatures = []  # 最近调用签名滑动窗口（交替循环检测）
-        consecutive_same_tool = 0  # 同工具名连续调用计数（不看参数，捕获换参数循环）
-        last_tool_name = None
+        tool_loop_tracker = _ToolLoopTracker()
         consecutive_fully_cached_rounds = 0
         loop_stop_reason = None
         server_error_retries = 0    # 连续服务端错误重试计数
@@ -5096,7 +5149,7 @@ class AIClient:
             # ★ 思考优化：只在第1轮（规划）和错误重试时开启 thinking，
             #   工具调用续接轮（iteration>1 且无错误）关闭，大幅减少 thinking token 消耗
             _this_iter_thinking = enable_thinking and (iteration == 1 or server_error_retries > 0)
-            for chunk in self.chat_stream(
+            for chunk_index, chunk in enumerate(self.chat_stream(
                 messages=working_messages,
                 model=model,
                 provider=provider,
@@ -5106,7 +5159,7 @@ class AIClient:
                 tool_choice='auto',
                 enable_thinking=_this_iter_thinking,
                 **({'request_reasoning_summary': True} if provider == 'of3d' and enable_thinking and not _this_iter_thinking else {}),
-            ):
+            )):
                 # 检查停止请求
                 if self._stop_event.is_set():
                     return {
@@ -5201,6 +5254,13 @@ class AIClient:
                     error_msg = chunk.get('error', '')
                     error_lower = error_msg.lower()
                     print(f"[AI Client] Agent loop error at iteration {iteration}: {error_msg}")
+
+                    if (iteration == 1 and chunk_index == 0 and effective_tools
+                            and chunk.get('native_tools_unsupported') is True):
+                        should_abort = True
+                        abort_error = error_msg
+                        loop_stop_reason = 'native_tools_unsupported'
+                        break
                     
                     # ---- 精确分类错误类型 ----
                     if ('http 400' in error_lower and 'reasoning_effort' in error_lower
@@ -5415,7 +5475,8 @@ class AIClient:
                     'tool_calls_history': tool_calls_history,
                     'call_records': call_records,
                     'iterations': iteration,
-                    'usage': total_usage
+                    'usage': total_usage,
+                    **({'stop_reason': loop_stop_reason} if loop_stop_reason else {}),
                 }
             
             if _loaded_tool_obligation and any(
@@ -5594,35 +5655,15 @@ class AIClient:
                     'stop_reason': 'max_tool_calls',
                 }
 
-            rejected_calls = {
-                index: tool_exposure.reject(call[1], call[0])
-                for index, call in enumerate(parsed_calls)
-                if tool_exposure is not None and call[1] not in exposed_names
-            }
-            executable_calls = [call for index, call in enumerate(parsed_calls) if index not in rejected_calls]
-
             if _stream_tool_executor is not None:
-                _exec_out = _stream_tool_executor.execute_round(executable_calls)
+                _exec_out = _stream_tool_executor.execute_round(
+                    parsed_calls, tool_exposure=tool_exposure, exposed_names=exposed_names,
+                )
                 results_ordered = _exec_out.get('results_ordered', [])
-                dedup_flags = _exec_out.get('dedup_flags', [False] * len(executable_calls))
-                if rejected_calls:
-                    executed = iter(zip(results_ordered, dedup_flags))
-                    paired = [
-                        (rejected_calls[index], False) if index in rejected_calls
-                        else next(executed, ({'success': False, 'error': 'Tool result missing'}, False))
-                        for index in range(len(parsed_calls))
-                    ]
-                    results_ordered = [item[0] for item in paired]
-                    dedup_flags = [item[1] for item in paired]
-                if tool_exposure is not None:
-                    for index, hit in enumerate(dedup_flags):
-                        if hit:
-                            tool_exposure.record_skip(parsed_calls[index][1], 'cache_hit', parsed_calls[index][0])
-                        elif index < len(results_ordered):
-                            tool_exposure.record_link(parsed_calls[index][1], results_ordered[index], parsed_calls[index][0])
+                dedup_flags = _exec_out.get('dedup_flags', [False] * len(parsed_calls))
                 _early_skip_count = int(_exec_out.get('early_skip_count', 0) or 0)
                 _dedup_hit_count = int(_exec_out.get('dedup_hit_count', 0) or 0)
-                _failed_count = int(_exec_out.get('failed_count', 0) or 0) + len(rejected_calls)
+                _failed_count = int(_exec_out.get('failed_count', 0) or 0)
                 _async_count = int(_exec_out.get('async_count', 0) or 0)
                 _houdini_count = int(_exec_out.get('houdini_count', 0) or 0)
 
@@ -5647,7 +5688,6 @@ class AIClient:
                     and all(dedup_flags)
                     and _async_count == 0
                     and _failed_count == 0
-                    and not rejected_calls
                 )
                 if _fully_cached_round:
                     consecutive_fully_cached_rounds += 1
@@ -5664,26 +5704,9 @@ class AIClient:
                     }
                     # 防止死循环：检测重复工具调用
                     total_tool_calls += 1
-                    call_signature = f"{tool_name}:{json.dumps(arguments, sort_keys=True)}"
-
-                    if call_signature == last_call_signature:
-                        consecutive_same_calls += 1
-                    else:
-                        consecutive_same_calls = 1
-                        last_call_signature = call_signature
-
-                    # 同工具名连续调用计数（不看参数，捕获"换 pattern 反复调同一工具"的循环）
-                    if tool_name == last_tool_name:
-                        consecutive_same_tool += 1
-                    else:
-                        consecutive_same_tool = 1
-                        last_tool_name = tool_name
-
-                    # 交替循环检测：维护最近调用签名滑动窗口
-                    recent_call_signatures.append(call_signature)
-                    if len(recent_call_signatures) > _LOOP_WINDOW_SIZE:
-                        recent_call_signatures.pop(0)
-                    _window_same_count = recent_call_signatures.count(call_signature)
+                    consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
+                        tool_name, arguments,
+                    )
 
                     _loop_abort_reason = self._tool_loop_abort_reason(
                         tool_name,
@@ -6154,11 +6177,7 @@ class AIClient:
         _capability_correction_used = False
         _loaded_tool_obligation = frozenset()
         exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
-        consecutive_same_calls = 0
-        last_call_signature = None
-        recent_call_signatures = []  # 最近调用签名滑动窗口（交替循环检测）
-        consecutive_same_tool = 0  # 同工具名连续调用计数（不看参数，捕获换参数循环）
-        last_tool_name = None
+        tool_loop_tracker = _ToolLoopTracker()
         server_error_retries = 0    # 连续服务端错误重试计数
         max_server_retries = 3      # 最多重试 3 次服务端错误
 
@@ -6493,31 +6512,11 @@ class AIClient:
             
             # 执行工具调用
             tool_results = []
-            rejected_calls = {
-                index: tool_exposure.reject(call['name'])
-                for index, call in enumerate(tool_calls)
-                if tool_exposure is not None and call['name'] not in exposed_names
-            }
-            executable_calls = [
-                ("", call['name'], call['arguments'], call)
-                for index, call in enumerate(tool_calls)
-                if index not in rejected_calls
-            ]
-            execution = _stream_tool_executor.execute_round(executable_calls)
-            results_ordered = execution.get('results_ordered', [])
-            if tool_exposure is not None:
-                dedup_flags = execution.get('dedup_flags', [False] * len(executable_calls))
-                for call, result, hit in zip(executable_calls, results_ordered, dedup_flags):
-                    if hit:
-                        tool_exposure.record_skip(call[1], 'cache_hit', call[0])
-                    else:
-                        tool_exposure.record_link(call[1], result, call[0])
-            executed_results = iter(results_ordered)
-            exec_results = [
-                rejected_calls[index] if index in rejected_calls
-                else next(executed_results, {'success': False, 'error': 'Tool result missing'})
-                for index in range(len(tool_calls))
-            ]
+            execution = _stream_tool_executor.execute_round(
+                [("", call['name'], call['arguments'], call) for call in tool_calls],
+                tool_exposure=tool_exposure, exposed_names=exposed_names,
+            )
+            exec_results = execution['results_ordered']
 
             # 统一处理结果
             should_break_limit = False
@@ -6528,26 +6527,9 @@ class AIClient:
                 result = exec_results[i]
 
                 total_tool_calls += 1
-                call_signature = f"{tool_name}:{json.dumps(arguments, sort_keys=True)}"
-
-                if call_signature == last_call_signature:
-                    consecutive_same_calls += 1
-                else:
-                    consecutive_same_calls = 1
-                    last_call_signature = call_signature
-
-                # 同工具名连续调用计数（不看参数，捕获"换 pattern 反复调同一工具"的循环）
-                if tool_name == last_tool_name:
-                    consecutive_same_tool += 1
-                else:
-                    consecutive_same_tool = 1
-                    last_tool_name = tool_name
-
-                # 交替循环检测：维护最近调用签名滑动窗口
-                recent_call_signatures.append(call_signature)
-                if len(recent_call_signatures) > _LOOP_WINDOW_SIZE:
-                    recent_call_signatures.pop(0)
-                _window_same_count = recent_call_signatures.count(call_signature)
+                consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
+                    tool_name, arguments,
+                )
 
                 _loop_abort_reason = self._tool_loop_abort_reason(
                     tool_name,
@@ -6776,9 +6758,14 @@ class AIClient:
         """自动选择合适的 Agent Loop 模式"""
         model = self._normalize_model_id(model)
         if self._supports_function_calling(provider, model):
-            return self.agent_loop_stream(messages=messages, model=model, provider=provider, **kwargs)
-        else:
-            return self.agent_loop_json_mode(messages=messages, model=model, provider=provider, **kwargs)
+            result = self.agent_loop_stream(messages=messages, model=model, provider=provider, **kwargs)
+            if result.get('stop_reason') != 'native_tools_unsupported' or self.is_stop_requested():
+                return result
+
+        on_incomplete = kwargs.pop('on_incomplete', None)
+        if on_incomplete:
+            kwargs['on_plan_incomplete'] = on_incomplete
+        return self.agent_loop_json_mode(messages=messages, model=model, provider=provider, **kwargs)
 
 
 # 兼容旧代码

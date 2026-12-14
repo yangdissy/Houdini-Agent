@@ -15,17 +15,15 @@ from houdini_agent.utils.ai_client import (
     DEFAULT_AGENT_MAX_TOOL_CALLS,
 )
 from houdini_agent.utils.ultra_optimizer import UltraOptimizer
-from houdini_agent.utils.token_optimizer import (
-    DynamicContextSection,
-    message_content_text,
-    prune_context_assembly_to_token_target,
-)
+from houdini_agent.utils.token_optimizer import DynamicContextSection
 from houdini_agent.core.agent_request_assembly import (
     build_context,
     finalize_context_request,
+    finalize_tools,
     ToolExposureState,
     has_prior_completed_turn,
     prepare_history_for_request,
+    render_context,
 )
 from houdini_agent.utils.plan_manager import (
     PLAN_TOOL_UPDATE_STEP,
@@ -454,7 +452,6 @@ class SendOrchestratorMixin:
                     'role': 'system',
                     'content': self._agent_context_summary,
                 }
-            messages = context_assembly.messages()
             
             # 工具必须先选定，messages 与实际 tools 才能共同参与预算。
             from ..utils.tool_registry import get_tool_registry
@@ -474,32 +471,34 @@ class SendOrchestratorMixin:
                 record_event=record_exposure,
             )
             tools = self._tool_exposure.snapshot()
+            is_reasoning_model = AIClient.is_reasoning_model(model)
+
+            def finalize(target_tokens):
+                return finalize_context_request(
+                    context_assembly,
+                    selected_tools=tools,
+                    registry_tools=[],
+                    supports_vision=supports_vision,
+                    is_reasoning_model=is_reasoning_model,
+                    context_limit=target_tokens,
+                    count_tokens=self.token_optimizer.calculate_message_tokens,
+                    summarize_tool_content=self.client._summarize_tool_content,
+                )
 
             should_compress = False
             if self._auto_optimize:
-                current_tokens = self.token_optimizer.calculate_message_tokens(messages, tools=tools)
+                budget_messages, _ = render_context(context_assembly, supports_vision, is_reasoning_model)
+                current_tokens = self.token_optimizer.calculate_message_tokens(
+                    budget_messages,
+                    tools=finalize_tools(tools, [], supports_vision),
+                )
                 should_compress, _ = self.token_optimizer.should_compress(current_tokens, context_limit)
-            if self._memory_initialized:
-                self._maintain_sleep_memory(history, session_id, model, provider,
-                                            deep=should_compress, count_turn=True)
             if should_compress:
-                old_tokens = current_tokens
-                summarize_tool_content = self.client._summarize_tool_content if hasattr(self.client, '_summarize_tool_content') else None
                 pruning_policy = self.token_optimizer.budget.automatic_pruning_policy(
                     self._optimization_strategy
                 )
-                prune_context_assembly_to_token_target(
-                    context_assembly,
-                    int(context_limit * pruning_policy.target_ratio),
-                    self.token_optimizer.calculate_message_tokens,
-                    tools=tools,
-                    min_rounds=2,
-                    summarize_fn=summarize_tool_content,
-                    keep_current_image=supports_vision,
-                )
-                messages = context_assembly.messages()
-                new_tokens = self.token_optimizer.calculate_message_tokens(messages, tools=tools)
-                saved = old_tokens - new_tokens
+                optimized = finalize(int(context_limit * pruning_policy.target_ratio))
+                saved = current_tokens - optimized.budget_result.final_tokens
                 if saved > 0:
                     self._addStatus.emit(tr('opt.auto_status', saved))
             
@@ -509,31 +508,17 @@ class SendOrchestratorMixin:
             # 调试：显示正在请求
             self._addStatus.emit(f"Requesting {provider}/{model}...")
             
-            request = finalize_context_request(
-                context_assembly,
-                selected_tools=tools,
-                registry_tools=[],
-                supports_vision=supports_vision,
-                is_reasoning_model=AIClient.is_reasoning_model(model),
-                context_limit=context_limit,
-                count_tokens=self.token_optimizer.calculate_message_tokens,
-                summarize_tool_content=self.client._summarize_tool_content,
-            )
-            if not request.budget_result.within_budget:
+            request = finalize(context_limit)
+            within_budget = request.budget_result.within_budget
+            if not within_budget or 'memory' not in request.retained_dynamic_sections:
+                self._pending_memory_reinforcement = None
+            if not within_budget:
                 raise RuntimeError(
                     "Context cannot fit the provider budget without truncating message text or breaking a tool chain "
                     f"({request.budget_result.final_tokens}/{request.budget_result.target_tokens} tokens)."
                 )
             messages = request.messages
             tools = request.tools
-            pending_memories = getattr(self, '_pending_memory_reinforcement', None)
-            if pending_memories:
-                memory_retained = memory_context and any(
-                    memory_context in message_content_text(message.get('content'))
-                    for message in messages if message.get('role') in ('system', 'user')
-                )
-                if not memory_retained:
-                    self._pending_memory_reinforcement = None
             
             # ★ Plan 模式的静默工具集合（不在 UI 中显示的工具）
             _silent = self._SILENT_TOOLS | self._PLAN_SILENT_TOOLS if (plan_mode or confirmed_plan_execution) else self._SILENT_TOOLS

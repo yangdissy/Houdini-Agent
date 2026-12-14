@@ -19,6 +19,9 @@ from .harness_policy_config import (
     EXECUTION_FAILURE_LIMIT,
     EXECUTION_FAILURE_RECOVERY_HINT,
     EXECUTION_RECOVERY_TOOLS,
+    EXECUTION_SCENE_RECOVERY_TOOLS,
+    PYTHON_SCENE_RECHECK_HINT,
+    PYTHON_SCENE_RECHECK_REQUIRED,
     SECRET_REDACTION_PATTERNS,
     SENSITIVE_ARG_KEYS,
     get_security_policy,
@@ -715,6 +718,8 @@ class GovernedToolExecutor:
         token = _AUDIT_CONTEXT.set(identity)
         try:
             result = self._execute_call(tool_name, args, context)
+            if tool_name == "execute_python" and not identity["__executed"]:
+                result.setdefault("execution_stage", "not_started")
             if not identity["__terminal"]:
                 self._record_audit({
                     "event_type": "tool_call", "phase": "result", "tool": tool_name,
@@ -760,7 +765,9 @@ class GovernedToolExecutor:
             and previous_failure
             and previous_failure[1] >= EXECUTION_FAILURE_LIMIT
         ):
-            self._record_decision(tool_name, "deny", "repeated_execution_failure")
+            scene_recheck = previous_failure[0] == PYTHON_SCENE_RECHECK_REQUIRED
+            block_reason = PYTHON_SCENE_RECHECK_REQUIRED if scene_recheck else "repeated_execution_failure"
+            self._record_decision(tool_name, "deny", block_reason)
             self._record_audit({
                 "event_type": "execution_failure_guard", "tool": tool_name,
                 "action": "blocked", "failure_kind": previous_failure[0],
@@ -768,8 +775,8 @@ class GovernedToolExecutor:
             })
             return {
                 "success": False,
-                "error": EXECUTION_FAILURE_RECOVERY_HINT,
-                "error_code": "repeated_execution_failure",
+                "error": PYTHON_SCENE_RECHECK_HINT if scene_recheck else EXECUTION_FAILURE_RECOVERY_HINT,
+                "error_code": block_reason,
                 "recommended_next_action": "collect_evidence",
             }
 
@@ -862,33 +869,47 @@ class GovernedToolExecutor:
                 and result.get("scene_consistency") != "unknown"
                 and verification_status != "applied_unknown"
             ):
-                self._execution_failures.clear()
-                self._record_audit({
-                    "event_type": "execution_failure_guard", "tool": tool_name,
-                    "action": "evidence_collected",
-                })
+                recovered_tools = [
+                    failed_tool for failed_tool, (failure_kind, _) in self._execution_failures.items()
+                    if failure_kind != PYTHON_SCENE_RECHECK_REQUIRED or tool_name in EXECUTION_SCENE_RECOVERY_TOOLS
+                ]
+                for failed_tool in recovered_tools:
+                    self._execution_failures.pop(failed_tool, None)
+                if recovered_tools:
+                    self._record_audit({
+                        "event_type": "execution_failure_guard", "tool": tool_name,
+                        "action": "evidence_collected",
+                    })
         else:
-            error_text = str(result.get("error") or "")
-            exception_kinds = re.findall(EXECUTION_ERROR_FAMILY_PATTERN, error_text)
-            failure_kind = exception_kinds[-1] if exception_kinds else (
-                "message:" + hashlib.sha256(error_text.splitlines()[0].encode("utf-8")).hexdigest()[:16]
-            )
-            previous_failure = self._execution_failures.get(tool_name)
-            failure_count = (
-                previous_failure[1] + 1
-                if previous_failure and previous_failure[0] == failure_kind else 1
-            )
+            if tool_name == "execute_python" and result.get("execution_stage") in ("execution", "result"):
+                failure_kind = PYTHON_SCENE_RECHECK_REQUIRED
+                failure_count = EXECUTION_FAILURE_LIMIT
+            else:
+                error_text = str(result.get("error") or "")
+                exception_kinds = re.findall(EXECUTION_ERROR_FAMILY_PATTERN, error_text)
+                failure_kind = exception_kinds[-1] if exception_kinds else (
+                    "message:" + hashlib.sha256(error_text.splitlines()[0].encode("utf-8")).hexdigest()[:16]
+                )
+                previous_failure = self._execution_failures.get(tool_name)
+                failure_count = (
+                    previous_failure[1] + 1
+                    if previous_failure and previous_failure[0] == failure_kind else 1
+                )
             self._execution_failures[tool_name] = (failure_kind, failure_count)
             if failure_count >= EXECUTION_FAILURE_LIMIT:
-                result["recovery_hint"] = EXECUTION_FAILURE_RECOVERY_HINT
+                recovery_hint = (
+                    PYTHON_SCENE_RECHECK_HINT if failure_kind == PYTHON_SCENE_RECHECK_REQUIRED
+                    else EXECUTION_FAILURE_RECOVERY_HINT
+                )
+                result["recovery_hint"] = recovery_hint
                 result["recommended_next_action"] = "collect_evidence"
-                result["error"] += "\n\n" + EXECUTION_FAILURE_RECOVERY_HINT
+                result["error"] += "\n\n" + recovery_hint
                 self._record_audit({
                     "event_type": "execution_failure_guard", "tool": tool_name,
                     "action": "limit_reached", "failure_kind": failure_kind,
                     "failure_count": failure_count,
                 })
-        self._record_audit({
+        result_audit = {
             "event_type": "tool_call", "phase": "result", "tool": tool_name,
             "action": action, "mode": context.get("mode", "agent"),
             "success": bool(result.get("success")),
@@ -899,7 +920,10 @@ class GovernedToolExecutor:
             "operation_id": str(result.get("operation_id") or (result.get("operation_receipt") or {}).get("operation_id") or "")
             if isinstance(result.get("operation_receipt", {}), dict) else "",
             "duration_ms": int(max(0.0, time.time() - started_at) * 1000),
-        })
+        }
+        if tool_name == "execute_python" and "execution_stage" in result:
+            result_audit["execution_stage"] = result["execution_stage"]
+        self._record_audit(result_audit)
 
         if action == "retry" and result.get("success"):
             retry_key = decision.retry_key or build_tool_retry_key(tool_name, exec_args)

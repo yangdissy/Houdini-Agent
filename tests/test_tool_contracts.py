@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Tool schema and policy contract tests."""
 
+import json
 import unittest
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
@@ -15,7 +17,7 @@ for name in ("requests", "trafilatura"):
     if name not in sys.modules:
         sys.modules[name] = mock.MagicMock(name=name)
 
-from houdini_agent.utils.ai_client import HOUDINI_TOOLS
+from houdini_agent.utils.ai_client import AIClient, HOUDINI_TOOLS
 from houdini_agent.utils.tool_registry import ToolRegistry
 from houdini_agent.utils.mcp.client import HoudiniMCP, format_tool_usage_from_schema
 
@@ -71,6 +73,7 @@ class CoreToolContractTest(unittest.TestCase):
         self.assertNotIn("禁止使用场景：1)节点/参数操作", description)
         self.assertIn("Spare Parameter", description)
         self.assertIn("ParmTemplateGroup", description)
+        self.assertIn("普通 Spare Parameter 用 upsert_spare_parameter", description)
         self.assertIn("必须直接调用 execute_python", description)
         self.assertIn("不属于绕过治理", description)
 
@@ -369,6 +372,146 @@ class CoreToolContractTest(unittest.TestCase):
                 self.assertFalse(meta.requires_confirmation)
                 self.assertFalse(meta.mutating)
                 self.assertFalse(meta.undo)
+
+
+class ExecutePythonResultTest(unittest.TestCase):
+    def setUp(self):
+        self.hou = mock.Mock()
+        for patcher in (
+            mock.patch("houdini_agent.utils.mcp.client.hou", self.hou),
+            mock.patch.object(HoudiniMCP, "_tool_page_cache", OrderedDict()),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = HoudiniMCP()
+
+    def test_explicit_result_reaches_model_as_json_before_stdout(self):
+        result = self.client._tool_execute_python({"code": (
+            'result = {"node_path": "/obj/geo1", "keys": [0, 0.5, 1], "password": "example-value"}\n'
+            'status = "legacy last variable"\n'
+            'print("read back")'
+        )})
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["keys"], [0, 0.5, 1])
+        message = object.__new__(AIClient)._compress_tool_result("execute_python", result)
+        data = json.loads(message.splitlines()[0])["data"]
+        self.assertEqual(data, {"node_path": "/obj/geo1", "keys": [0, 0.5, 1], "password": "[REDACTED]"})
+        self.assertIn("read back", message)
+        self.assertNotIn("example-value", message)
+
+    def test_expression_and_implicit_return_keep_legacy_format(self):
+        for code in ("6 * 7", "value = 42\nprint(value)"):
+            with self.subTest(code=code):
+                result = self.client._tool_execute_python({"code": code})
+                self.assertTrue(result["success"])
+                self.assertIn("返回值: 42", result["result"])
+                self.assertNotIn("data", result)
+
+    def test_invalid_explicit_result_reports_that_script_already_ran(self):
+        for expression in ("object()", 'float("nan")', '"x" * 4096'):
+            with self.subTest(expression=expression):
+                result = self.client._tool_execute_python({"code": f"print('ran')\nresult = {expression}"})
+                self.assertFalse(result["success"])
+                self.assertIn("脚本已执行", result["error"])
+                self.assertEqual(result["result"].strip(), "ran")
+                self.assertEqual(result["execution_stage"], "result")
+                self.assertFalse(result["replay_safe"])
+
+    def test_explicit_inputs_and_matching_pagination(self):
+        code = 'result = {"path": inputs["path"]}\nfor index in range(75):\n    print(index, inputs["path"])'
+        original = {"code": code, "inputs": {"path": "/obj/geo1"}, "timeout": 10}
+        first = self.client._tool_execute_python(original)
+        self.assertTrue(first["success"], first.get("error"))
+        self.assertEqual(first["data"], {"path": "/obj/geo1"})
+        self.assertEqual(first["execution_stage"], "completed")
+        for changed in ({"inputs": {"path": "/obj/geo2"}}, {"timeout": 11}):
+            missing = self.client._tool_execute_python({**original, **changed, "page": 2})
+            self.assertFalse(missing["success"])
+            self.assertEqual(missing["execution_stage"], "not_started")
+        second = self.client._tool_execute_python({**original, "page": 2})
+        self.assertIn("74 /obj/geo1", second["result"])
+
+    def test_invalid_python_arguments_never_execute(self):
+        for invalid in ({"inputs": []}, {"inputs": {"value": float("nan")}},
+                        {"inputs": {"value": "x" * 4096}}, {"timeout": 0},
+                        {"timeout": 121}, {"timeout": True}, {"page": 0}):
+            with self.subTest(invalid=invalid):
+                result = self.client._tool_execute_python({"code": "hou.frame()", **invalid})
+                self.assertFalse(result["success"])
+                self.assertEqual(result["execution_stage"], "not_started")
+        self.hou.frame.assert_not_called()
+
+    def test_hda_layout_write_is_not_replayed_without_scene_evidence(self):
+        from houdini_agent.core.harness_engine import GovernedToolExecutor, ToolPolicyDecision
+
+        node = self.hou.node.return_value
+        layout = node.parmTemplateGroup.return_value
+
+        def execute(name, args, confirmed):
+            if name == "execute_python":
+                return self.client._tool_execute_python(args)
+            if name == "inspect_node":
+                return {"success": node.parmTemplateGroup() is layout}
+            return {"success": True}
+
+        audits = []
+        policy = mock.Mock()
+        policy.decide.return_value = ToolPolicyDecision(action="allow")
+        executor = GovernedToolExecutor(policy, execute, audit=audits.append)
+        args = {"inputs": {"node_path": "/obj/asset1"}, "code": (
+            "node = hou.node(inputs['node_path'])\n"
+            "layout = node.parmTemplateGroup()\n"
+            "node.setParmTemplateGroup(layout)\n"
+            "print('x' * 600)\n"
+            "result = layout"
+        )}
+        context = {"mode": "agent"}
+
+        failure = executor.execute("execute_python", args, context)
+        self.assertFalse(failure["success"])
+        self.assertEqual(failure["execution_stage"], "result")
+        self.assertEqual(audits[-1]["execution_stage"], "result")
+        message = object.__new__(AIClient)._compress_tool_result("execute_python", failure)
+        self.assertIn("execution_stage=result", message.splitlines()[0])
+        self.assertIn("replay_safe=false", message.splitlines()[0])
+
+        executor.execute("search_local_doc", {}, context)
+        blocked = executor.execute("execute_python", args, context)
+        self.assertEqual(blocked["error_code"], "python_scene_recheck_required")
+        self.hou.node.assert_called_once_with("/obj/asset1")
+        node.setParmTemplateGroup.assert_called_once_with(layout)
+
+        executor.execute("inspect_node", {}, context)
+        readback = executor.execute("execute_python", {**args, "code": (
+            "node = hou.node(inputs['node_path'])\n"
+            "result = {'path': inputs['node_path'], 'layout_read': node.parmTemplateGroup() is not None}"
+        )}, context)
+        self.assertEqual(readback["data"], {"path": "/obj/asset1", "layout_read": True})
+        node.setParmTemplateGroup.assert_called_once_with(layout)
+
+    def test_pagination_never_reexecutes_even_on_cache_miss(self):
+        self.hou.frame.return_value = 42
+        code = 'result = {"frame": hou.frame()}\nfor i in range(75):\n    print(f"line-{i}")'
+        args = {"code": code, "page": 2}
+
+        self.assertFalse(self.client._tool_execute_python(args)["success"])
+        self.hou.frame.assert_not_called()
+        first_page = self.client._tool_execute_python({"code": code})
+        second_page = self.client._tool_execute_python(args)
+
+        self.assertEqual(first_page["data"], {"frame": 42})
+        self.assertNotIn("data", second_page)
+        self.assertIn("line-74", second_page["result"])
+        self.hou.frame.assert_called_once_with()
+
+    def test_runtime_syntax_error_does_not_retry_expression(self):
+        self.hou.frame.side_effect = SyntaxError("runtime failure")
+        result = self.client._tool_execute_python({"code": "hou.frame()"})
+
+        self.assertFalse(result["success"])
+        self.assertIn("runtime failure", result["error"])
+        self.hou.frame.assert_called_once_with()
 
 
 if __name__ == "__main__":

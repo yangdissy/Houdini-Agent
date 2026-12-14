@@ -48,19 +48,27 @@ def test_quality_policy_rejects_invalid_generic_pattern(tmp_path, monkeypatch):
 
 
 def test_automatic_rules_need_real_evidence_and_enter_trial(store):
-    missing, created = store.upsert_semantic(SemanticRecord(rule="Validate node paths before cooking"), source="reflection")
-    assert not created and store.get_semantic(missing.id) is None
+    missing = SemanticRecord(rule="Validate node paths before cooking")
+    rejected = store.upsert_semantic(missing, source="reflection")
+    assert rejected.outcome == "rejected" and rejected.record is None
+    assert store.get_semantic(missing.id) is None
     episode = EpisodicRecord(task_description="Cook a node")
     store.add_episodic(episode)
-    record, created = store.upsert_semantic(SemanticRecord(
+    created = store.upsert_semantic(SemanticRecord(
         rule="Validate node paths before cooking", confidence=0.95, source_episodes=[episode.id], abstraction_level=0,
     ), source="reflection")
-    assert created and record.status == "trial" and record.confidence == 0.5
+    record = created.record
+    assert created.outcome == "created" and record is not None
+    assert record.status == "trial" and record.confidence == 0.5
     assert record.abstraction_level == 1
-    duplicate, created = store.upsert_semantic(SemanticRecord(
+    merged = store.upsert_semantic(SemanticRecord(
         rule=record.rule, source_episodes=[episode.id], abstraction_level=1,
     ), source="reflection")
-    assert not created and duplicate.confidence == 0.5 and duplicate.activation_count == 0
+    duplicate = merged.record
+    assert merged.outcome == "merged" and duplicate is not None and duplicate.id == record.id
+    assert duplicate.confidence == 0.5 and duplicate.activation_count == 0
+    assert store.count_semantic() == 1
+    assert store.get_quality_stats()["writes"] == {"reject": 1, "trial": 2}
     for _ in range(2):
         store.settle_semantic_usage(record.id, True, 0.6, task_success=True)
     assert store.get_semantic(record.id).status == "trial"
@@ -83,8 +91,10 @@ def test_low_reward_or_unknown_success_does_not_create_promotion_evidence(store)
 
 @pytest.mark.parametrize("text,reason", [("tiny", "length"), ("password = abc123", "sensitive_or_control"), ("always be helpful", "generic")])
 def test_bad_rules_are_rejected_with_reason(store, text, reason):
-    record, created = store.upsert_semantic(SemanticRecord(rule=text), source="deep_sleep")
-    assert not created and store.get_semantic(record.id) is None
+    candidate = SemanticRecord(rule=text)
+    write = store.upsert_semantic(candidate, source="deep_sleep")
+    assert write.outcome == "rejected" and write.record is None
+    assert store.get_semantic(candidate.id) is None
     events = [json.loads(line) for line in (store.db_path.parent / "audit/memory_write.jsonl").read_text().splitlines()]
     assert events[-1]["reason"] == reason
     assert text not in json.dumps(events)
@@ -98,10 +108,11 @@ def test_bad_rules_are_rejected_with_reason(store, text, reason):
 def test_automatic_rules_reject_memory_threats_without_auditing_content(store, text):
     episode = EpisodicRecord(task_description="Inspect memory safety")
     store.add_episodic(episode)
-    record, created = store.upsert_semantic(SemanticRecord(
+    write = store.upsert_semantic(SemanticRecord(
         rule=text, source_episodes=[episode.id],
     ), source="reflection")
-    assert not created and store.get_semantic(record.id) is None
+    assert write.outcome == "rejected" and write.record is None
+    assert store.count_semantic() == 0
     events = [json.loads(line) for line in (store.db_path.parent / "audit/memory_write.jsonl").read_text().splitlines()]
     assert events[-1]["reason"] == "sensitive_or_control"
     assert text not in json.dumps(events)
@@ -115,20 +126,22 @@ def test_automatic_rules_reject_memory_threats_without_auditing_content(store, t
 def test_automatic_rules_reject_generic_variants(store, text):
     episode = EpisodicRecord(task_description="Inspect memory quality")
     store.add_episodic(episode)
-    record, created = store.upsert_semantic(SemanticRecord(
+    write = store.upsert_semantic(SemanticRecord(
         rule=text, source_episodes=[episode.id],
     ), source="reflection")
-    assert not created and store.get_semantic(record.id) is None
+    assert write.outcome == "rejected" and write.record is None
+    assert store.count_semantic() == 0
 
 
 def test_automatic_rules_allow_specific_technical_guidance(store):
     episode = EpisodicRecord(task_description="Inspect memory quality")
     store.add_episodic(episode)
-    record, created = store.upsert_semantic(SemanticRecord(
+    write = store.upsert_semantic(SemanticRecord(
         rule="Follow the best practice of validating node paths before cooking geometry.",
         source_episodes=[episode.id],
     ), source="reflection")
-    assert created and store.get_semantic(record.id) is not None
+    assert write.outcome == "created" and write.record is not None
+    assert store.get_semantic(write.record.id) is not None
 
 
 def test_unused_decays_but_nonpositive_citation_does_not_promote(store):
@@ -172,6 +185,20 @@ def test_stats_exclude_unknown_and_break_down_layers(store):
     assert stats["groups"]["L2"]["injected"] == 4
 
 
+@pytest.mark.parametrize("status", ["known", "unknown"])
+def test_stats_discard_entire_invalid_recall(tmp_path, status):
+    valid = {"status": "known", "memories": [{"kind": "semantic", "layer": 2, "cited": True}]}
+    memory_quality.append_quality_audit(tmp_path, "recall", valid)
+    expected = memory_quality.summarize_quality(tmp_path)
+
+    with_invalid = tmp_path / "with_invalid"
+    memory_quality.append_quality_audit(with_invalid, "recall", {
+        "status": status, "memories": [{"kind": "episodic", "cited": False}, {}],
+    })
+    memory_quality.append_quality_audit(with_invalid, "recall", valid)
+    assert memory_quality.summarize_quality(with_invalid) == dict(expected, invalid_events=1)
+
+
 def test_no_samples_are_not_zero_percent(store):
     assert store.get_quality_stats()["unknown_rate"] is None
     store.record_recall({"M1": {"kind": "semantic", "record_id": "s1", "layer": 1}}, None, "test", 0.0)
@@ -182,6 +209,86 @@ def test_trial_rules_cannot_be_shared_with_team(store):
     from houdini_agent.utils.team_memory_export import build_team_export_payload
     store.add_semantic(SemanticRecord(rule="Check point attributes before copying geometry", status="trial", confidence=0.5))
     assert build_team_export_payload(store)["semantic"] == []
+
+
+def test_personal_trial_activation_and_promotion(store):
+    from houdini_agent.utils.team_memory_export import build_team_export_payload
+
+    text = "Compare the File Cache output with its upstream geometry before changing the cache path."
+    episode = EpisodicRecord(task_description="Synthetic evidence", importance=0.1)
+    store.add_episodic(episode)
+    record = store.upsert_semantic(SemanticRecord(rule=text, category="debug", source_episodes=[episode.id]), source="reflection").record
+    mixin = MemoryMixin()
+    mixin._username = "probe"
+    mixin._memory_initialized = True
+    mixin._memory_store = store
+    with mock.patch("houdini_agent.utils.team_memory_store.get_team_memory_store") as team:
+        team.return_value.search_semantic.return_value = []
+        assert text not in mixin._activate_long_term_memory("Adjust the lighting exposure")
+        for count in range(3):
+            assert store.get_semantic(record.id).status == "trial"
+            assert not store.search_by_level(text, level=2)
+            assert build_team_export_payload(store)["semantic"] == []
+            block = mixin._activate_long_term_memory(text)
+            assert text in block and "unverified" in block
+            alias, = [key for key, item in mixin._pending_memory_reinforcement.items() if item["record_id"] == record.id]
+            assert store.get_semantic(record.id).cited_count == count
+            mixin._reinforce_pending_memories(0.8, True, f"Done\n[mem-used: {alias}]", session_id="probe")
+        assert store.get_semantic(record.id).status == "active"
+        assert text in mixin._activate_long_term_memory(text)
+        assert len(build_team_export_payload(store)["semantic"]) == 1
+
+
+def test_personal_trial_is_limited_optional_and_requires_live_evidence(store):
+    episode = EpisodicRecord(task_description="Synthetic evidence", importance=0.1)
+    store.add_episodic(episode)
+    text = "Compare cache output with upstream geometry before modifying its frame range."
+    for level in (2, 3):
+        write = store.upsert_semantic(SemanticRecord(rule=text, category="debug", abstraction_level=level,
+                                                    source_episodes=[episode.id]), source="reflection")
+        assert write.outcome == "created"
+    mixin = MemoryMixin()
+    mixin._username = "probe"
+    mixin._memory_initialized = True
+    mixin._memory_store = store
+    with mock.patch("houdini_agent.utils.team_memory_store.get_team_memory_store") as team:
+        team.return_value.search_semantic.return_value = []
+        assert mixin._activate_long_term_memory(text).count("Trial: unverified") == 1
+        store.quality_policy["personal_trial_recall_enabled"] = False
+        assert text not in mixin._activate_long_term_memory(text)
+        store.quality_policy["personal_trial_recall_enabled"] = True
+        store.delete_episodic(episode.id)
+        assert text not in mixin._activate_long_term_memory(text)
+
+
+def test_personal_trial_falls_back_within_first_three(store):
+    query = "Inspect the cached geometry before changing its frame range."
+    vector = store.embedder.encode(query)
+    store.add_semantic(SemanticRecord(rule=query, category="debug", embedding=vector))
+    trials = []
+    for index, text in enumerate((query, "Verify the upstream topology and point attributes.",
+                                  "Compare the voxel transform against the reference grid.",
+                                  "Inspect the file timestamp before rendering.")):
+        episode = EpisodicRecord(task_description="Synthetic evidence", importance=0.1)
+        store.add_episodic(episode)
+        record = SemanticRecord(rule=text, category="debug", status="trial", embedding=vector,
+                                source_episodes=[episode.id], confidence=0.5 - index * 0.02)
+        store.add_semantic(record, source="reflection")
+        trials.append(record)
+
+    mixin = MemoryMixin()
+    mixin._username = "probe"
+    mixin._memory_initialized = True
+    mixin._memory_store = store
+    with mock.patch("houdini_agent.utils.team_memory_store.get_team_memory_store") as team:
+        team.return_value.search_semantic.return_value = []
+        for expected in (trials[1], trials[2], None):
+            block = mixin._activate_long_term_memory(query)
+            assert query in block
+            selected_ids = {item["record_id"] for item in mixin._pending_memory_reinforcement.values()}
+            assert [trial.id for trial in trials if trial.id in selected_ids] == ([expected.id] if expected else [])
+            if expected:
+                store.delete_episodic(expected.source_episodes[0])
 
 
 def test_real_store_settlement_only_rewards_cited_memories(store):

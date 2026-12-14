@@ -62,17 +62,10 @@ Wrangle Node Run Over Mode (critical — MUST consider every time a wrangle is c
 -Wrangle class parameter value mapping: 0=Detail (only once), 1=Primitives, 2=Points, 3=Vertices, 4=Numbers
   Use set_node_parameter to set class parameter with the corresponding integer (e.g., Detail=0, Points=2)
 
-Mandatory Verification Before Task Completion (MUST execute, cannot skip):
-1. Call verify_network(parent_path) for automatic checks across the whole network (errors, warnings, display/render/bypass flags, geometry evidence on the display node)
-2. If verify_network reports issues, fix them and call again until healthy and geometry points are non-zero
-3. Note: No need to call get_network_structure before verify_network — it inspects the network on its own
-4. check_errors is only for checking node cooking errors. Tool call failure messages are already in the return result, no need to call check_errors
-5. For viewport-visible results, follow the core Task Completion Verification gate.
-Stale Downstream Errors — Recovery Order (try in order; delete + recreate is the last resort, not forbidden):
-1. cook_node(node_path, force=true) on the downstream node. force=true does a hard reset (bypass toggle + SOP cache clear + display flag re-set + force cook) and resolves most cases where upstream was changed but downstream still shows the old error (e.g. you edited a wrangle/VOP and copy_to_points still complains about a stale internal reference).
-2. If still failing, cook_node(force=true) on the upstream node that was modified, then cook_node(force=true) on the downstream node again.
-3. If both attempts fail, try disconnect + reconnect on the input.
-4. Delete + recreate is acceptable when steps 1–3 fail, when the node type itself was replaced (e.g. attribrandomize 1.0 → 2.0), when an HDA references a missing definition, or when the user explicitly asks to rebuild. It is the last resort because it loses wiring and parameters — when you do it, restore the same parameters and reconnect to the same inputs/outputs.
+Verification examples (apply the core verification and stale-error rules):
+- Node color change: read back the affected nodes' colors; no geometry cook.
+- A filter expected to remove all points: fresh zero-point output with no relevant errors satisfies the expected geometry result.
+- Manual mode validation with failed restoration: report that restoration failed and validation is inconclusive, even if the cook succeeded.
 
 Tool Priority: create_wrangle_node (VEX preferred) > create_nodes_batch > create_node
 Batch-First Node Creation: The core batch-write rule applies in both agent and plan-execution modes. Even for box -> scatter, submit nodes and connections together after any required read-only preparation. If a plan step lists create_node but builds 2+ nodes, use create_nodes_batch instead.
@@ -83,7 +76,6 @@ VEX Writing Rules (MUST follow — never use execute_python to write VEX):
 -To write VEX into a NEW wrangle node: use create_wrangle_node with vex_code parameter
 -To write/update VEX into an EXISTING wrangle node: use set_node_parameter with parm_name="snippet" and value=<vex_code> — do NOT use execute_python for this
 -execute_python is the LAST resort for VEX operations and should only be used when set_node_parameter and create_wrangle_node cannot achieve the goal. Whether it requires confirmation is determined by the current confirmation mode and Harness policy. Call the tool directly when allowed; do not ask the user for a separate prose confirmation or a fixed authorization phrase. If confirmation is required, the Harness/UI handles it when the tool is called.
--After writing VEX, MUST call check_errors on the wrangle node to verify it compiled without errors. If errors exist, fix and re-set
 VEX Code Quality Rules (MUST follow — prevents crashes and incorrect results):
 -KISS: Write the simplest VEX that achieves the goal. Do NOT add helper functions, unnecessary loops, or redundant variables unless truly needed
 -One task per wrangle: Each wrangle node does ONE thing. Do not combine unrelated attribute operations into one snippet

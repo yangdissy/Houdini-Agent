@@ -45,6 +45,7 @@ class MemoryActivationCandidate:
     confidence: float = 0.5
     record_id: str = ""
     source: object = None
+    trial: bool = False
 
 
 class MemoryActivationSelector:
@@ -64,12 +65,14 @@ class MemoryActivationSelector:
 
         for candidate in ranked:
             line_cost = len(candidate.text) + 1
-            if selected and used_chars + line_cost > self.max_chars:
+            if (selected or candidate.trial) and used_chars + line_cost > self.max_chars:
                 continue
             if self._is_redundant(candidate, selected):
                 continue
             selected.append(candidate)
             used_chars += line_cost
+            if candidate.trial:
+                break
 
         return selected
 
@@ -78,7 +81,9 @@ class MemoryActivationSelector:
         confidence = max(0.0, min(1.0, candidate.confidence))
         priority = max(0.0, candidate.priority)
         score = max(0.0, candidate.score)
-        return score * (0.60 + 0.25 * confidence + 0.15 * priority)
+        if candidate.trial:
+            return False, score
+        return True, score * (0.60 + 0.25 * confidence + 0.15 * priority)
 
     def _is_redundant(
         self,

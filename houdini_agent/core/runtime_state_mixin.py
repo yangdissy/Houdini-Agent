@@ -416,7 +416,26 @@ class RuntimeStateMixin:
                 final_msg['system_shells'] = sys_shells
             history.append(final_msg)
 
+        light_messages = []
+        params = getattr(self, '_last_agent_params', {})
+        session_id = self._agent_session_id or self._session_id
+        if self._memory_initialized and params and clean_content and result.get('ok', True):
+            from ..utils.reflection import LIGHT_SLEEP_INTERVAL
+            session = self._sessions.get(session_id)
+            if session is not None:
+                completed = self._collect_recent_rounds(history, 1)
+                if completed and completed[0].get('role') == 'user':
+                    pending = session.setdefault('pending_light_rounds', [])
+                    pending.append(completed)
+                    if len(pending) >= LIGHT_SLEEP_INTERVAL:
+                        light_messages = [msg for group in pending for msg in group]
+                        pending.clear()
+
         self._manage_context()
+        if light_messages:
+            self._maintain_sleep_memory(light_messages, session_id,
+                                        params.get('model', 'deepseek-v4-flash'),
+                                        params.get('provider', 'deepseek'), deep=False)
 
         usage = result.get('usage', {})
         new_call_records = result.get('call_records', [])

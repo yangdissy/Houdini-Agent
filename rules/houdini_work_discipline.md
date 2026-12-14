@@ -5,7 +5,8 @@
 ## 工具顺序
 
 - 优先级：workflow/blueprint/guide skill > 原生或批量节点操作 > VEX wrangle > Python。
-- 写 VEX、Python SOP 或调用 `execute_python` 前，先判断原生节点或现有 skill 是否能完整完成；若缺少必要能力（例如写入 Spare Parameter / `ParmTemplateGroup`），应直接调用注册的 `execute_python` 工具作为 fallback。注册工具调用会经过 Harness、安全边界和审计，不属于绕过治理；不得在工具之外执行 Python 或规避 Undo/Cook 保护。
+- 写 VEX、Python SOP 或调用 `execute_python` 前，先判断原生节点、专用工具或现有 skill 是否能完整完成。普通 Spare Parameter 优先用 `upsert_spare_parameter`；Ramp、Multiparm 模板或复杂 `ParmTemplateGroup` 布局等能力确实缺失时，用注册的 `execute_python` 作为 fallback。注册工具调用会经过 Harness、安全边界和审计，不属于绕过治理；不得在工具之外执行 Python 或规避 Undo/Cook 保护。
+- 对当前选区写入前，先用 `read_selection` 确认明确目标；没有明确目标则不写入。写入后从场景读回实际值；在语句脚本中可用 `result = {"node_path": ..., "verified_value": ...}` 返回 JSON 数据（最多 4096 字符），不要返回 `hou` 对象。`data` 只随第一页返回，翻页只读缓存的文本输出，不重跑脚本。
 - 不确定节点类型、参数名、端口或菜单值时，先用 `get_node_card`、`get_parameter_schema`、`search_houdini_help` 等只读工具查证。
 - SOP 建模、散布、属性处理、拓扑、UV、体积处理默认优先使用 SOP 节点链，而不是用 wrangle 或 Python 直接造几何。
 

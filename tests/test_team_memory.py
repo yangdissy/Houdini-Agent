@@ -2,8 +2,11 @@
 """Team memory sharing: export eligibility, opt-out toggle, and rebuild/dedup tests."""
 
 import json
+import multiprocessing
 import sqlite3
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -59,6 +62,33 @@ def _vec(*values):
     arr = np.array(list(values) + [0.0] * max(0, 4 - len(values)), dtype=np.float32)
     norm = np.linalg.norm(arr)
     return arr / norm if norm > 0 else arr
+
+
+def _pause_old_publication(root, operation, ready, release):
+    import houdini_agent.utils.team_memory_store as team
+
+    def pause():
+        ready.set()
+        if not release.wait(20):
+            raise TimeoutError("Old publication was not released")
+
+    with mock.patch("shared.user_paths.get_repo_root", return_value=root), mock.patch.object(team, "get_repo_root", return_value=root):
+        if operation == "export":
+            def payload(store):
+                pause()
+                return {"semantic": [], "procedural": []}
+
+            with mock.patch("houdini_agent.utils.team_memory_export.build_team_export_payload", payload):
+                export_team_memory("alice", None)
+        else:
+            dedup = team._dedup_semantic
+
+            def paused_dedup(items):
+                pause()
+                return dedup(items)
+
+            with mock.patch.object(team, "_dedup_semantic", paused_dedup):
+                rebuild_team_memory(FakeEmbedder(), Path(root) / "live.db")
 
 
 class BuildTeamExportPayloadTest(unittest.TestCase):
@@ -155,6 +185,46 @@ class TeamMemoryEligibilityTest(unittest.TestCase):
 
 
 class ExportTeamMemoryToggleTest(unittest.TestCase):
+    def test_configured_byte_limit_applies_to_publish_and_rebuild_reader(self):
+        from houdini_agent.utils import memory_quality
+
+        with TemporaryDirectory() as root:
+            policy = memory_quality.load_quality_policy()
+            policy.pop("team_export_max_bytes", None)
+            policy_path = Path(root) / "policy.json"
+            policy_path.write_text(json.dumps(policy), encoding="utf-8")
+            store = mock.Mock(embedder=FakeEmbedder())
+            store.get_all_semantic.return_value = []
+            store.get_all_procedural.return_value = []
+            with mock.patch.object(memory_quality, "_POLICY_PATH", policy_path), mock.patch("shared.user_paths.get_repo_root", return_value=root), mock.patch("houdini_agent.utils.team_memory_export.time.time", return_value=123.0):
+                path = export_team_memory("alice", store)
+                previous = path.read_bytes()
+                store.get_all_semantic.return_value = [SemanticRecord(rule="检查节点类型", embedding=_vec(1, 0, 0, 0))]
+                export_team_memory("alice", store)
+                larger = path.read_bytes()
+                path.write_bytes(previous)
+                policy["team_export_max_bytes"] = len(larger) - 1
+                policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "not published"):
+                    export_team_memory("alice", store)
+                self.assertEqual(path.read_bytes(), previous)
+                self.assertTrue(parse_team_export_file(path, "alice").valid_document)
+                candidate = Path(root) / "candidate.json"
+                candidate.write_bytes(larger)
+                self.assertEqual(parse_team_export_file(candidate, "alice").diagnostics[0].reason, "file_too_large")
+
+                policy["team_export_max_bytes"] = len(larger)
+                policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                export_team_memory("alice", store)
+                self.assertEqual(path.read_bytes(), larger)
+                self.assertEqual(parse_team_export_file(path, "alice").semantic[0]["rule"], "检查节点类型")
+                for invalid in (True, 0, -1, 1.5, "unlimited"):
+                    policy["team_export_max_bytes"] = invalid
+                    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "positive integer"):
+                        export_team_memory("alice", store)
+                    self.assertEqual(path.read_bytes(), larger)
+
     def test_export_skipped_when_disabled_and_written_when_enabled(self):
         with TemporaryDirectory() as repo_root, TemporaryDirectory() as store_dir:
             store = MemoryStore(db_path=Path(store_dir) / "agent_memory.db")
@@ -263,6 +333,56 @@ class RebuildTeamMemoryTest(unittest.TestCase):
             "embedding_format_version": 1,
         })
         return result
+
+    def test_withdraw_orders_inflight_publications_across_processes(self):
+        import houdini_agent.utils.team_memory_store as team
+        import houdini_agent.utils.team_memory_settings as settings
+        from houdini_agent.utils.team_memory_lock import publication_lock
+
+        context = multiprocessing.get_context("spawn")
+        for operation in ("export", "rebuild"):
+            with self.subTest(operation=operation), TemporaryDirectory() as root:
+                path = Path(root) / "live.db"
+                users = Path(root) / "cache" / "users"
+                entry = self._with_provenance({"rule": "Check geometry before cooking", "category": "debug",
+                                               "abstraction_level": 2, "confidence": 0.8, "embedding_backend": "fallback",
+                                               "embedding": [1, 0, 0, 0]})
+                for username in ("alice", "bob"):
+                    self._write_export(users, username, self._v1_payload(username, [entry]))
+                ready, release = context.Event(), context.Event()
+                worker = context.Process(target=_pause_old_publication, args=(root, operation, ready, release))
+                worker.start()
+                try:
+                    self.assertTrue(ready.wait(20))
+                    attempting = threading.Event()
+
+                    def observed_lock(target):
+                        attempting.set()
+                        return publication_lock(target)
+
+                    owner = settings if operation == "export" else team
+                    with mock.patch("shared.user_paths.get_repo_root", return_value=root), mock.patch.object(team, "get_repo_root", return_value=root), mock.patch.object(team, "_TEAM_DB_PATH", path), mock.patch.object(team, "get_embedder", return_value=FakeEmbedder()), mock.patch.object(owner, "publication_lock", observed_lock), ThreadPoolExecutor(1) as executor:
+                        withdrawal = executor.submit(withdraw_team_memory, "alice")
+                        try:
+                            self.assertTrue(attempting.wait(5))
+                            with self.assertRaises(FutureTimeoutError):
+                                withdrawal.result(timeout=0.2)
+                        finally:
+                            release.set()
+                        withdrawal.result(timeout=15)
+                finally:
+                    release.set()
+                    worker.join(20)
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+                self.assertEqual(worker.exitcode, 0)
+                self.assertFalse((users / "alice" / "memory" / "team_export.json").exists())
+                reader = TeamMemoryStore(path, FakeEmbedder(), read_only=True)
+                try:
+                    self.assertEqual([record.source_users for record, _ in reader.search_semantic("query")], [["bob"]])
+                finally:
+                    reader.close()
 
     def test_rebuild_dedupes_similar_entries_and_unions_contributors(self):
         class DedupEmbedder(FakeEmbedder):
@@ -447,6 +567,45 @@ class RebuildTeamMemoryTest(unittest.TestCase):
                 self.assertEqual(mismatched.search_semantic("query"), [])
                 self.assertNotIn("query", changed.encoded_texts)
                 mismatched.close()
+
+                reader = TeamMemoryStore(path, changed, read_only=True)
+                try:
+                    self.assertEqual(reader.search_procedural("first query"), [])
+                    self.assertEqual(reader.search_semantic("second query"), [])
+                    self.assertFalse(changed.encoded_texts)
+                    self.assertIsNotNone(reader.embedding_diagnostic)
+                finally:
+                    reader.close()
+            reader = TeamMemoryStore(path, original, read_only=True)
+            try:
+                self.assertEqual(reader.search_semantic("query")[0][0].rule, "kept text")
+            finally:
+                reader.close()
+
+    def test_legacy_runtime_snapshot_abstains_without_creating_metadata(self):
+        import houdini_agent.utils.team_memory_store as team
+        with TemporaryDirectory() as root:
+            shared = Path(root) / "shared.db"
+            local = Path(root) / "local.db"
+            embedder = FakeEmbedder()
+            writer = TeamMemoryStore(shared, embedder, force_delete=True)
+            writer.replace_all([team.TeamSemanticRecord(rule="saved", embedding=embedder.encode("saved"))], [])
+            writer.close()
+            conn = sqlite3.connect(str(shared))
+            try:
+                conn.execute("DROP TABLE embedding_metadata")
+                conn.commit()
+            finally:
+                conn.close()
+            with mock.patch.object(team, "_TEAM_DB_PATH", shared), mock.patch.object(team, "_user_team_db_path", return_value=local), mock.patch.object(team, "_team_store_instance", None), mock.patch.object(team, "get_embedder", return_value=embedder):
+                reader = team.get_team_memory_store("alice")
+                try:
+                    self.assertEqual(reader.search_semantic("query"), [])
+                    self.assertIn("legacy", reader.embedding_diagnostic)
+                    self.assertNotIn("query", embedder.encoded_texts)
+                finally:
+                    reader.close()
+                self.assertEqual(shared.read_bytes(), local.read_bytes())
 
     def test_rebuild_reembeds_final_text_and_replace_failure_preserves_live_db(self):
         with TemporaryDirectory() as export_dir, TemporaryDirectory() as db_dir:

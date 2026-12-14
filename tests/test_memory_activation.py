@@ -36,15 +36,6 @@ class MemoryActivationSelectorTest(unittest.TestCase):
         from houdini_agent.ui.cursor_chat_widgets import AIResponse
         self.assertEqual(AIResponse._clean_content("Done\n[mem-used: M1]"), "Done")
 
-    def test_request_retention_uses_available_content_extractor(self):
-        from tests.test_import_smoke import _install_qt_stubs, _install_thirdparty_stubs
-        _install_thirdparty_stubs()
-        _install_qt_stubs()
-        from houdini_agent.core.send_orchestrator_mixin import message_content_text
-        block = "[Long-Term Memory]\n[M1] Validate before cooking"
-        self.assertIn(block, message_content_text([{"type": "text", "text": block}]))
-        self.assertNotIn(block, message_content_text("[M1] old history reference"))
-
     def test_prefers_high_confidence_priority_adjusted_score(self):
         selector = MemoryActivationSelector(max_chars=500)
 
@@ -77,6 +68,14 @@ class MemoryActivationSelectorTest(unittest.TestCase):
 
         self.assertEqual(len(selected), 1)
 
+    def test_trial_cannot_displace_or_repeat_regular_memory(self):
+        regular = MemoryActivationCandidate("semantic", "[L2 Rule] Inspect the cache frame range", score=0.4)
+        trial = MemoryActivationCandidate("semantic", "[L2 Trial: unverified] Inspect geometry topology", score=0.9, trial=True)
+        selector = MemoryActivationSelector(max_chars=len(regular.text) + 1)
+        self.assertEqual(selector.select([trial, regular]), [regular])
+        trial.text = "[L2 Trial: unverified] Inspect the cache frame range"
+        self.assertEqual(MemoryActivationSelector().select([trial, regular]), [regular])
+
     def test_respects_prompt_budget_without_dropping_first_candidate(self):
         selector = MemoryActivationSelector(max_chars=45)
 
@@ -93,6 +92,9 @@ class FakeEmbedder:
 
 
 class FakeMemoryStore:
+    def personal_trial_candidates(self, query):
+        return []
+
     def __init__(self):
         self.embedder = FakeEmbedder()
         self.semantic_activations = []

@@ -21,9 +21,13 @@ def load_quality_policy() -> dict[str, Any]:
     policy.setdefault("negative_citation_decay", 0.9)
     policy.setdefault("fallback_auto_activation_min_score", 0.35)
     policy.setdefault("generic_patterns", [])
+    policy.setdefault("personal_trial_recall_enabled", True)
+    policy.setdefault("personal_trial_min_score", 0.55)
+    if type(policy["personal_trial_recall_enabled"]) is not bool:
+        raise ValueError("Invalid memory policy: personal_trial_recall_enabled")
     for key in (
         "trial_confidence_cap", "unused_decay", "negative_citation_decay",
-        "confidence_increment", "fallback_auto_activation_min_score",
+        "confidence_increment", "fallback_auto_activation_min_score", "personal_trial_min_score",
     ):
         value = policy[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
@@ -73,15 +77,29 @@ def summarize_quality(memory_dir: Path, days: int = 30) -> dict[str, Any]:
                         decision = event["decision"]
                         writes[decision] = writes.get(decision, 0) + 1
                         continue
+                    status = event["status"]
+                    memories = event["memories"]
+                    if status not in ("known", "unknown") or not isinstance(memories, list):
+                        raise ValueError("Invalid recall event")
+                    entries = []
+                    for item in memories:
+                        if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
+                            raise ValueError("Invalid recall memory kind")
+                        kind = item["kind"]
+                        layer = item.get("layer")
+                        cited = item["cited"] if status == "known" else False
+                        if not isinstance(cited, bool) or (layer is not None and type(layer) is not int):
+                            raise ValueError("Invalid recall memory fields")
+                        entries.append((kind, f"L{layer}" if layer is not None else kind + ":unlayered", cited))
                     total += 1
-                    unknown += event["status"] == "unknown"
-                    for item in event["memories"]:
-                        for group in ("all", item["kind"], f"L{item['layer']}" if item.get("layer") is not None else item["kind"] + ":unlayered"):
+                    unknown += status == "unknown"
+                    for kind, layer_group, cited in entries:
+                        for group in ("all", kind, layer_group):
                             counts = groups.setdefault(group, {"injected": 0, "known": 0, "cited": 0})
                             counts["injected"] += 1
-                            if event["status"] == "known":
+                            if status == "known":
                                 counts["known"] += 1
-                                counts["cited"] += bool(item["cited"])
+                                counts["cited"] += cited
                 except (ValueError, KeyError, TypeError):
                     invalid += 1
     for counts in groups.values():

@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from houdini_agent.core.memory_mixin import MemoryMixin
-from houdini_agent.utils.reflection import LIGHT_SLEEP_INTERVAL
 from houdini_agent.utils.memory_store import MemoryStore
 from houdini_agent.utils.reflection import DEEP_REFLECT_INTERVAL, ReflectionModule
 from tests.test_team_memory import FakeEmbedder
@@ -34,7 +33,6 @@ class SleepMaintenanceTest(unittest.TestCase):
     def setUp(self):
         self.panel = MemoryMixin()
         self.panel._sleep_lock = threading.Lock()
-        self.panel._sleep_msg_counter = LIGHT_SLEEP_INTERVAL - 1
         self.panel._memory_initialized = True
         self.panel._reflection_module = Mock()
         self.panel._reflection_module.light_sleep.return_value = {"success": True}
@@ -45,14 +43,13 @@ class SleepMaintenanceTest(unittest.TestCase):
         self.panel._memory_store = Mock()
         self.history = [{"role": "user", "content": "before compression"}]
 
-    def maintain(self, deep, count_turn=False):
+    def maintain(self, deep):
         self.panel._maintain_sleep_memory(self.history, "session", "model", "provider",
-                                          deep=deep, count_turn=count_turn)
+                                          deep=deep)
 
     @patch("houdini_agent.utils.team_memory_export.maybe_export_team_memory")
-    def test_compressing_periodic_turn_only_runs_deep(self, export):
-        self.maintain(deep=True, count_turn=True)
-        self.assertEqual(self.panel._sleep_msg_counter, LIGHT_SLEEP_INTERVAL)
+    def test_deep_maintenance_does_not_start_light_worker(self, export):
+        self.maintain(deep=True)
         self.panel._reflection_module.light_sleep.assert_not_called()
         self.panel._reflection_module.deep_sleep.assert_called_once()
         export.assert_called_once_with("member", self.panel._memory_store)
@@ -60,7 +57,7 @@ class SleepMaintenanceTest(unittest.TestCase):
     @patch("houdini_agent.utils.team_memory_export.maybe_export_team_memory")
     def test_reserved_light_sleep_finishes_before_deep(self, export):
         with patch("houdini_agent.core.memory_mixin.threading.Thread") as worker:
-            self.maintain(deep=False, count_turn=True)
+            self.maintain(deep=False)
             worker.return_value.start.assert_called_once()
             self.assertTrue(self.panel._sleep_lock.locked())
             run_light = worker.call_args.kwargs["target"]

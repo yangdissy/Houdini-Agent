@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict
 
 from shared.user_paths import UserPaths, normalize_username
+from .team_memory_lock import publication_lock
 
 _DEFAULT_SETTINGS: Dict = {"enabled": True, "notice_shown": False}
 
@@ -86,6 +87,11 @@ def is_team_export_enabled(username: str) -> bool:
 
 
 def set_team_export_enabled(username: str, enabled: bool) -> None:
+    with publication_lock(_settings_path(username)):
+        _set_team_export_enabled(username, enabled)
+
+
+def _set_team_export_enabled(username: str, enabled: bool) -> None:
     settings = load_team_export_settings(username)
     settings["enabled"] = bool(enabled)
     _save_team_export_settings(username, settings)
@@ -94,13 +100,15 @@ def set_team_export_enabled(username: str, enabled: bool) -> None:
 def withdraw_team_memory(username: str) -> None:
     """停止后续导出，删除当前贡献，并全量重建团队记忆库。"""
     uname = normalize_username(username)
-    set_team_export_enabled(uname, False)
-    export_path = UserPaths(uname).memory_dir() / "team_export.json"
-    if export_path.exists():
-        export_path.unlink()
-
     from .team_memory_store import rebuild_team_memory
-    rebuild_team_memory()
+    with publication_lock(_settings_path(uname)):
+        _set_team_export_enabled(uname, False)
+        export_path = UserPaths(uname).memory_dir() / "team_export.json"
+        try:
+            export_path.unlink()
+        except FileNotFoundError:
+            pass
+        rebuild_team_memory()
 
 
 def has_shown_team_export_notice(username: str) -> bool:
@@ -108,7 +116,8 @@ def has_shown_team_export_notice(username: str) -> bool:
 
 
 def mark_team_export_notice_shown(username: str) -> None:
-    settings = load_team_export_settings(username)
-    if not settings.get("notice_shown"):
-        settings["notice_shown"] = True
-        _save_team_export_settings(username, settings)
+    with publication_lock(_settings_path(username)):
+        settings = load_team_export_settings(username)
+        if not settings.get("notice_shown"):
+            settings["notice_shown"] = True
+            _save_team_export_settings(username, settings)

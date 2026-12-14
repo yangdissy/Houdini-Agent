@@ -136,6 +136,9 @@ if not HAS_SKILLS:
 # 抑制 Houdini Qt 主窗口在批量节点操作期间的逐次重绘，
 # 退出时一次性恢复并合并刷新。降低 QHeaderView/QLayout 在高频
 # OPchange 通知下的悬空指针 race（Houdini 20.5 已知偶发 SIGSEGV）。
+_VOLUME_COOK_BLOCK_REASON = "Target may contain uncooked Volume/VDB geometry; scoped cook was skipped for safety."
+
+
 def _display_node_has_volume(display_node) -> bool:
     """判断 display 节点几何是否含 Volume/VDB primitive（用于跳过强制 cook）。
 
@@ -2000,10 +2003,13 @@ class HoudiniMCP:
             try:
                 if hasattr(node, "needsToCook") and node.needsToCook():
                     cook_state = "dirty"
+                    if _display_node_has_volume(node):
+                        return False, {"error": _VOLUME_COOK_BLOCK_REASON, "validation_blocked": True,
+                                       "block_reason": _VOLUME_COOK_BLOCK_REASON}
                     node.cook(force=True)
                 cook_state = "cooked"
-            except Exception:
-                cook_state = "error"
+            except Exception as exc:
+                return False, {"error": f"无法确认目标 {node_path} 的 cook 状态: {exc}"}
 
             try:
                 geo = node.geometry()
@@ -4981,7 +4987,9 @@ class HoudiniMCP:
         finally:
             sys.settrace(old_trace)
 
-    def execute_python(self, code: str, timeout: int = 30) -> Tuple[bool, Dict[str, Any]]:
+    def execute_python(
+        self, code: str, timeout: int = 30, *, inputs: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, Dict[str, Any]]:
         """在 Houdini Python 环境中执行代码
         
         类似 Cursor 的终端功能，可以执行任意 Python 代码。
@@ -4989,6 +4997,7 @@ class HoudiniMCP:
         Args:
             code: 要执行的 Python 代码
             timeout: 超时时间（秒）
+            inputs: 脚本通过 inputs 读取的 JSON 参数
         
         Returns:
             (success, result) 其中 result 包含:
@@ -4996,7 +5005,8 @@ class HoudiniMCP:
                 "output": str,      # 输出内容
                 "return_value": Any, # 最后一个表达式的返回值
                 "error": str,       # 错误信息（如果有）
-                "execution_time": float  # 执行时间（秒）
+                "execution_time": float,  # 执行时间（秒）
+                "execution_stage": str  # not_started / execution / result / completed
             }
         
         安全注意：
@@ -5010,10 +5020,10 @@ class HoudiniMCP:
         但能在 C 调用返回后的下一行 Python 代码处中断。
         """
         if hou is None:
-            return False, {"error": "未检测到 Houdini API"}
+            return False, {"error": "未检测到 Houdini API", "execution_stage": "not_started"}
         
         if not code or not code.strip():
-            return False, {"error": "代码为空"}
+            return False, {"error": "代码为空", "execution_stage": "not_started"}
         
         import io
         import traceback
@@ -5030,7 +5040,8 @@ class HoudiniMCP:
             "output": "",
             "return_value": None,
             "error": "",
-            "execution_time": 0.0
+            "execution_time": 0.0,
+            "execution_stage": "not_started",
         }
         
         try:
@@ -5041,25 +5052,39 @@ class HoudiniMCP:
             exec_globals = {
                 'hou': hou,
                 '__builtins__': __builtins__,
+                'inputs': inputs if inputs is not None else {},
             }
             exec_locals = exec_globals
             
             # ★ 安装超时/停止监控，再执行代码
             with self._timeout_guard(timeout):
-                # 尝试作为表达式求值（返回最后一个值）
+                # 只在编译表达式失败时切换到 exec，避免运行时 SyntaxError 导致重跑。
                 try:
-                    # 先尝试 eval（单个表达式）
-                    return_value = eval(code.strip(), exec_globals, exec_locals)
-                    result["return_value"] = self._safe_repr(return_value)
+                    expression = compile(code.strip(), "<string>", "eval")
                 except SyntaxError:
-                    # 不是单个表达式，用 exec 执行
-                    exec(code, exec_globals, exec_locals)
-                    
-                    # 尝试获取最后一个赋值的值
-                    if exec_locals:
+                    expression = None
+                if expression is None:
+                    script = compile(code, "<string>", "exec")
+                    result["execution_stage"] = "execution"
+                    exec(script, exec_globals, exec_locals)
+                    result["execution_stage"] = "result"
+                    if "result" in exec_locals:
+                        try:
+                            payload = json.dumps(exec_locals["result"], ensure_ascii=False, allow_nan=False)
+                        except (TypeError, ValueError, RecursionError) as exc:
+                            raise ValueError("result 必须是有效的 JSON 数据；脚本已执行，请先检查场景，勿直接重跑。") from exc
+                        if len(payload) > 4096:
+                            raise ValueError("result 超过 4096 字符；脚本已执行，请先检查场景，勿直接重跑。")
+                        result["data"] = json.loads(payload)
+                    elif exec_locals:
                         last_var = list(exec_locals.keys())[-1]
-                        if not last_var.startswith('_'):
+                        if last_var != "inputs" and not last_var.startswith('_'):
                             result["return_value"] = self._safe_repr(exec_locals[last_var])
+                else:
+                    result["execution_stage"] = "execution"
+                    return_value = eval(expression, exec_globals, exec_locals)
+                    result["execution_stage"] = "result"
+                    result["return_value"] = self._safe_repr(return_value)
             
             result["output"] = captured_output.getvalue()
             
@@ -5069,6 +5094,7 @@ class HoudiniMCP:
                 result["output"] += f"\n[stderr]\n{stderr_content}"
             
             result["execution_time"] = time.time() - start_time
+            result["execution_stage"] = "completed"
             return True, result
         
         except HoudiniMCP._ExecInterrupt as e:
@@ -6137,7 +6163,9 @@ class HoudiniMCP:
                     "read_succeeded": True,
                 },
             }
-        return {"success": False, "error": str(data.get("error", "获取几何摘要失败"))}
+        return {**data, "success": False, "health": "unknown", "freshness": {
+            "status": "unknown", "target": node_path, "read_succeeded": False,
+        }}
 
     def _tool_get_geometry_elements(self, args: Dict[str, Any], element_type: str) -> Dict[str, Any]:
         attributes = args.get("attributes")
@@ -6420,26 +6448,41 @@ class HoudiniMCP:
 
     def _tool_execute_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
         code = args.get("code", "")
-        if not code:
-            return {"success": False, "error": "缺少 code 参数"}
-        page = int(args.get("page", 1))
+        page = args.get("page", 1)
+        timeout = args.get("timeout", 30)
+        inputs = args.get("inputs", {})
+        rejected = {"success": False, "execution_stage": "not_started"}
+        if not isinstance(code, str) or not code.strip():
+            return {**rejected, "error": "code 必须是非空字符串"}
+        if type(page) is not int or page < 1:
+            return {**rejected, "error": "page 必须是正整数"}
+        if type(timeout) is not int or not 1 <= timeout <= 120:
+            return {**rejected, "error": "timeout 必须是 1 到 120 秒之间的整数"}
+        if not isinstance(inputs, dict):
+            return {**rejected, "error": "inputs 必须是 JSON 对象"}
+        try:
+            inputs_json = json.dumps(inputs, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return {**rejected, "error": "inputs 必须是有效的 JSON 对象"}
+        if len(inputs_json) > 4096:
+            return {**rejected, "error": "inputs 不得超过 4096 字符"}
 
-        # 分页快速路径（只对成功的输出缓存）
-        # 用 code 的 hash 作为缓存键，避免 key 过长
         import hashlib
-        code_hash = hashlib.md5(code.encode()).hexdigest()[:12]
-        cache_key = f"execute_python:{code_hash}"
-        if page > 1 and cache_key in self._tool_page_cache:
-            hint = f'execute_python(code="...同上...", page={page})'
+        call_hash = hashlib.sha256(f"{timeout}\n{inputs_json}\n{code}".encode("utf-8", errors="surrogatepass")).hexdigest()
+        cache_key = f"execute_python:{call_hash}"
+        hint = f'execute_python(code="...同上...", inputs=原输入, timeout=原超时, page={page})'
+        if page > 1:
+            if cache_key not in self._tool_page_cache:
+                return {**rejected, "error": "分页结果不存在或已过期；未重新执行脚本。"}
             return {"success": True, "result": self._paginate_tool_result(
                 self._tool_page_cache[cache_key], cache_key, hint, page)}
 
         # 安全检查：检测危险操作
         security_msg = self._check_code_security(code)
         if security_msg:
-            return {"success": False, "error": security_msg}
-        timeout = int(args.get("timeout", 30))
-        ok, result = self.execute_python(code, timeout=timeout)
+            return {**rejected, "error": security_msg}
+        ok, result = self.execute_python(code, timeout=timeout, inputs=json.loads(inputs_json))
+        execution_stage = result["execution_stage"]
         if ok:
             output_parts = []
             if result.get("output"):
@@ -6449,9 +6492,11 @@ class HoudiniMCP:
             output_parts.append(f"执行时间: {result['execution_time']:.3f}s")
             full_text = "\n".join(output_parts)
 
-            hint = f'execute_python(code="...同上...", page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                full_text, cache_key, hint, page)}
+            payload = {"success": True, "execution_stage": execution_stage,
+                       "result": self._paginate_tool_result(full_text, cache_key, hint, page)}
+            if "data" in result:
+                payload["data"] = result["data"]
+            return payload
         # 失败：包含部分输出（如果有）+ 完整错误 + 执行时间
         error_parts = []
         partial_output = result.get("output", "")
@@ -6459,7 +6504,13 @@ class HoudiniMCP:
             error_parts.append(f"[部分输出]\n{partial_output}")
         error_parts.append(result.get("error", "执行失败"))
         error_parts.append(f"执行时间: {result.get('execution_time', 0):.3f}s")
-        return {"success": False, "error": "\n".join(error_parts), "result": partial_output}
+        payload = {"success": False, "execution_stage": execution_stage, "result": partial_output}
+        if execution_stage != "not_started":
+            error_parts.append("脚本已开始执行，场景可能已修改。请先用只读工具检查场景，不要直接重跑。")
+            payload["replay_safe"] = False
+            payload["recommended_next_action"] = "collect_evidence"
+        payload["error"] = "\n".join(error_parts)
+        return payload
 
     def _tool_inspect_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
         code = str(args.get("code") or "")
@@ -6499,6 +6550,9 @@ class HoudiniMCP:
             if error:
                 return ScopedValidationOperationResult(success=False, error=error)
             assert node is not None
+            if _display_node_has_volume(node):
+                return ScopedValidationOperationResult(success=False, validation_blocked=True,
+                                                       block_reason=_VOLUME_COOK_BLOCK_REASON, error=_VOLUME_COOK_BLOCK_REASON)
             try:
                 node.cook(force=True)
             except Exception as exc:
@@ -7217,7 +7271,7 @@ class HoudiniMCP:
 
             def validate_target():
                 if _display_node_has_volume(target):
-                    reason = "Target may contain uncooked Volume/VDB geometry; scoped cook was skipped for safety."
+                    reason = _VOLUME_COOK_BLOCK_REASON
                     return ScopedValidationOperationResult(
                         success=False, validation_blocked=True,
                         block_reason=reason, error=reason,
