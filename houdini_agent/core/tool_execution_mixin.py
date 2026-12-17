@@ -158,6 +158,8 @@ class ToolExecutionMixin:
         使用 agent 锚定的 todo_list / chat_layout，防止切换会话后
         写入错误的窗口。
         """
+        if getattr(self, '_discard_run_output', False) is True:
+            return
         try:
             # 优先使用 agent 锚定的目标（会话 A 运行时不受会话 B 影响）
             todo = self._agent_todo_list or self.todo_list

@@ -144,6 +144,34 @@ class InputToolbarStateTest(unittest.TestCase):
         ])
         self.assertEqual(starts, [{"user_message": "build a sphere"}])
 
+    def test_visual_review_menu_writes_only_its_user_and_reports_save_failure(self):
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from shared.user_paths import UserPaths
+        from houdini_agent.utils.visual_review_settings import is_auto_visual_review_enabled
+
+        with TemporaryDirectory() as root, mock.patch('shared.user_paths.get_repo_root', return_value=root):
+            alice, bob = UserPaths('Alice'), UserPaths('Bob')
+            for user in (alice, bob):
+                user.user_root.mkdir(parents=True)
+            tab = self._tab()
+            tab._user_paths = alice
+            menu = mock.Mock()
+            action = menu.addAction.return_value
+            tab._add_auto_visual_review_action(menu)
+            action.setChecked.assert_called_once_with(True)
+            save = action.triggered.connect.call_args.args[0]
+            tab._user_paths = bob
+            save(False)
+            self.assertIs(is_auto_visual_review_enabled(alice), False)
+            self.assertIs(is_auto_visual_review_enabled(bob), True)
+            with mock.patch('houdini_agent.ui.header.set_auto_visual_review_enabled', side_effect=PermissionError), mock.patch(
+                'houdini_agent.ui.header.QtWidgets.QMessageBox.warning'
+            ) as warning:
+                save(True)
+                warning.assert_called_once()
+                action.setChecked.assert_called_with(False)
+
     def test_context_menu_scope_and_export_location(self):
         root = Path(__file__).resolve().parents[1]
         input_area = (root / "houdini_agent/ui/input_area.py").read_text(encoding="utf-8")

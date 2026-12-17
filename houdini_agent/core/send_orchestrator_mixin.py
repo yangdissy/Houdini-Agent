@@ -1,20 +1,24 @@
 # -*- coding: utf-8 -*-
 """Send/run orchestration for AITab: _on_send, tool selection, and _run_agent."""
 
+import logging
 import threading
 import traceback
 
 from typing import List
 
 from houdini_agent.qt_compat import QtWidgets
+from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
+from houdini_agent.core.runtime_state_mixin import run_admission_closed
+from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
-from houdini_agent.core.harness_engine import HarnessRuntimeState
 from houdini_agent.utils.ai_client import (
     AIClient,
     DEFAULT_AGENT_MAX_ITERATIONS,
     DEFAULT_AGENT_MAX_TOOL_CALLS,
 )
 from houdini_agent.utils.ultra_optimizer import UltraOptimizer
+from houdini_agent.utils.visual_review_settings import is_auto_visual_review_enabled
 from houdini_agent.utils.token_optimizer import DynamicContextSection
 from houdini_agent.core.agent_request_assembly import (
     build_context,
@@ -38,24 +42,6 @@ def _confirmed_plan_tools(base_tools: List[dict]) -> List[dict]:
     return tools
 
 
-def _single_agent_resume_callback():
-    resumed = False
-
-    def _check_incomplete():
-        nonlocal resumed
-        if resumed:
-            return None
-        resumed = True
-        return (
-            "[Execution Check] Re-check the user's original request against the tool results. "
-            "If every requested change is complete and verified, give the final answer now. "
-            "If anything remains, continue immediately by calling the required tools; "
-            "do not only describe the next step."
-        )
-
-    return _check_incomplete
-
-
 class SendOrchestratorMixin:
     def _start_agent_run(
         self,
@@ -70,6 +56,16 @@ class SendOrchestratorMixin:
         """
         # 先记录用户/hip 原始 Update Mode。后续 Cook Guard 临时 Manual
         # 不能被误判为用户持久 Manual。
+        if run_admission_closed(self):
+            return
+        try:
+            SendOrchestratorMixin._prepare_and_start(self, agent_params_overrides, inject_scene, user_message)
+        except Exception as exc:
+            if getattr(self, '_agent_session_id', None) is None:
+                raise
+            self._on_agent_error(str(exc))
+
+    def _prepare_and_start(self, agent_params_overrides, inject_scene, user_message):
         self._capture_pre_agent_update_mode()
         self._remember_memory_calls = 0
 
@@ -100,6 +96,8 @@ class SendOrchestratorMixin:
         }
         if agent_params_overrides:
             agent_params.update(agent_params_overrides)
+        # A plan handoff or retry cannot override the current user's privacy setting.
+        agent_params['auto_visual_review'] = is_auto_visual_review_enabled(getattr(self, '_user_paths', None))
         if agent_params['plan_mode'] and not agent_params.get('execution_context'):
             self._plan_phase = 'planning'
         current_user_message = (
@@ -118,7 +116,7 @@ class SendOrchestratorMixin:
     def _on_send(self):
         text = self.input_edit.toPlainText().strip()
         # 任意 session 有 agent 在跑就阻止发送（AIClient 是共享的，不支持并行）
-        if not text or self._agent_session_id is not None:
+        if not text or run_admission_closed(self):
             return
 
         parsed_command = self._parse_slash_command(text)
@@ -173,6 +171,12 @@ class SendOrchestratorMixin:
             if message.get('role') != 'user':
                 continue
             content = message.get('content', '')
+            # These user-role history entries are host instructions or scene data,
+            # not permission to capture on retry or after a Plan confirmation.
+            if isinstance(content, str) and content.startswith((
+                '[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ',
+            )):
+                continue
             if isinstance(content, list):
                 return ' '.join(
                     part.get('text', '')
@@ -183,7 +187,7 @@ class SendOrchestratorMixin:
         return ''
 
     def _retry_last_request(self):
-        if self._agent_session_id is not None:
+        if run_admission_closed(self):
             return
         history = self._conversation_history
         if history and history[-1].get('role') == 'assistant':
@@ -288,13 +292,11 @@ class SendOrchestratorMixin:
         execution_context = agent_params.get('execution_context') or {}
         confirmed_plan_execution = execution_context.get('type') == 'confirmed_plan'
         confirm_mode = agent_params.get('confirm_mode', True)
-        session_id = self._agent_session_id
-        history = self._agent_history
-        self._harness_state = HarnessRuntimeState(session_id=session_id)
-        if self._append_session_diagnostics_records([{
-            'event_type': 'run_start', 'run_id': self._harness_state.run_id,
-        }], session_id=self._harness_state.session_id) is False:
-            self._harness_state.audit_state['degraded'] = True
+        session = self._run_session
+        session_id = session.session_id
+        history = session.conversation_history
+        run = self._harness_state
+        terminal_events = self._pending_terminal_events
         
         # ★ 保存 agent_params 供反思钩子使用
         self._last_agent_params = agent_params
@@ -302,7 +304,12 @@ class SendOrchestratorMixin:
         # ★ 存储 Think 开关状态，供 ThinkingStreamParser 事件分发 / _on_thinking_chunk 使用
         self._think_enabled = use_think
         run_outcome = 'failed'
+        payload = None
         try:
+            if self._append_session_diagnostics_records([{
+                'event_type': 'run_start', 'run_id': run.run_id,
+            }], session_id=session_id) is False:
+                run.audit_state['degraded'] = True
             # ========================================
             # 🔥 Cache 优化：保持消息前缀稳定
             # ========================================
@@ -371,6 +378,26 @@ class SendOrchestratorMixin:
             if manual_directive:
                 sys_prompt = sys_prompt + "\n\n" + manual_directive
             
+            execution_mode = 'plan_executing' if confirmed_plan_execution else (
+                'plan_planning' if plan_mode else ('agent' if use_agent else 'ask')
+            )
+            auto_visual_review = agent_params.get('auto_visual_review') is True
+            user_last_msg = str(agent_params.get('user_message') or '')
+            capture_permission = capture_permission_for_request(auto_visual_review, user_last_msg, execution_mode)
+            if not capture_permission.allowed_tools:
+                capture_rule = 'Do not capture any images this turn, including via other tools.'
+            else:
+                allowed = ', '.join(sorted(capture_permission.allowed_tools))
+                capture_rule = (f'Permitted capture tools this turn: {allowed}. '
+                                'Do not capture other panels or use other tools for capture. ')
+                if capture_permission.auto_gate:
+                    capture_rule += 'Let the host schedule review at completion; do not capture each intermediate step.'
+                else:
+                    capture_rule += 'Only take the screenshot explicitly requested this turn.'
+            setting = 'on' if auto_visual_review else 'off'
+            gate = 'on' if capture_permission.auto_gate else 'off'
+            sys_prompt += (f'\n\n[Run settings] Mode: {execution_mode}. Personal automatic visual review setting: {setting}. '
+                           f'Automatic visual review this turn: {gate}. {capture_rule}')
             prefix_messages = [{'role': 'system', 'content': sys_prompt}]
             
             # ================================================================
@@ -396,7 +423,6 @@ class SendOrchestratorMixin:
             dynamic_sections = []
             
             # 3. 自动 RAG 注入（从用户最新消息中提取关键词，检索相关文档）
-            user_last_msg = str(agent_params.get('user_message') or '')
             self._current_user_message = user_last_msg
             if user_last_msg:
                 rag_context = self._auto_rag_retrieve(
@@ -422,6 +448,7 @@ class SendOrchestratorMixin:
                     ))
             
             # 5. ★ Plan 上下文注入（仅在 Plan 执行阶段 + 当前 session 匹配时）
+            plan_ctx = ''
             if confirmed_plan_execution:
                 try:
                     plan_ctx = self._get_plan_manager().get_plan_for_context(session_id)
@@ -447,17 +474,14 @@ class SendOrchestratorMixin:
                 history_messages=history_to_send,
                 dynamic_sections=dynamic_sections,
             )
-            if self._agent_context_summary:
+            if session.context_summary:
                 context_assembly.summary_message = {
                     'role': 'system',
-                    'content': self._agent_context_summary,
+                    'content': session.context_summary,
                 }
             
             # 工具必须先选定，messages 与实际 tools 才能共同参与预算。
             from ..utils.tool_registry import get_tool_registry
-            execution_mode = 'plan_executing' if confirmed_plan_execution else (
-                'plan_planning' if plan_mode else ('agent' if use_agent else 'ask')
-            )
             tools = self._select_agent_tools_for_message(user_last_msg, use_web=use_web, mode=execution_mode)
 
             def record_exposure(record):
@@ -468,7 +492,7 @@ class SendOrchestratorMixin:
             self._tool_exposure = ToolExposureState(
                 get_tool_registry(), tools, mode=execution_mode, use_web=use_web,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
-                record_event=record_exposure,
+                record_event=record_exposure, capture_permission=capture_permission,
             )
             tools = self._tool_exposure.snapshot()
             is_reasoning_model = AIClient.is_reasoning_model(model)
@@ -517,8 +541,6 @@ class SendOrchestratorMixin:
                     "Context cannot fit the provider budget without truncating message text or breaking a tool chain "
                     f"({request.budget_result.final_tokens}/{request.budget_result.target_tokens} tokens)."
                 )
-            messages = request.messages
-            tools = request.tools
             
             # ★ Plan 模式的静默工具集合（不在 UI 中显示的工具）
             _silent = self._SILENT_TOOLS | self._PLAN_SILENT_TOOLS if (plan_mode or confirmed_plan_execution) else self._SILENT_TOOLS
@@ -531,23 +553,8 @@ class SendOrchestratorMixin:
                     self._harness_state.iteration = i
             
             # 准备跨轮真实上下文锚点、活跃 Plan/Todo 保活文本与压缩回调
-            _ctx_anchor = getattr(self, '_ctx_anchor', None)
-            _initial_actual_tokens = (
-                int(_ctx_anchor.get('tokens') or 0)
-                if isinstance(_ctx_anchor, dict) else 0
-            )
-            _state_parts = []
-            if confirmed_plan_execution:
-                try:
-                    _p_ctx = self._get_plan_manager().get_plan_for_context(session_id)
-                    if _p_ctx:
-                        _state_parts.append(_p_ctx)
-                except Exception:
-                    pass
-            _todo_reminder = self._get_context_reminder()
-            if _todo_reminder:
-                _state_parts.append(_todo_reminder)
-            _state_context = "\n\n".join(_state_parts)
+            _initial_actual_tokens = int((session.context_anchor or {}).get('tokens') or 0)
+            _state_context = "\n\n".join(text for text in (plan_ctx, context_reminder) if text)
 
             def _on_compacted(meta):
                 if isinstance(meta, dict):
@@ -555,173 +562,68 @@ class SendOrchestratorMixin:
                     a_tok = int(meta.get('after_tokens') or 0)
                     self._addStatus.emit(f"🗜️ 上下文已自动压缩: ~{b_tok} → ~{a_tok} tokens")
 
-            _compaction_kwargs = {
-                'initial_actual_tokens': _initial_actual_tokens,
-                'state_context': _state_context,
-                'on_compacted': _on_compacted,
-            }
+            def on_tool_call(name, arguments):
+                if name in _silent or ((plan_mode or confirmed_plan_execution) and name == 'create_plan'):
+                    return
+                self._addStatus.emit(f"[tool]{name}")
+                self._showToolStatus.emit(name)
 
-            if plan_mode or confirmed_plan_execution:
-                # ★ Plan 模式：使用 agent loop（规划或执行阶段均走此分支）
-                _limits = self._agent_run_limits() if confirmed_plan_execution else {'max_iterations': 20}
-                
-                # ★ Plan 续接回调：逻辑和状态统一由 PlanMixin._check_plan_resume 管理
-                _plan_resume_callback = None
-                if confirmed_plan_execution:
-                    self._init_plan_resume_state()
-                    _plan_resume_callback = self._check_plan_resume
-                
-                result = self.client.agent_loop_auto(
-                    messages=messages,
-                    model=model,
-                    provider=provider,
-                    **_limits,
-                    max_tokens=None,
-                    enable_thinking=use_think,
-                    supports_vision=supports_vision,
-                    tools_override=tools,
-                    tool_exposure=self._tool_exposure,
-                    context_limit=context_limit,
-                    on_content=lambda c: self._on_content_with_limit(c),
-                    on_thinking=lambda t: self._on_thinking_chunk(t),
-                    on_tool_call=lambda n, a: (
-                        None  # create_plan 已在 on_tool_args_delta 中处理
-                        if n == 'create_plan' else
-                        (self._addStatus.emit(f"[tool]{n}"), self._showToolStatus.emit(n))
-                        if n not in _silent else None
-                    ),
-                    on_tool_result=lambda n, a, r: (
-                        (self._add_tool_result(n, r, a), self._hideToolStatus.emit())
-                        if n not in _silent else None
-                    ),
-                    on_tool_args_delta=lambda name, delta, acc: (
-                        self._toolArgsDelta.emit(session_id, name, delta, acc)
-                    ),
-                    on_iteration_start=_on_iter,
-                    on_plan_incomplete=_plan_resume_callback,
-                    **_compaction_kwargs,
-                )
-            elif use_agent:
-                # ★ Agent 模式：完整 agent loop，可创建/修改/删除节点
-                _agent_loop_kwargs = {}
-                if self.client._supports_function_calling(provider, model):
-                    _agent_loop_kwargs['on_incomplete'] = _single_agent_resume_callback()
-                result = self.client.agent_loop_auto(
-                    messages=messages,
-                    model=model,
-                    provider=provider,
-                    **self._agent_run_limits(),
-                    max_tokens=None,  # 不限制输出长度
-                    enable_thinking=use_think,
-                    supports_vision=supports_vision,
-                    tools_override=tools,
-                    tool_exposure=self._tool_exposure,
-                    context_limit=context_limit,
-                    on_content=lambda c: self._on_content_with_limit(c),
-                    on_thinking=lambda t: self._on_thinking_chunk(t),
-                    on_tool_call=lambda n, a: (
-                        (self._addStatus.emit(f"[tool]{n}"), self._showToolStatus.emit(n))
-                        if n not in self._SILENT_TOOLS else None
-                    ),
-                    on_tool_result=lambda n, a, r: (
-                        (self._add_tool_result(n, r, a), self._hideToolStatus.emit())
-                        if n not in self._SILENT_TOOLS else None
-                    ),
-                    on_tool_args_delta=lambda name, delta, acc: (
-                        self._toolArgsDelta.emit(session_id, name, delta, acc)
-                    ),
-                    on_iteration_start=_on_iter,
-                    **_compaction_kwargs,
-                    **_agent_loop_kwargs,
-                )
-            elif tools:
-                # ★ Ask 模式：仍用 agent loop 但只提供只读工具
-                result = self.client.agent_loop_auto(
-                    messages=messages,
-                    model=model,
-                    provider=provider,
-                    max_iterations=15,  # Ask 模式限制迭代（主要是查询）
-                    max_tokens=None,
-                    enable_thinking=use_think,
-                    supports_vision=supports_vision,
-                    tools_override=tools,  # ★ 只传入只读工具
-                    tool_exposure=self._tool_exposure,
-                    context_limit=context_limit,
-                    on_content=lambda c: self._on_content_with_limit(c),
-                    on_thinking=lambda t: self._on_thinking_chunk(t),
-                    on_tool_call=lambda n, a: (
-                        (self._addStatus.emit(f"[tool]{n}"), self._showToolStatus.emit(n))
-                        if n not in self._SILENT_TOOLS else None
-                    ),
-                    on_tool_result=lambda n, a, r: (
-                        (self._add_tool_result(n, r, a), self._hideToolStatus.emit())
-                        if n not in self._SILENT_TOOLS else None
-                    ),
-                    on_iteration_start=_on_iter,
-                    **_compaction_kwargs,
-                )
-            else:
-                # 无工具的纯对话模式（fallback）
-                self._showGenerating.emit()  # ★ 显示 "Generating..." 等待首字
-                result = {'ok': True, 'content': '', 'tool_calls_history': [], 'iterations': 1, 'usage': {}}
-                for chunk in self.client.chat_stream(
-                    messages=messages, 
-                    model=model, 
-                    provider=provider, 
-                    tools=None,
-                    max_tokens=None,
-                ):
-                    if self.client.is_stop_requested():
-                        self._agentStopped.emit()
-                        return
-                    
-                    ctype = chunk.get('type')
-                    if ctype == 'content':
-                        content = chunk.get('content', '')
-                        result['content'] += content
-                        # 统一走 _on_content_with_limit（内含 <think> 解析）
-                        self._on_content_with_limit(content)
-                    elif ctype == 'thinking':
-                        # 原生 reasoning_content
-                        self._on_thinking_chunk(chunk.get('content', ''))
-                    elif ctype == 'done':
-                        # 收集 usage 统计
-                        usage = chunk.get('usage', {})
-                        if usage:
-                            result['usage'] = usage
-                    elif ctype == 'stopped':
-                        self._agentStopped.emit()
-                        return
-                    elif ctype == 'error':
-                        result = {'ok': False, 'error': chunk.get('error')}
-                        break
+            def on_tool_result(name, arguments, result):
+                if name not in _silent:
+                    self._add_tool_result(name, result, arguments)
+                    self._hideToolStatus.emit()
+
+            plan_resume = None
+            if confirmed_plan_execution:
+                self._init_plan_resume_state()
+                plan_resume = self._check_plan_resume
+            result = execute_agent_request(
+                self.client, request, mode=execution_mode, model=model, provider=provider,
+                enable_thinking=use_think, supports_vision=supports_vision, context_limit=context_limit,
+                auto_visual_review=auto_visual_review, user_message=user_last_msg,
+                tool_exposure=self._tool_exposure, plan_resume=plan_resume,
+                run_limits=self._agent_run_limits() if execution_mode in ('agent', 'plan_executing') else {},
+                initial_actual_tokens=_initial_actual_tokens, state_context=_state_context,
+                events=ExecutionEvents(
+                    generating=lambda: self._showGenerating.emit(), content=lambda text: self._on_content_with_limit(text),
+                    thinking=lambda text: self._on_thinking_chunk(text), tool_call=on_tool_call,
+                    tool_result=on_tool_result, delta=lambda name, delta, acc: self._toolArgsDelta.emit(session_id, name, delta, acc),
+                    iteration=_on_iter, compacted=_on_compacted,
+                ),
+            )
             
-            if self.client.is_stop_requested():
-                self._agentStopped.emit()
+            if self.client.is_stop_requested() or result.get('stopped'):
+                run_outcome = 'stopped'
                 return
             
             if result.get('ok'):
                 run_outcome = 'completed'
-                import queue as _q
-                self.__dict__.setdefault('_pending_agent_done_queue', _q.Queue()).put(result)
-                self._agentDone.emit()
+                payload = result
             else:
                 error_msg = result.get('error', 'Unknown error')
                 # 显示更详细的错误
-                self._agentError.emit(f"API Error: {error_msg}")
+                payload = f"API Error: {error_msg}"
                 
         except Exception as e:
             import traceback
             if self.client.is_stop_requested():
-                self._agentStopped.emit()
+                run_outcome = 'stopped'
             else:
                 # 显示完整错误信息
                 error_detail = f"{type(e).__name__}: {str(e)}"
                 print(f"[AI Tab Error] {traceback.format_exc()}")  # 控制台输出
-                self._agentError.emit(error_detail)
+                payload = error_detail
         finally:
-            self._append_session_diagnostics_records([{
-                'event_type': 'run_end', 'run_id': self._harness_state.run_id,
-                'outcome': 'stopped' if self.client.is_stop_requested() else run_outcome,
-                'audit_status': 'degraded' if self._harness_state.audit_state.get('degraded') else 'healthy',
-            }], session_id=self._harness_state.session_id)
+            try:
+                recorded = self._append_session_diagnostics_records([{
+                    'event_type': 'run_end', 'run_id': run.run_id, 'outcome': run_outcome,
+                    'audit_status': 'degraded' if run.audit_state.get('degraded') else 'healthy',
+                }], session_id=session_id)
+                if recorded is False:
+                    run.audit_state['degraded'] = True
+            except Exception:
+                run.audit_state['degraded'] = True
+                logging.getLogger(__name__).exception('Unable to record run_end for %s', run.run_id)
+            finally:
+                terminal_events.put((run.run_id, run_outcome, payload))
+                self._agentFinished.emit()

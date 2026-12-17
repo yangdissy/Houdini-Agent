@@ -3,6 +3,7 @@
 
 import json
 import re
+from houdini_agent.core.streaming_parser import response_for_output
 
 from houdini_agent.qt_compat import QtCore, invoke_on_main
 from houdini_agent.ui.cursor_chat_widgets import (
@@ -19,10 +20,12 @@ from houdini_agent.ui.i18n import tr
 class ToolResultMixin:
     def _add_tool_result(self, name: str, result: dict, arguments: dict = None):
         """添加工具结果到执行流程（自动压缩长结果）"""
+        if getattr(self, '_discard_run_output', False) is True:
+            return
         result_text = str(result.get('result', result.get('error', '')))
         success = result.get('success', True)
         if name in ('run_skill', 'get_skill_instructions') and isinstance(arguments, dict):
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp is not None and hasattr(resp, '_feedback_calls'):
                 params = arguments.get('params') or {}
                 resp._feedback_calls.append({'tool': name, 'skill': arguments.get('skill_name'),
@@ -75,7 +78,7 @@ class ToolResultMixin:
                 return
         
         # ★ 通用节点变更检测：任何工具如果通过 before/after 快照检测到节点变更，生成 checkpoint
-        if result.get('_node_changes') and result.get('success'):
+        if name != 'create_nodes_batch' and result.get('_node_changes') and result.get('success'):
             self._emit_node_operation(name, result)
         
         # 检查是否是节点操作，需要高亮显示
@@ -83,7 +86,8 @@ class ToolResultMixin:
         if name in ('create_node', 'create_nodes_batch', 'create_wrangle_node', 'delete_node', 'set_node_parameter'):
             if result.get('success'):
                 # 成功时使用节点操作标签（通过线程安全队列传递 dict，避免 PySide6 Signal(object) 崩溃）
-                self._emit_node_operation(name, result)
+                if name != 'create_nodes_batch' or (result.get('dry_run') is False and result.get('_undo_snapshot')):
+                    self._emit_node_operation(name, result)
                 # 同时设置 ToolCallItem 结果（折叠式，可展开查看完整内容）
                 invoke_on_main(self, "_add_tool_result_ui", name, f"[ok] {result_text}")
                 return
@@ -95,7 +99,7 @@ class ToolResultMixin:
                 pass
         
         # 添加到执行流程（CollapsibleSection 风格，点击展开查看完整结果）
-        if self._agent_response or self._current_response:
+        if response_for_output(self):
             prefix = "[err]" if not success else "[ok]"
             if not success:
                 self._addStatus.emit(
@@ -107,7 +111,7 @@ class ToolResultMixin:
     def _add_tool_result_ui(self, name: str, result: str):
         """在 UI 线程中添加工具结果"""
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp:
                 resp.add_tool_result(name, result)
         except RuntimeError:
@@ -115,7 +119,7 @@ class ToolResultMixin:
 
     @QtCore.Slot(str, str)
     def _add_collapsible_result(self, name: str, result: str):
-        resp = self._agent_response or self._current_response
+        resp = response_for_output(self)
         if resp:
             resp.add_collapsible(f"Result: {name}", result)
 
@@ -152,14 +156,7 @@ class ToolResultMixin:
             return [m.group(1)] if m else []
         
         if tool_name == 'create_nodes_batch':
-            # 格式: "已创建 3 个节点: /obj/geo1/a, /obj/geo1/b, /obj/geo1/c\n注意: ..."
-            # 只解析 "个节点:" 后同一行内的逗号分隔路径
-            m = re.search(r'个节点:\s*(.*)', text)
-            if m:
-                first_line = m.group(1).split('\n')[0]
-                return re.findall(_PATH_RE, first_line)
-            # fallback: 提取所有路径（批量创建格式未匹配时）
-            return re.findall(_PATH_RE, text)
+            return []  # 批建只接受执行器记录的节点身份，展示文本不授权撤销。
         
         if tool_name == 'create_wrangle_node':
             # 格式: "已创建 Wrangle 节点: /obj/geo1/attribwrangle1"
@@ -220,7 +217,7 @@ class ToolResultMixin:
 
             # 如果还没有 StreamingCodePreview，则创建
             if self._streaming_preview is None or self._streaming_preview_tool != tool_name:
-                resp = self._agent_response or self._current_response
+                resp = response_for_output(self)
                 if not resp:
                     return
                 self._streaming_preview = StreamingCodePreview(tool_name, parent=resp)
@@ -316,7 +313,7 @@ class ToolResultMixin:
             if name in self._VEX_TOOLS:
                 self._finalize_streaming_preview()
             
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if not resp:
                 return
             
@@ -325,7 +322,7 @@ class ToolResultMixin:
             
             label = None
             result_text = str(result.get('result', ''))
-            undo_snapshot = result.get('_undo_snapshot')  # 仅 delete_node 时会有
+            undo_snapshot = result.get('_undo_snapshot')
             
             # ---- 收集路径 & 操作类型 ----
             op_type = 'create'
@@ -335,7 +332,21 @@ class ToolResultMixin:
                 paths = self._extract_node_paths(result_text, 'create_node') or ([result_text] if result_text else [])
                 label = NodeOperationLabel('create', 1, paths) if paths else None
             
-            elif name in ('create_nodes_batch', 'create_wrangle_node'):
+            elif name == 'create_nodes_batch':
+                if result.get('success') is not True or result.get('dry_run') is not False:
+                    return
+                targets = undo_snapshot.get('created_nodes') if isinstance(undo_snapshot, dict) else None
+                if not isinstance(targets, list) or not targets or not all(
+                    isinstance(t, dict) and isinstance(t.get('path'), str)
+                    and type(t.get('session_id')) is int for t in targets
+                ):
+                    return
+                paths = [t['path'] for t in targets]
+                # 卡片维护自己的撤销进度，不修改原始工具回执。
+                undo_snapshot = {'created_nodes': list(targets)}
+                label = NodeOperationLabel('create', len(paths), paths)
+
+            elif name == 'create_wrangle_node':
                 paths = self._extract_node_paths(result_text, name) or ([result_text] if result_text else [])
                 label = NodeOperationLabel('create', len(paths) or 1, paths) if paths else None
             
@@ -390,8 +401,8 @@ class ToolResultMixin:
                     l_label = NodeOperationLabel(l_op, l_count, l_paths)
                     l_label.nodeClicked.connect(self._navigate_to_node)
                     l_label.undoRequested.connect(
-                        lambda _op=l_op, _paths=list(l_paths), _snap=None:
-                            self._undo_node_operation(_op, _paths, _snap)
+                        lambda _label=l_label, _op=l_op, _paths=list(l_paths):
+                            self._undo_operation_card(_label, _op, _paths, None)
                     )
                     resp.details_layout.addWidget(l_label)
                     entry = (l_label, l_op, list(l_paths), None)
@@ -407,8 +418,8 @@ class ToolResultMixin:
                 label.nodeClicked.connect(self._navigate_to_node)
                 # 用 lambda 捕获当前操作的上下文，使撤销精确到这一条操作
                 label.undoRequested.connect(
-                    lambda _op=op_type, _paths=list(paths), _snap=undo_snapshot:
-                        self._undo_node_operation(_op, _paths, _snap)
+                    lambda _label=label, _op=op_type, _paths=list(paths), _snap=undo_snapshot:
+                        self._undo_operation_card(_label, _op, _paths, _snap)
                 )
                 resp.details_layout.addWidget(label)
                 
@@ -580,6 +591,12 @@ class ToolResultMixin:
         
         return new_node
 
+    def _undo_operation_card(self, label, op_type, paths, snapshot):
+        if not label._decided and self._undo_node_operation(op_type, paths, snapshot):
+            label.mark_undone()
+            return True
+        return False
+
     def _undo_node_operation(self, op_type: str = 'create',
                               node_paths: list = None,
                               undo_snapshot: dict = None):
@@ -635,16 +652,33 @@ class ToolResultMixin:
                 if not node_paths:
                     self._show_toast(tr('toast.missing_path'))
                     return
-                deleted = 0
-                for p in node_paths:
-                    node = hou.node(p)
-                    if node is not None:
+                if undo_snapshot and 'created_nodes' in undo_snapshot:
+                    remaining = undo_snapshot['created_nodes']
+                    nodes = []
+                    for target in remaining:
+                        node = hou.node(target['path'])
+                        if node is None or node.sessionId() != target['session_id']:
+                            self._show_toast(tr('toast.undo_changed_node', target['path']))
+                            return False
+                        if node.children():
+                            self._show_toast(tr('toast.undo_nonempty_node', target['path']))
+                            return False
+                        nodes.append(node)
+                    for node in reversed(nodes):
+                        # 前一节点的删除回调也可能改变下一个容器。
+                        if node.children():
+                            self._show_toast(tr('toast.undo_nonempty_node', node.path()))
+                            return False
                         node.destroy()
-                        deleted += 1
-                if deleted:
-                    self._show_toast(tr('toast.undo_create', deleted))
+                        remaining.pop()
                 else:
-                    self._show_toast(tr('toast.node_gone'))
+                    nodes = [node for node in (hou.node(p) for p in node_paths) if node is not None]
+                    if not nodes:
+                        self._show_toast(tr('toast.node_gone'))
+                        return False
+                    for node in reversed(nodes):
+                        node.destroy()
+                self._show_toast(tr('toast.undo_create', len(nodes)))
             
             elif op_type == 'delete' and undo_snapshot:
                 # ---- 撤销删除 = 从快照递归重建整棵节点树 ----
@@ -653,6 +687,7 @@ class ToolResultMixin:
                     self._show_toast(tr('toast.node_restored', new_node.path()))
                 else:
                     self._show_toast(tr('toast.undo_failed', 'snapshot restore returned None'))
+                    return False
             
             else:
                 # 回退：使用 Houdini 原生 undo
@@ -660,9 +695,10 @@ class ToolResultMixin:
                 self._show_toast(tr('toast.undone'))
             
             self._refresh_node_context()
-        
+            return True
         except Exception as e:
             self._show_toast(tr('toast.undo_failed', e))
+            return False
 
     # ---------- Undo All / Keep All 批量操作 ----------
 
@@ -691,29 +727,14 @@ class ToolResultMixin:
             self._batch_bar.setVisible(False)
             return
         
+        pending = list(reversed(self._pending_ops))
         count = 0
-        # 倒序：后创建的先撤销（避免依赖冲突）
-        for label, op_type, paths, snapshot in reversed(self._pending_ops):
-            if label._decided:
-                continue
-            # ★ 直接执行撤销逻辑，不通过 label._on_undo() 的信号
-            #   因为 label._on_undo() 会 emit undoRequested 信号，
-            #   而该信号已连接了 _undo_node_operation，会导致双重执行。
-            #   这里只更新 label 的 UI 状态，然后手动执行一次撤销。
-            label._decided = True
-            label._undo_btn.setVisible(False)
-            label._keep_btn.setVisible(False)
-            label._status_label.setText(tr('status.undone'))
-            label._status_label.setProperty("state", "undone")
-            label._status_label.style().unpolish(label._status_label)
-            label._status_label.style().polish(label._status_label)
-            label._status_label.setVisible(True)
-            self._undo_node_operation(op_type, paths, snapshot)
+        for entry in pending:
+            if not self._undo_operation_card(*entry):
+                break  # 保留失败项，并停止撤销可能被其依赖的更早操作。
             count += 1
-        
-        self._pending_ops.clear()
-        self._batch_bar.setVisible(False)
-        if count:
+        self._update_batch_bar()
+        if count == len(pending):
             self._show_toast(f"已撤销全部 {count} 个操作")
 
     def _keep_all_ops(self):
@@ -743,7 +764,7 @@ class ToolResultMixin:
     def _on_add_python_shell(self, code: str, result_json: str):
         """处理 execute_python 的专用 UI 展示"""
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if not resp:
                 return
             
@@ -791,7 +812,7 @@ class ToolResultMixin:
     def _on_add_system_shell(self, command: str, result_json: str):
         """处理 execute_shell 的专用 UI 展示"""
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if not resp:
                 return
 

@@ -26,6 +26,53 @@ def _image(text, url):
 
 
 class AgentRequestAssemblyTest(unittest.TestCase):
+    def test_execute_prepared_request_without_host(self):
+        from houdini_agent.core.agent_execution import execute_agent_request, ExecutionEvents
+        from houdini_agent.core.agent_request_assembly import AgentRequest
+
+        for mode, has_tools, native, expected_limit in (
+                ('ask', False, False, None), ('ask', True, True, 15),
+                ('plan_planning', False, True, 20), ('plan_executing', True, False, 37),
+                ('agent', False, True, 37), ('agent', True, False, 37)):
+            with self.subTest(mode=mode, has_tools=has_tools, native=native):
+                client = mock.Mock()
+                client.is_stop_requested.return_value = False
+                client._supports_function_calling.return_value = native
+                client.chat_stream.return_value = iter([
+                    {'type': 'thinking', 'content': 'thinking'}, {'type': 'content', 'content': 'answer'},
+                    {'type': 'done', 'usage': {'total_tokens': 9}},
+                ])
+                sink = mock.Mock()
+                events = ExecutionEvents(sink.generating, sink.content, sink.thinking, sink.tool_call,
+                                         sink.tool_result, sink.delta, sink.iteration, sink.compacted)
+                request = AgentRequest([{'role': 'user', 'content': 'read'}],
+                                       [{'function': {'name': 'read'}}] if has_tools else [], mock.Mock())
+                result = execute_agent_request(client, request, mode=mode, model='m', provider='p',
+                    enable_thinking=True, supports_vision=False, context_limit=4096, events=events,
+                    tool_exposure=sink.exposure, run_limits={'max_iterations': 37, 'max_tool_calls': 17},
+                    plan_resume=sink.resume, initial_actual_tokens=100, state_context='keep')
+                if expected_limit is None:
+                    self.assertEqual(result['content'], 'answer')
+                    self.assertEqual(result['usage'], {'total_tokens': 9})
+                    self.assertEqual(sink.mock_calls, [mock.call.generating(), mock.call.thinking('thinking'),
+                                                       mock.call.content('answer')])
+                    client.agent_loop_auto.assert_not_called()
+                    continue
+                self.assertIs(result, client.agent_loop_auto.return_value)
+                args = client.agent_loop_auto.call_args.kwargs
+                self.assertIs(args['messages'], request.messages)
+                self.assertIs(args['tools_override'], request.tools)
+                self.assertIs(args['tool_exposure'], sink.exposure)
+                self.assertEqual(args['max_iterations'], expected_limit)
+                self.assertEqual(args.get('max_tool_calls'), 17 if expected_limit == 37 else None)
+                self.assertEqual('on_tool_args_delta' in args, mode != 'ask')
+                self.assertIs(args.get('on_plan_incomplete'), sink.resume if mode == 'plan_executing' else None)
+                if mode == 'agent' and native:
+                    self.assertTrue(args['on_incomplete']())
+                    self.assertIsNone(args['on_incomplete']())
+                else:
+                    self.assertNotIn('on_incomplete', args)
+
     def test_chat_stream_serializes_tool_protocol_into_http_payload(self):
         requests_stub = mock.Mock()
         requests_stub.exceptions.Timeout = TimeoutError
@@ -150,6 +197,42 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         registry.set_enabled("search_tool_contracts", False)
         with self.assertRaisesRegex(ValueError, "discovery is unavailable"):
             ToolExposureState(registry, schemas, max_schema_tokens=500)
+
+    def test_capture_permission_is_an_upper_bound_on_initial_and_repeated_loads(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.core.visual_acceptance import CAPTURE_TOOLS, capture_permission_for_request
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        reg = ToolRegistry()
+        schemas = [{'type': 'function', 'function': {'name': n, 'description': n, 'parameters': {}}}
+                   for n in sorted(CAPTURE_TOOLS | {'inspect_node'})]
+        reg.register_core_tools(schemas)
+        graph, view = {'capture_network'}, {'capture_viewport'}
+        cases = [
+            ('禁止自动截取视口画面', True, set()),
+            ('请截图，但禁止自动截取视口画面', False, set()),
+            ('截图功能怎么用？', False, set()),
+            ('请截图，只截节点图', False, graph),
+            ('请截图，只截节点图', True, graph),
+            ('先调整镜头，请截图，只截节点图', True, graph),
+            ('请截图，只截镜头', False, view),
+            ('请截图，只截镜头', True, view),
+            ('看看节点图', False, graph),
+        ]
+        for mode in ('agent', 'plan_executing', 'ask', 'plan_planning'):
+            automatic = mode in ('agent', 'plan_executing')
+            for message, setting, expected in cases + [('整理节点', True, CAPTURE_TOOLS if automatic else set())]:
+                with self.subTest(mode=mode, message=message, setting=setting):
+                    scope = capture_permission_for_request(setting, message, mode)
+                    self.assertEqual(scope.allowed_tools, expected)
+                    self.assertEqual(scope.auto_gate, bool(setting and automatic and expected))
+                    for initial in ([], schemas):
+                        exposure = ToolExposureState(reg, initial, mode=mode, capture_permission=scope)
+                        self.assertEqual(exposure.exposed_names() & CAPTURE_TOOLS, expected if initial else set())
+                        for _ in range(2):
+                            for name in sorted(CAPTURE_TOOLS):
+                                self.assertEqual(exposure.load(name, limit=1)['success'], name in expected)
+                        self.assertEqual({t['function']['name'] for t in exposure.snapshot()} & CAPTURE_TOOLS, expected)
 
     def test_tool_discovery_budget_failure_does_not_partially_load_tools(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState

@@ -23,6 +23,31 @@ class WorkspacePersistenceTest(unittest.TestCase):
                 save_workspace(root, {'one': SessionState('one', 'now', history)}, tabs, 'one')
             self.assertEqual(load_restore_plan(root).sessions[0][2].conversation_history, turns)
 
+    def test_incremental_save_skips_unchanged_session_but_updates_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            states = {sid: SessionState(sid, 'now', [{'content': sid}]) for sid in ('one', 'two')}
+            save_workspace(root, states, [('one', 'One'), ('two', 'Two')], 'one')
+            states['two'].todo_data.append({'done': True})
+            published = []
+
+            def publish(source, target):
+                published.append(target.name)
+                source.replace(target)
+
+            tabs = [('two', 'Changed'), ('one', 'Renamed')]
+            save_workspace(root, states, tabs, 'two', publish)
+            self.assertEqual(published, ['session_two.json', 'sessions_manifest.json'])
+            plan = load_restore_plan(root)
+            self.assertEqual(plan.active_session_id, 'two')
+            self.assertEqual([(sid, label) for sid, label, _ in plan.sessions], tabs)
+            self.assertEqual(plan.sessions[0][2].todo_data, [{'done': True}])
+            states['two'].todo_data[0]['done'] = 1
+            published.clear()
+            save_workspace(root, states, tabs, 'two', publish)
+            self.assertEqual(published, ['session_two.json', 'sessions_manifest.json'])
+            self.assertIs(type(load_restore_plan(root).sessions[0][2].todo_data[0]['done']), int)
+
     def test_manifest_active_session_falls_back_to_first_saved(self):
         tabs = [{'session_id': 'one'}, {'session_id': 'two'}]
         self.assertEqual(build_manifest(tabs, 'missing')['active_session_id'], 'one')
@@ -38,6 +63,32 @@ class WorkspacePersistenceTest(unittest.TestCase):
             self.assertTrue((root / 'sessions_cleared.json').exists())
             self.assertTrue(load_restore_plan(root).cleared)
 
+    def test_locked_clear_marker_restores_only_newly_published_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def save(sid):
+                state = SessionState(sid, 'now', [{'content': sid}])
+                return save_workspace(root, {sid: state}, [(sid, sid)], sid)
+
+            save('old')
+            save_workspace(root, {}, [], '')
+            marker = root / 'sessions_cleared.json'
+            unlink = Path.unlink
+
+            def deny_marker_unlink(path, *args, **kwargs):
+                if path == marker:
+                    raise PermissionError('marker locked')
+                return unlink(path, *args, **kwargs)
+
+            with patch.object(Path, 'unlink', deny_marker_unlink):
+                self.assertTrue(save('new'))
+            self.assertTrue(marker.exists())
+            plan = load_restore_plan(root, orphan_scan=True)
+            self.assertFalse(plan.cleared)
+            self.assertEqual([sid for sid, _, _ in plan.sessions], ['new'])
+            (root / 'sessions_manifest.json').unlink()
+            self.assertTrue(load_restore_plan(root, orphan_scan=True).cleared)
+
     def test_staging_failure_cleans_only_owned_files_and_keeps_old_workspace(self):
         for prefix in ('.session_two.json.', '.sessions_manifest.json.'):
             with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
@@ -48,15 +99,23 @@ class WorkspacePersistenceTest(unittest.TestCase):
                 other_stage.write_bytes(b'other save')
                 states = {sid: SessionState(sid, 'now', [{'content': 'new'}])
                           for sid in ('one', 'two')}
-                original_replace = os.replace
+                original_open = Path.open
+                original_fsync = os.fsync
+                fail_fds = set()
 
-                def fail_staging(source, target):
-                    if Path(target).name.startswith(prefix):
+                def track_stage(path, *args, **kwargs):
+                    stream = original_open(path, *args, **kwargs)
+                    if path.name.startswith(prefix) and path.suffix == '.stage':
+                        fail_fds.add(stream.fileno())
+                    return stream
+
+                def fail_staging(fd):
+                    if fd in fail_fds:
                         raise OSError('staging failed')
-                    original_replace(source, target)
+                    original_fsync(fd)
 
-                with patch('houdini_agent.core.workspace_persistence.os.replace',
-                           side_effect=fail_staging), self.assertRaisesRegex(OSError, 'staging failed'):
+                with patch.object(Path, 'open', track_stage), patch.object(os, 'fsync', fail_staging), \
+                        self.assertRaisesRegex(OSError, 'staging failed'):
                     save_workspace(root, states, [('one', 'One'), ('two', 'Two')], 'two')
 
                 restored = load_restore_plan(root)
@@ -112,6 +171,31 @@ class WorkspacePersistenceTest(unittest.TestCase):
             backups = list(root.glob('.session_one.json.*.rollback'))
             self.assertEqual(len(backups), 1)
             self.assertEqual(json.loads(backups[0].read_text()), old_one)
+
+    def test_io_error_during_rollback_keeps_backup_and_previous_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = SessionState('one', 'now', [{'content': 'old'}])
+            save_workspace(root, {'one': old}, [('one', 'Old')], 'one')
+            old_record = (root / 'session_one.json').read_bytes()
+            old_manifest = (root / 'sessions_manifest.json').read_bytes()
+
+            def fail_manifest_and_rollback(source, target):
+                if target.name == 'sessions_manifest.json':
+                    raise PermissionError('manifest unavailable')
+                if source.suffix == '.rollback':
+                    raise OSError('restore I/O failure')
+                source.replace(target)
+
+            updated = SessionState('one', 'now', [{'content': 'new'}])
+            with self.assertRaisesRegex(PermissionError, 'manifest unavailable'):
+                save_workspace(root, {'one': updated}, [('one', 'New')], 'one',
+                               fail_manifest_and_rollback)
+
+            backups = list(root.glob('.session_one.json.*.rollback'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), old_record)
+            self.assertEqual((root / 'sessions_manifest.json').read_bytes(), old_manifest)
 
     def test_manifest_suppresses_orphan_but_missing_manifest_restores_it(self):
         with tempfile.TemporaryDirectory() as tmp:

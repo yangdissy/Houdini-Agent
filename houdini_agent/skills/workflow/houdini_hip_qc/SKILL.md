@@ -1,12 +1,13 @@
 ---
-{"name":"houdini_hip_qc","category":"workflow","description":"对当前打开的 Houdini HIP 做只读工程质检（QC）：按所选范围检查场景设置、命名、缓存路径、外部引用和 OF/SFX 规则。用户要求按组梳理全工程节点职责与数据流时，选 network_analysis；未指定检查范围时先询问。","risk_level":"low","parameters":{"checks":{"type":"array","items":{"type":"string","enum":["scene_settings","node_naming","cache_paths","file_naming","external_references","workflow_rules","network_analysis","all"]},"description":"要执行的检查范围，可多选。network_analysis 执行节点识别和分组分析；all 表示全部；未提供时不得直接运行，应先询问用户。","required":false,"default":null},"project_fps":{"type":"number","description":"项目要求的帧率；不提供时只报告当前帧率并标为存疑。","required":false,"default":null},"max_nodes":{"type":"integer","description":"节点相关检查最多扫描的节点数，默认 10000。","required":false,"default":10000}},"entrypoint":"scripts/main.py:run"}
+{"name":"houdini_hip_qc","category":"workflow","description":"当前 Houdini HIP 只读质检（QC）：日常快检选 quick，按组梳理节点职责与数据流选 network_analysis；未指定范围先询问。","risk_level":"low","parameters":{"checks":{"type":"array","items":{"type":"string","enum":["quick","scene_settings","node_naming","cache_paths","file_naming","external_references","workflow_rules","network_analysis","all"]},"description":"quick：场景、节点命名、缓存、文件名、引用和 OF/SFX 规则，仅报问题；可单选或多选具体项。all 含逐节点分析和人工清单，耗时较长。","required":false,"default":null},"project_fps":{"type":"number","description":"项目帧率；缺省时 24/25 存疑，其余失败。","required":false,"default":null},"max_nodes":{"type":"integer","description":"节点扫描上限。","required":false,"default":10000}},"entrypoint":"scripts/main.py:run"}
 ---
 # Houdini Hip Qc
 
 ## 启动门
 
-调用前先确认检查范围。若用户没有明确范围，只询问一次并给出以下可多选项：
+未指定范围时只问一次，优先推荐 `quick`。用户明确要求快检时直接调用 `checks=["quick"]`。
 
+- `quick`：以下六项常规质检，不含网络分析和人工清单
 - `scene_settings`：Houdini 版本、FPS 和帧范围
 - `node_naming`：集成节点默认命名
 - `cache_paths`：File Cache 与 VDB 发布路径
@@ -20,7 +21,9 @@
 
 ## 分步执行
 
-每次只执行用户选择的范围。多个范围按上述顺序处理，并在结果中分别报告；节点扫描只在 `node_naming`、`cache_paths`、`workflow_rules` 或 `network_analysis` 被选中时发生，外部引用枚举只在 `external_references` 被选中时发生。
+快检只报 `summary`、失败和存疑项。每类证据最多展示 3 例，`*_count` 为该类总数；扫描截断时明确说明未覆盖全场。报告后停止，用户要求明细时只查对应单项。与 `network_analysis` 或 `all` 同选时执行完整报告。
+
+按选定范围采集数据。仅节点相关检查扫描节点，仅外部引用检查枚举引用。
 
 保持只读：不加载、烹饪、保存或修改 HIP。只有 `all` 才附带 ChooseTask、Daily、SubmitTool、Publish 等人工确认项，避免局部检查被无关存疑结果淹没。
 
@@ -46,7 +49,7 @@
 
 本 Skill 只负责确定性检查，不在内部调用其他 Skill，也不根据自然语言建议自动修改场景。
 
-当结果包含 `fail` 或需要继续调查的 `uncertain` 时：
+用户要求继续排查 `fail` 或 `uncertain` 时：
 
 1. 保留对应 finding 的 `module`、`item`、`problem`、`evidence` 和原始 `checks` 范围。
 2. 调用 `get_workflow_guide`，传入 `topic="troubleshooting"`，并在 `description` 中描述失败项及证据。

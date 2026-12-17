@@ -12,6 +12,35 @@ def _call(index, name, args=None):
 
 
 class StreamingToolExecutorBarrierTest(unittest.TestCase):
+    def test_parameter_group_reports_each_slot_and_stops_before_dispatch(self):
+        for failure in (None, 0, 2, 4):
+            with self.subTest(failure=failure):
+                seen = []
+
+                def execute(name, args):
+                    value = args['value']
+                    seen.append(value)
+                    if value == failure:
+                        raise RuntimeError('locked')
+                    return {'success': True, 'result': value}
+
+                executor = StreamingToolExecutor(execute, None, None)
+                calls = [_call(i, 'set_node_parameter', {
+                    'node_path': '/obj/pop1', 'param_name': f'p{i}', 'value': i,
+                }) for i in range(5)]
+                results = executor.execute_round(calls)['results_ordered']
+                stop = 5 if failure is None else failure
+                self.assertEqual(seen, list(range(min(stop + 1, 5))))
+                self.assertEqual(len(results), 5)
+                self.assertEqual([r['result'] for r in results[:stop]], list(range(stop)))
+                if failure is not None:
+                    self.assertEqual(results[stop]['error'], 'locked')
+                    for skipped in results[stop + 1:]:
+                        self.assertEqual(skipped['execution_stage'], 'not_started')
+                        self.assertIn(f'call_{stop}', skipped['error'])
+                    self.assertEqual(executor.execute_round([calls[(stop + 1) % 5]])
+                                     ['results_ordered'][0]['success'], True)
+
     def test_partial_batch_keeps_slots_without_replaying_calls(self):
         first = {"success": True, "result": "first"}
         third = {"success": True, "result": "third"}

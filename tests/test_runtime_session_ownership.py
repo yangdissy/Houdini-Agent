@@ -177,6 +177,211 @@ class _Runtime(RuntimeStateMixin):
 
 
 class RuntimeSessionOwnershipTest(unittest.TestCase):
+    def test_background_compression_finishes_in_origin_session(self):
+        from unittest import mock
+        from houdini_agent.core.context_manager_mixin import ContextManagerMixin
+        from houdini_agent.utils.token_optimizer import CompressionStrategy, TokenOptimizer
+
+        class Tab(_Runtime):
+            _manage_context = ContextManagerMixin._manage_context
+            _insert_compression_notice = ContextManagerMixin._insert_compression_notice
+
+        tab = Tab()
+        origin_layout = tab.chat_layout = mock.Mock()
+        tab._context_summary = 'summary-A'
+        tab._conversation_history.clear()
+        for index in range(5):
+            tab._conversation_history.extend([
+                {'role': 'user', 'content': 'A-question-%d ' % index + ('long text ' * 1300 if not index else '')},
+                {'role': 'assistant', 'content': 'answer'}])
+        tab._auto_optimize = tab._agent_mode = True
+        tab._plan_mode = False
+        tab._optimization_strategy = CompressionStrategy.BALANCED
+        tab._get_current_context_limit = lambda: 16000
+        tab.token_optimizer = TokenOptimizer()
+        tab.token_optimizer.calculate_message_tokens = lambda msgs: 2 * sum(len(msg['content']) for msg in msgs)
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer), mock.patch(
+                'houdini_agent.ui.cursor_chat_widgets.StatusLine') as label:
+            tab._set_running(True)
+            tab._last_agent_params = {'context_limit': 16000}
+            tab.switch_to_b()
+            tab._get_current_context_limit = lambda: 500000
+            tab._context_summary = 'summary-B'
+            tab._pending_terminal_events.put((tab._harness_state.run_id, 'completed', {'final_content': 'done'}))
+            tab._on_agent_finished()
+        self.assertIsNone(tab._agent_session_id)
+        origin_layout.insertWidget.assert_called_once_with(0, label.return_value)
+        self.assertEqual(tab._context_summary, 'summary-B')
+        summary = tab._sessions['A']['context_summary']
+        self.assertIn('summary-A', summary)
+        self.assertIn('A-question', summary)
+        self.assertNotIn('summary-B', summary)
+        self.assertLess(len(tab._sessions['A']['conversation_history']), 10)
+
+    def test_terminal_maintenance_error_releases_run(self):
+        from unittest import mock
+
+        tab = _Runtime()
+        tab._manage_context = mock.Mock(side_effect=RuntimeError('context maintenance failed'))
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            tab._set_running(True)
+            tab._pending_terminal_events.put((tab._harness_state.run_id, 'completed', {'final_content': 'done'}))
+            with self.assertLogs('houdini_agent.core.runtime_state_mixin', level='ERROR'):
+                tab._on_agent_finished()
+        self.assertFalse(tab._is_running)
+        self.assertIsNone(tab._agent_session_id)
+        self.assertEqual(tab._sessions['A']['conversation_history'][-1]['content'], 'done')
+
+    def test_host_recovery_failure_blocks_every_launch_path(self):
+        from unittest import mock
+        from houdini_agent.core.plan_mixin import PlanMixin
+        from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+
+        runtime = _Runtime()
+        runtime._restore_update_mode = lambda: False
+        runtime.input_edit = mock.Mock()
+        runtime.input_edit.toPlainText.return_value = 'unsent'
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer), mock.patch(
+                'houdini_agent.core.runtime_state_mixin.QtWidgets.QMessageBox.warning') as warning:
+            runtime._set_running(True)
+            runtime._on_agent_error('tool failed')
+            self.assertIsNone(runtime._agent_session_id)
+            SendOrchestratorMixin._on_send(runtime)
+            SendOrchestratorMixin._retry_last_request(runtime)
+            PlanMixin._on_plan_confirmed(runtime, {})
+            SendOrchestratorMixin._start_agent_run(runtime)
+        warning.assert_called_once()
+        runtime.input_edit.clear.assert_not_called()
+        self.assertEqual(runtime._conversation_history[-1]['content'], '[Error] tool failed')
+
+    def test_host_recovery_exception_remains_closed_after_terminal_cleanup(self):
+        from unittest import mock
+        from houdini_agent.core.runtime_state_mixin import run_admission_closed
+
+        tab = _Runtime()
+        tab._restore_update_mode = mock.Mock(side_effect=RuntimeError('host unavailable'))
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer), mock.patch(
+                'houdini_agent.core.runtime_state_mixin.QtWidgets.QMessageBox.warning') as warning:
+            tab._set_running(True)
+            tab._pending_terminal_events.put((tab._harness_state.run_id, 'stopped', None))
+            with self.assertLogs('houdini_agent.core.runtime_state_mixin', level='ERROR'):
+                tab._on_agent_finished()
+        warning.assert_called_once()
+        self.assertIsNone(tab._agent_session_id)
+        self.assertTrue(run_admission_closed(tab))
+
+    def test_stream_stop_is_audited_before_ui_even_when_end_audit_fails(self):
+        from unittest import mock
+        from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+
+        runtime = _Runtime()
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            runtime._set_running(True)
+        runtime._cached_prompt_no_think = 'system'
+        runtime._get_personality_injection = runtime._get_user_rules_injection = lambda: ''
+        runtime._build_manual_mode_directive = lambda **kwargs: ''
+        runtime._fix_message_alternation = lambda messages: messages
+        runtime._get_context_reminder = lambda: ''
+        runtime._select_agent_tools_for_message = lambda *args, **kwargs: []
+        runtime._auto_optimize = False
+        runtime._SILENT_TOOLS = frozenset()
+        runtime._showGenerating = mock.Mock()
+        runtime.token_optimizer = mock.Mock()
+        runtime.token_optimizer.calculate_message_tokens.return_value = 10
+        runtime.client = mock.Mock()
+        runtime.client.is_stop_requested.return_value = False
+        runtime.client.chat_stream.return_value = iter([{'type': 'stopped'}])
+        events = []
+
+        def record(rows, session_id):
+            entry = rows[0]
+            events.append((entry['event_type'], session_id, entry.get('outcome')))
+            if entry['event_type'] == 'run_end':
+                raise OSError('disk unavailable')
+
+        runtime._append_session_diagnostics_records = record
+        runtime._agentFinished = mock.Mock()
+        runtime._agentFinished.emit.side_effect = runtime._on_agent_finished
+        SendOrchestratorMixin._run_agent(runtime, dict(provider='test', model='test', use_agent=False,
+            use_web=False, use_think=False, context_limit=16000))
+        self.assertEqual(events[-1], ('run_end', 'A', 'stopped'))
+        self.assertTrue(runtime._harness_state.audit_state['degraded'])
+        runtime._agentFinished.emit.assert_called_once_with()
+        self.assertIsNone(runtime._agent_session_id)
+        self.assertEqual(runtime._conversation_history[-1]['content'], '[Stopped by user]')
+
+    def test_terminal_wakeup_ignores_old_run_in_same_session(self):
+        from unittest import mock
+
+        runtime = _Runtime()
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            runtime._set_running(True)
+            previous = runtime._harness_state.run_id
+            runtime._pending_terminal_events.put((previous, 'stopped', None))
+            runtime._on_agent_finished()
+            runtime._set_running(True)
+            current = runtime._harness_state.run_id
+            self.assertNotEqual(previous, current)
+            runtime._pending_terminal_events.put((previous, 'failed', 'late failure'))
+            runtime._on_agent_finished()
+            self.assertEqual(runtime._agent_session_id, 'A')
+            runtime._pending_terminal_events.put((current, 'completed', {'final_content': 'new answer'}))
+            runtime._on_agent_finished()
+            runtime._on_agent_finished()
+        self.assertIsNone(runtime._agent_session_id)
+        self.assertEqual(runtime._conversation_history[-1]['content'], 'new answer')
+        self.assertEqual(len(runtime.title_calls), 1)
+
+    def test_discarded_stream_does_not_render_on_visible_session(self):
+        from unittest import mock
+        from houdini_agent.core.streaming_parser import StreamingParserMixin
+        from houdini_agent.ui.tool_result_mixin import ToolResultMixin
+
+        runtime = _Runtime()
+        runtime.switch_to_b()
+        runtime._discard_run_output = True
+        runtime._agent_response = None
+        runtime._current_response = mock.Mock()
+        runtime._scroll_agent_to_bottom = mock.Mock()
+        StreamingParserMixin._on_append_content(runtime, 'late content')
+        StreamingParserMixin._on_add_status(runtime, 'late status')
+        ToolResultMixin._add_tool_result_ui(runtime, 'tool', 'late result')
+        self.assertEqual(runtime._current_response.mock_calls, [])
+
+    def test_clear_keeps_execution_owned_until_stop_without_reviving_history(self):
+        from unittest import mock
+        from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+        from houdini_agent.ui.action_commands_mixin import ActionCommandsMixin
+
+        runtime = _Runtime()
+        runtime.client = mock.Mock()
+        runtime._pending_ops = []
+        runtime._batch_bar = runtime.chat_container = mock.Mock()
+        runtime._session_node_map = {}
+        runtime._session_agent_created_paths = set()
+        runtime.chat_layout = mock.Mock()
+        runtime.chat_layout.count.return_value = 0
+        runtime.session_tabs = mock.Mock()
+        runtime.session_tabs.count.return_value = 0
+        runtime._create_todo_list = mock.Mock()
+        runtime._save_current_session_state = lambda: runtime._sessions['A'].update(
+            conversation_history=runtime._conversation_history)
+        runtime.input_edit = mock.Mock()
+        runtime.input_edit.toPlainText.return_value = 'new draft'
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            runtime._set_running(True)
+            worker_history = runtime._agent_history
+            ActionCommandsMixin._on_clear(runtime)
+            self.assertEqual(runtime._agent_session_id, 'A')
+            self.assertEqual(worker_history[0]['content'], 'from A')
+            SendOrchestratorMixin._on_send(runtime)
+            runtime.input_edit.clear.assert_not_called()
+            runtime._on_agent_stopped()
+        self.assertIsNone(runtime._agent_session_id)
+        self.assertEqual(runtime._sessions['A']['conversation_history'], [])
+        runtime.input_edit.clear.assert_not_called()
+        runtime.client.request_stop.assert_called_once()
+
     @staticmethod
     def _start_on_a_then_switch_to_b(runtime):
         runtime._set_running(True)
@@ -224,16 +429,18 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
 
         runtime = _Runtime()
         runtime._context_summary = 'summary of A'
+        runtime._ctx_anchor = {'tokens': 123}
         with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
             self._start_on_a_then_switch_to_b(runtime)
         runtime._context_summary = 'summary of B'
+        runtime._ctx_anchor = {'tokens': 76543}
         runtime._cached_prompt_no_think = 'system'
         runtime._get_personality_injection = runtime._get_user_rules_injection = lambda: ''
         runtime._build_manual_mode_directive = lambda **kwargs: ''
         runtime._fix_message_alternation = lambda messages: messages
         runtime._auto_rag_retrieve = lambda *args, **kwargs: ''
         runtime._activate_long_term_memory = lambda message, scene_context: MemoryMixin._build_memory_query(runtime, message)
-        runtime._get_context_reminder = lambda: ''
+        runtime._get_context_reminder = mock.Mock(return_value='todo snapshot')
         runtime._select_agent_tools_for_message = lambda *args, **kwargs: []
         runtime._auto_optimize = True
         runtime._memory_initialized = True
@@ -246,7 +453,7 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
         runtime.client = mock.Mock()
         runtime.client.is_stop_requested.return_value = False
         runtime.client.agent_loop_auto.side_effect = RuntimeError('stop before provider')
-        runtime._agentError = mock.Mock()
+        runtime._agentFinished = mock.Mock()
         runtime.token_optimizer = mock.Mock()
         runtime.token_optimizer.calculate_message_tokens.return_value = 100
         runtime.token_optimizer.should_compress.return_value = (True, None)
@@ -264,14 +471,19 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
             for _ in range(3):
                 SendOrchestratorMixin._run_agent(runtime, dict(provider='test', model='test', use_agent=True,
                     use_web=False, use_think=False, context_limit=16000, user_message='continue'))
-        self.assertEqual(runtime._agentError.emit.call_args_list,
-                         [mock.call('RuntimeError: stop before provider')] * 3)
+        self.assertEqual(runtime._agentFinished.emit.call_count, 3)
+        self.assertEqual([runtime._pending_terminal_events.get_nowait() for _ in range(3)],
+                 [(runtime._harness_state.run_id, 'failed', 'RuntimeError: stop before provider')] * 3)
         self.assertEqual(runtime.client.agent_loop_auto.call_count, 3)
+        self.assertEqual(runtime._get_context_reminder.call_count, 3)
+        self.assertEqual(runtime.client.agent_loop_auto.call_args.kwargs['state_context'], 'todo snapshot')
+        self.assertEqual([call.kwargs['initial_actual_tokens'] for call in runtime.client.agent_loop_auto.call_args_list],
+                 [123] * 3)
         runtime._maintain_sleep_memory.assert_not_called()
         self.assertIsNone(runtime._pending_memory_reinforcement)
         counted = runtime.token_optimizer.calculate_message_tokens.call_args.args[0]
         self.assertEqual(counted[-1]['role'], 'user')
-        self.assertIn('<retrieved_context>\ncontinue\nfrom A\n</retrieved_context>', counted[-1]['content'])
+        self.assertIn('<retrieved_context>\ncontinue\nfrom A\n\n[Context] todo snapshot\n</retrieved_context>', counted[-1]['content'])
         self.assertEqual([call.kwargs['context_limit'] for call in finalize.call_args_list], [12000, 16000] * 3)
         messages = finalize.call_args.args[0].messages()
         contents = [message['content'] for message in messages]
@@ -280,6 +492,19 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
         self.assertIn('summary of A', contents)
         self.assertNotIn('from B', str(contents))
         self.assertNotIn('summary of B', contents)
+
+    def test_compacted_result_only_invalidates_origin_anchor(self):
+        from unittest import mock
+
+        tab = _Runtime()
+        tab._ctx_anchor = tab._sessions['A']['context_anchor'] = {'tokens': 123}
+        with mock.patch('houdini_agent.core.runtime_state_mixin.QtCore.QTimer', _Timer):
+            self._start_on_a_then_switch_to_b(tab)
+            tab._ctx_anchor = {'tokens': 76543, 'ratio': 1.3}
+            tab._on_agent_done({'compacted': True, 'compacted_history': [{'role': 'user', 'content': 'A'}],
+                                'final_content': 'answer'})
+        self.assertEqual(tab._ctx_anchor, {'tokens': 76543, 'ratio': 1.3})
+        self.assertIsNone(tab._sessions['A']['context_anchor'])
 
     def test_light_sleep_uses_five_completed_answers_from_origin_session(self):
         from unittest import mock
@@ -331,6 +556,8 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
                 original = [msg.copy() for msg in history]
                 runtime._agent_history = history
                 runtime._agent_session_id = 'A'
+                from houdini_agent.core.session_state import SessionState
+                runtime._run_session = SessionState.from_legacy_dict('A', {'conversation_history': history})
                 runtime.switch_to_b()
                 runtime._auto_optimize = runtime._memory_initialized = True
                 runtime._plan_mode = runtime._agent_mode = False

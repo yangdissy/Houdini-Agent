@@ -169,7 +169,12 @@ class StreamingToolExecutor:
         ]
 
         self._execute_async_calls(uncached_async, results_ordered)
-        self._execute_houdini_calls(uncached_houdini, results_ordered, dedup_flags)
+        node_path = original_calls[0][2].get('node_path') if original_calls else None
+        parameter_group = len(original_calls) > 1 and bool(node_path) and all(
+            name == 'set_node_parameter' and args.get('node_path') == node_path
+            for _, name, args, _ in original_calls
+        )
+        self._execute_houdini_calls(uncached_houdini, results_ordered, dedup_flags, parameter_group)
         dedup_hit_count = sum(1 for flag in dedup_flags if flag)
 
         early_skip_count = self._apply_early_skip(parsed_calls, results_ordered)
@@ -194,6 +199,8 @@ class StreamingToolExecutor:
             for index, (call_id, name, _, _) in enumerate(original_calls):
                 if dedup_flags[index]:
                     tool_exposure.record_skip(name, 'cache_hit', call_id)
+                elif results_ordered[index].get('error_code') == 'parameter_group_stopped':
+                    tool_exposure.record_skip(name, 'parameter_group_stopped', call_id)
                 elif index not in rejected:
                     tool_exposure.record_link(name, results_ordered[index], call_id)
 
@@ -242,7 +249,9 @@ class StreamingToolExecutor:
         uncached_houdini: List[Tuple[int, ParsedToolCall]],
         results_ordered: List[Optional[Dict[str, Any]]],
         dedup_flags: List[bool],
+        parameter_group: bool,
     ):
+        failed_parameter_call = None
         segment: List[Tuple[int, ParsedToolCall]] = []
 
         def flush_readonly_segment():
@@ -268,6 +277,13 @@ class StreamingToolExecutor:
 
         for idx, pc in uncached_houdini:
             tname = pc[1]
+            if failed_parameter_call is not None:
+                results_ordered[idx] = {
+                    'success': False, 'execution_stage': 'not_started',
+                    'error_code': 'parameter_group_stopped',
+                    'error': f'未执行：同组调用 {failed_parameter_call} 失败。请核对已执行项，不要重放整组。',
+                }
+                continue
             dedup_key = self._make_dedup_key(tname, pc[2])
             if tname in self._runtime_dedup_tools and dedup_key in self._turn_dedup_cache:
                 flush_readonly_segment()
@@ -279,6 +295,8 @@ class StreamingToolExecutor:
                 continue
             flush_readonly_segment()
             results_ordered[idx] = self._safe_tool_executor(tname, pc[2])
+            if parameter_group and not (results_ordered[idx] or {}).get('success'):
+                failed_parameter_call = pc[0]
             if self._invalidates_query_cache(tname, results_ordered[idx]):
                 self._invalidate_query_cache()
         flush_readonly_segment()

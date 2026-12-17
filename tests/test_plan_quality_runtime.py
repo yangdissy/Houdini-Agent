@@ -642,6 +642,51 @@ class PlanLifecycleTest(unittest.TestCase):
             restarted._restore_plan_projection()
             self.assertEqual(restarted._plan_phase, "awaiting_confirmation")
 
+    def test_switch_back_keeps_plan_before_newer_replies(self):
+        tab = PlanMixin()
+        tab._plan_manager = mock.Mock()
+        plan = dict(_plan_data(), session_id='A', plan_id='plan-A', status='completed')
+        tab._plan_manager.load_plan.side_effect = {'A': plan, 'B': None}.get
+        tab._renderPlanViewer = mock.Mock()
+        tab._renderPlanViewer.emit.side_effect = tab._on_render_plan_viewer
+        tab._scroll_to_bottom = mock.Mock()
+        tab._session_id = 'A'
+        tab._streaming_plan_card = None
+        tab.chat_container = mock.Mock()
+        layout = tab.chat_layout = mock.Mock()
+        items = [object()]
+        layout.count.side_effect = lambda: len(items)
+        layout.insertWidget.side_effect = items.insert
+        layout.itemAt.side_effect = lambda index: mock.Mock(widget=lambda: items[index])
+        layout.removeWidget.side_effect = items.remove
+        with mock.patch('houdini_agent.core.plan_mixin.PlanViewer') as viewer:
+            def make_viewer(data, parent):
+                card = mock.Mock()
+                card.get_plan_data.return_value = dict(data)
+                return card
+
+            viewer.side_effect = make_viewer
+            tab._restore_plan_projection()
+            items.insert(1, object())
+            original = list(items)
+            tab._session_id, tab.chat_layout = 'B', mock.Mock()
+            tab._restore_plan_projection()
+            tab._session_id, tab.chat_layout = 'A', layout
+            tab._restore_plan_projection()
+            self.assertEqual(items, original)
+            viewer.assert_called_once()
+            tab._scroll_to_bottom.assert_called_once()
+
+            tab._session_id, tab.chat_layout = 'B', mock.Mock()
+            tab._restore_plan_projection()
+            plan['status'] = 'blocked'
+            tab._session_id, tab.chat_layout = 'A', layout
+            tab._restore_plan_projection()
+            self.assertEqual(items[1:], original[1:])
+            self.assertIsNot(items[0], original[0])
+            self.assertEqual(items[0].get_plan_data()['status'], 'blocked')
+            tab._scroll_to_bottom.assert_called_once()
+
     def test_restore_projection_is_idempotent_for_active_plan(self):
         with TemporaryDirectory() as temp_dir:
             manager = PlanManager(Path(temp_dir))

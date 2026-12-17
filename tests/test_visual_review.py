@@ -54,12 +54,16 @@ class VisualReviewContractTest(unittest.TestCase):
         client = object.__new__(HoudiniMCP)
         viewport = mock.Mock()
         viewport.name.return_value = "persp1"
-        viewport.camera.return_value = None
+        viewport.cameraPath.return_value = "/obj/cam1"
         viewer = mock.Mock()
         viewer.curViewport.return_value = viewport
         settings = viewer.flipbookSettings.return_value.stash.return_value
 
         def write_capture(current_viewport, flipbook_settings):
+            self.assertIs(current_viewport, viewport)
+            self.assertIs(flipbook_settings, settings)
+            settings.renderAllViewports.assert_called_with(False)
+            viewer.flipbookSettings.return_value.renderAllViewports.assert_not_called()
             Path(flipbook_settings.output.call_args.args[0]).write_bytes(b"jpeg-data")
 
         viewer.flipbook.side_effect = write_capture
@@ -71,7 +75,19 @@ class VisualReviewContractTest(unittest.TestCase):
 
         with mock.patch.object(mcp_client, "hou", hou):
             capture = client._capture_viewport({"width": 800, "height": 450})
-            result = client._tool_capture_viewport({"width": 800, "height": 450})
+            args = {"width": 800, "height": 450, "expected_camera_path": "/obj/cam1"}
+            result = client._tool_capture_viewport(args)
+            self.assertEqual(result['fingerprint']['camera_path'], '/obj/cam1')
+            viewport.cameraPath.side_effect = ['/obj/cam2', '/obj/cam1', '/obj/cam2']
+            for _ in range(2):
+                rejected = client._tool_capture_viewport(args)
+                self.assertEqual(rejected['failure_stage'], 'camera_mismatch')
+                self.assertNotIn('_viewport_image', rejected)
+            viewport.name.return_value = 'top1'
+            rejected = client._tool_capture_viewport(dict(args, expected_viewport='persp1'))
+            self.assertEqual(rejected['failure_stage'], 'viewport_mismatch')
+            self.assertNotIn('_viewport_image', rejected)
+            self.assertEqual(viewer.flipbook.call_count, 3)
 
         self.assertTrue(capture["success"])
         self.assertEqual(capture["image_bytes"], b"jpeg-data")
@@ -392,6 +408,17 @@ class CaptureNetworkTest(unittest.TestCase):
                 return framed
             return client._tool_capture_network(dict(args, _stage="grab"))
 
+    def test_current_framing_reads_visible_pixels_without_touching_network_or_view(self):
+        hou, editor, network = self._scene(images=['as shown'])
+        result = self._capture(hou, {'framing': 'current'})
+        self.assertTrue(result['success'], result)
+        self.assertIn('当前视图', result['_image_prompt'])
+        self.assertEqual(result['_viewport_image'], base64.b64encode(b'png-data').decode())
+        editor.setPwd.assert_not_called()
+        editor.setVisibleBounds.assert_not_called()
+        network.children.assert_not_called()
+        self.assertFalse(self._capture(hou, {'framing': 'current', 'node_paths': self.NODE_PATHS})['success'])
+
     def test_first_call_only_frames_and_leaves_the_grab_to_a_second_call(self):
         hou, editor, _ = self._scene(images=["before", "framed"])
         client = object.__new__(HoudiniMCP)
@@ -443,6 +470,17 @@ class CaptureNetworkTest(unittest.TestCase):
         self.assertEqual(
             editor.setPwd.call_args_list, [mock.call(network), mock.call(user_network)],
         )
+
+    def test_missing_panel_geometry_never_falls_back_to_desktop_capture(self):
+        hou, editor, _ = self._scene(images=[])
+        editor.qtScreenGeometry = None
+        for framing in ('current', 'fit'):
+            result = self._capture(hou, {'framing': framing})
+            self.assertEqual(result['failure_stage'], 'unsupported_host')
+            self.assertIn('get_network_structure', result['error'])
+            self.assertNotIn('_viewport_image', result)
+        hou.qt.mainWindow.assert_not_called()
+        editor.setVisibleBounds.assert_not_called()
 
     def test_hidden_network_editor_is_reported(self):
         hou, editor, _ = self._scene(images=[])

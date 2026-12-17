@@ -203,6 +203,7 @@ class SessionManagerMixin:
         self._conversation_history = []
         self._context_summary = ''
         self._ctx_anchor = None
+        self._ctx_ratio = 1.0
         self._last_auto_read_context = None
         self._current_response = None
         self._token_stats = new_token_stats
@@ -336,6 +337,7 @@ class SessionManagerMixin:
         self._context_summary = sdata.get('context_summary', '')
         anchor = sdata.get('context_anchor')
         self._ctx_anchor = dict(anchor) if isinstance(anchor, dict) else None
+        self._ctx_ratio = 1.0
         if isinstance(self._ctx_anchor, dict) and self._ctx_anchor.get('ratio'):
             try:
                 self._ctx_ratio = float(self._ctx_anchor['ratio'])

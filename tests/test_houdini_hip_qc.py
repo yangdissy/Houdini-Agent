@@ -3,6 +3,7 @@
 
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 from houdini_agent import skills
 
@@ -84,6 +85,68 @@ def test_evaluate_only_returns_selected_check_scope():
 
 def test_all_scope_includes_network_analysis():
     assert "network_analysis" in houdini_hip_qc._normalize_checks(["all"])
+
+
+def test_quick_qc_checks_all_rules_without_network_or_manual_report(monkeypatch):
+    hou = Mock()
+    hou.hipFile.path.return_value = "sq_sh_fx_v001.hip"
+    hou.applicationVersion.return_value = (20, 5)
+    hou.fps.return_value = 24
+    hou.playbar.frameRange.return_value = (1, 100)
+    node = Mock()
+    node.type.return_value.name.return_value = "null"
+    node.type.return_value.nameWithCategory.return_value = "Sop/null"
+    node.name.return_value = "OUT"
+    node.path.return_value = "/obj/fx/OUT"
+    node.parms.return_value = []
+    node.inputs.return_value = []
+    hou.node.return_value.allSubChildren.return_value = [node]
+    hou.fileReferences.return_value = [(None, "missing_{}.exr".format(index)) for index in range(100)]
+    hou.expandString.return_value = "same_missing_file.exr"
+    monkeypatch.setitem(sys.modules, "hou", hou)
+    exists = Mock(return_value=False)
+    monkeypatch.setattr(houdini_hip_qc.os.path, "exists", exists)
+
+    result = houdini_hip_qc.run(checks=["quick"], project_fps=24)
+
+    assert result["checks"] == ["scene_settings", "node_naming", "cache_paths", "file_naming",
+                                "external_references", "workflow_rules"]
+    assert result["status"] == "complete" and result["read_only"]
+    assert result["network_analysis"] is None
+    assert result["summary"] == {"pass": 8, "fail": 1, "uncertain": 2}
+    assert len(result["findings"]) == 3
+    missing = _by_item(result["findings"], "F3 外部引用")
+    assert missing["evidence"]["missing_references_count"] == 100
+    assert len(missing["evidence"]["missing_references"]) == 3
+    assert "missing_99.exr" not in str(result)
+    exists.assert_called_once_with("same_missing_file.exr")
+    node.parent.assert_not_called()
+    node.isNetwork.assert_not_called()
+    node.parms.assert_called_once_with()
+
+
+def test_quick_qc_preserves_cache_failures_and_samples_only_bad_paths(monkeypatch):
+    nodes = [{"path": "/obj/import", "name": "import", "type": "alembic", "parameters": {}}]
+    for index in range(10):
+        nodes.append({
+            "path": f"/obj/cache{index}", "name": f"cache{index}", "type": "filecache",
+            "parameters": {"file": "$HIP/geo/cache.$F4.bgeo.sc" if index < 5 else "D:/tmp/out.bgeo"},
+            "inputs": ["/obj/import"],
+        })
+    monkeypatch.setitem(sys.modules, "hou", object())
+    monkeypatch.setattr(houdini_hip_qc, "_collect_scene", lambda *args: _scene(key_nodes=nodes, scan_truncated=True))
+
+    quick = houdini_hip_qc.run(checks="quick")
+    detailed = houdini_hip_qc.run(checks=quick["checks"])
+
+    assert quick["summary"] == detailed["summary"]
+    assert _by_item(quick["findings"], "扫描完整性")["status"] == "uncertain"
+    assert _by_item(quick["findings"], "C4 缓存路径与扩展名")["evidence"] == {
+        "nodes": ["/obj/cache5", "/obj/cache6", "/obj/cache7"], "nodes_count": 5,
+    }
+    assert _by_item(quick["findings"], "W4 ABC 不要直接 File Cache")["evidence"]["connections_count"] == 10
+    assert "/obj/cache9" not in str(quick)
+    assert "/obj/cache9" in str(detailed)
 
 
 def test_scene_settings_reject_nonstandard_fps_without_project_standard():
@@ -506,12 +569,12 @@ def test_versioned_file_node_uses_configured_path_parameter():
         def type():
             return NodeType()
 
-        @staticmethod
-        def parms():
-            return [file_parm, ignored_parm]
+        parms = Mock(return_value=[file_parm, ignored_parm])
 
         @staticmethod
         def parm(name):
             return file_parm if name == "file" else None
 
-    assert houdini_hip_qc._path_parameters(Node(), True) == [file_parm]
+    node = Node()
+    assert houdini_hip_qc._path_parameters(node, True) == [file_parm]
+    node.parms.assert_not_called()

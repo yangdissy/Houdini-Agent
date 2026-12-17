@@ -1,17 +1,26 @@
 # -*- coding: utf-8 -*-
 """Runtime state and agent lifecycle helpers for AITab."""
 
+import logging
 import math
+import queue
 import re
 import threading
 import time
 from datetime import datetime
 
-from houdini_agent.qt_compat import QtCore
+from houdini_agent.qt_compat import QtCore, QtWidgets
 from houdini_agent.ui.i18n import tr
 from .thinking_stream_parser import ThinkingStreamParser
+from .session_state import SessionState
+from .harness_engine import HarnessRuntimeState
 from ..utils.dev_feature_toggles import DEV_FEATURE_TOGGLES, is_toggle_enabled
 from ..utils.memory_activation import strip_memory_usage
+
+
+def run_admission_closed(tab):
+    return (getattr(tab, '_agent_session_id', None) is not None
+            or getattr(tab, '_host_recovery_required', False) is True)
 
 
 class RuntimeStateMixin:
@@ -35,11 +44,21 @@ class RuntimeStateMixin:
         self._is_running = running
 
         if running:
+            self._discard_run_output = False
             self._agent_session_id = self._session_id
+            self._harness_state = HarnessRuntimeState(session_id=self._session_id)
+            self._pending_terminal_events = queue.Queue()
             self._agent_response = self._current_response
             self._agent_scroll_area = self.scroll_area
-            self._agent_history = self._conversation_history
-            self._agent_context_summary = getattr(self, '_context_summary', '')
+            anchor = getattr(self, '_ctx_anchor', None)
+            self._run_session = SessionState.from_legacy_dict(self._session_id, {
+                'conversation_history': self._conversation_history,
+                'context_summary': getattr(self, '_context_summary', ''),
+                'context_anchor': dict(anchor) if isinstance(anchor, dict) else None,
+                'token_stats': self._token_stats,
+                'created_at': getattr(self, '_session_created_at', None),
+            })
+            self._agent_history = self._run_session.conversation_history
             self._agent_token_stats = self._token_stats
             self._agent_todo_list = self.todo_list
             self._agent_chat_layout = self.chat_layout
@@ -77,7 +96,7 @@ class RuntimeStateMixin:
             except (RuntimeError, AttributeError):
                 pass
 
-            if self._agent_session_id and self._agent_session_id in self._sessions:
+            if not self._discard_run_output and self._agent_session_id in self._sessions:
                 session_state = self._sessions[self._agent_session_id]
                 session_state['current_response'] = self._agent_response
                 if self._agent_history is not None:
@@ -91,10 +110,11 @@ class RuntimeStateMixin:
             self._agent_response = None
             self._agent_scroll_area = None
             self._agent_history = None
-            self._agent_context_summary = ''
+            self._run_session = None
             self._agent_token_stats = None
             self._agent_todo_list = None
             self._agent_chat_layout = None
+            self._discard_run_output = False
 
         self._update_run_buttons()
 
@@ -264,8 +284,9 @@ class RuntimeStateMixin:
         current_is_running = (
             self._agent_session_id is not None
             and self._agent_session_id == self._session_id
+            and not getattr(self, '_discard_run_output', False)
         )
-        any_running = self._agent_session_id is not None
+        any_running = run_admission_closed(self)
         self.btn_stop.setVisible(current_is_running)
         self.btn_send.setVisible(not current_is_running)
         self.btn_send.setEnabled(not any_running)
@@ -281,11 +302,7 @@ class RuntimeStateMixin:
                 self.session_tabs.setTabText(i, label[len(self._TAB_RUNNING_PREFIX):])
 
     def _restore_update_mode(self):
-        """恢复 Houdini 更新模式（Agent 结束/错误/停止时调用）
-
-        无论恢复成功与否都清空 _pre_agent_update_mode，避免下一轮把
-        Agent 留下的 Manual 误当成"用户原模式"记录。
-        """
+        """Restore the user's mode; retain the snapshot on failure."""
         user_mode = getattr(self, '_pre_agent_update_mode', None)
         if user_mode is None:
             return
@@ -293,40 +310,77 @@ class RuntimeStateMixin:
             import hou  # type: ignore
             if hou.updateModeSetting() != user_mode:
                 hou.setUpdateMode(user_mode)
+                if hou.updateModeSetting() != user_mode:
+                    return False
         except Exception as e:
             print(f"[Cook Guard] 恢复 update mode 失败: {e}")
-        finally:
-            self._pre_agent_update_mode = None
+            return False
+        self._pre_agent_update_mode = None
+        return True
 
-    @QtCore.Slot()
-    def _on_agent_done(self, result=None):
-        if result is None:
-            pending_q = getattr(self, '_pending_agent_done_queue', None)
-            if pending_q is not None:
-                try:
-                    result = pending_q.get_nowait()
-                except Exception:
-                    result = None
-        if not isinstance(result, dict):
-            result = {}
-        self._fire_session_hook('on_session_end', self._agent_session_id or self._session_id)
-
+    def _finish_run_output(self):
         self._main_thread_busy = False
-        self._restore_update_mode()
+        executor = getattr(self, '_houdini_main_thread_executor', None)
+        try:
+            recovery_failed = (executor is not None and executor.is_blocked() is True) or self._restore_update_mode() is False
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to verify host recovery')
+            recovery_failed = True
+        if recovery_failed:
+            self._host_recovery_required = True
+            QtWidgets.QMessageBox.warning(self, 'Houdini Agent',
+                '无法确认 Houdini 操作已结束或更新模式已恢复。发送已禁用。请检查场景和 Update Mode 后重新打开面板。')
         try:
             self.thinking_bar.stop()
         except (RuntimeError, AttributeError):
             pass
+        if getattr(self, '_discard_run_output', False):
+            self._output_buffer = ''
+            self._pending_memory_reinforcement = None
+            self._set_running(False)
+            self._hideToolStatus.emit()
+            if self._pending_user_switch:
+                target_user = self._pending_user_switch
+                self._pending_user_switch = None
+                self._perform_user_switch(target_user)
+            return False
+        self._finish_thinking_stream()
+        if getattr(self, '_output_buffer', ''):
+            self._on_append_content(self._output_buffer)
+            self._output_buffer = ''
+        return True
+
+    @QtCore.Slot()
+    def _on_agent_finished(self):
+        try:
+            run_id, outcome, payload = self._pending_terminal_events.get_nowait()
+        except queue.Empty:
+            return
+        if self._agent_session_id is None or run_id != self._harness_state.run_id:
+            return
+        try:
+            if outcome == 'completed':
+                self._on_agent_done(payload)
+            elif outcome == 'stopped':
+                self._on_agent_stopped()
+            else:
+                self._on_agent_error(payload)
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to finalize run %s (%s)', run_id, outcome)
+        finally:
+            if self._agent_session_id is not None and self._harness_state.run_id == run_id:
+                self._set_running(False)
+
+    def _on_agent_done(self, result):
+        if not isinstance(result, dict):
+            result = {}
+        if not self._finish_run_output():
+            return
+        self._fire_session_hook('on_session_end', self._agent_session_id or self._session_id)
 
         response = self._agent_response or self._current_response
         history = self._agent_history if self._agent_history is not None else self._conversation_history
         stats = self._agent_token_stats or self._token_stats
-
-        self._finish_thinking_stream()
-
-        if hasattr(self, '_output_buffer') and self._output_buffer:
-            self._on_append_content(self._output_buffer)
-            self._output_buffer = ""
 
         try:
             if response:
@@ -348,8 +402,10 @@ class RuntimeStateMixin:
                 if clean.get('role') == 'assistant' and isinstance(clean.get('content'), str):
                     clean['content'] = strip_memory_usage(clean['content']).strip()
                 history.append(clean)
-            self._ctx_anchor = None
             target_sid = self._agent_session_id or self._session_id
+            if target_sid == self._session_id:
+                self._ctx_anchor = None
+                self._ctx_ratio = 1.0
             if target_sid in getattr(self, '_sessions', {}):
                 self._sessions[target_sid]['context_anchor'] = None
         elif new_messages:
@@ -614,18 +670,10 @@ class RuntimeStateMixin:
         self._maybe_generate_title(agent_sid, history)
 
     def _on_agent_error(self, error: str):
+        if not self._finish_run_output():
+            return
         if getattr(self, '_pending_memory_reinforcement', None):
             self._record_unknown_memory_recall()
-        self._main_thread_busy = False
-        self._restore_update_mode()
-        try:
-            self.thinking_bar.stop()
-        except (RuntimeError, AttributeError):
-            pass
-        self._finish_thinking_stream()
-        if hasattr(self, '_output_buffer') and self._output_buffer:
-            self._on_append_content(self._output_buffer)
-            self._output_buffer = ""
 
         response = self._agent_response or self._current_response
         try:
@@ -638,20 +686,13 @@ class RuntimeStateMixin:
 
         self._ensure_history_ends_with_assistant(f"[Error] {error}")
         self._set_running(False)
+        self._hideToolStatus.emit()
 
     def _on_agent_stopped(self):
+        if not self._finish_run_output():
+            return
         if getattr(self, '_pending_memory_reinforcement', None):
             self._record_unknown_memory_recall()
-        self._main_thread_busy = False
-        self._restore_update_mode()
-        try:
-            self.thinking_bar.stop()
-        except (RuntimeError, AttributeError):
-            pass
-        self._finish_thinking_stream()
-        if hasattr(self, '_output_buffer') and self._output_buffer:
-            self._on_append_content(self._output_buffer)
-            self._output_buffer = ""
 
         # ★ 若因用户手动操作 Houdini 而自动停止，用独立警示横幅显示原因，
         #   与 status_label("Stopped")/正文完全解耦，避免 finalize 时被

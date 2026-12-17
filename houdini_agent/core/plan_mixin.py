@@ -356,6 +356,8 @@ class PlanMixin:
     @QtCore.Slot()
     def _on_create_streaming_plan(self):
         """主线程：创建流式 Plan 预览卡片并插入聊天流"""
+        if getattr(self, '_discard_run_output', False) is True:
+            return
         try:
             # 如果已有旧的流式卡片则先移除
             if self._streaming_plan_card is not None:
@@ -420,7 +422,19 @@ class PlanMixin:
                 and self._active_plan_viewer is not None):
             return
         try:
-            if self._streaming_plan_card is not None:
+            plan_key = (self._session_id, plan_data.get('plan_id'))
+            index = -1
+            for position in range(self.chat_layout.count()):
+                previous = self.chat_layout.itemAt(position).widget()
+                if getattr(previous, '_plan_projection_key', None) != plan_key:
+                    continue
+                index = position
+                if previous.get_plan_data() == plan_data:
+                    self._active_plan_viewer = previous
+                    self._projected_plan_key = plan_key
+                    return
+                break
+            if index < 0 and self._streaming_plan_card is not None:
                 # ★ 原地升级：在流式骨架上补充 DAG + 按钮
                 card = self._streaming_plan_card
                 card.finalize_with_data(plan_data)
@@ -434,11 +448,14 @@ class PlanMixin:
                 viewer.planConfirmed.connect(self._on_plan_confirmed)
                 viewer.planRejected.connect(self._on_plan_rejected)
                 self._active_plan_viewer = viewer
-                self.chat_layout.insertWidget(self.chat_layout.count() - 1, viewer)
-            self._projected_plan_key = (
-                self._session_id, plan_data.get('plan_id')
-            )
-            self._scroll_to_bottom(force=True)
+                if index >= 0:
+                    self.chat_layout.removeWidget(previous)
+                    previous.deleteLater()
+                self.chat_layout.insertWidget(index if index >= 0 else self.chat_layout.count() - 1, viewer)
+            self._active_plan_viewer._plan_projection_key = plan_key
+            self._projected_plan_key = plan_key
+            if index < 0:
+                self._scroll_to_bottom(force=True)
         except Exception as e:
             print(f"[Plan] Render PlanViewer error: {e}")
 
@@ -463,6 +480,9 @@ class PlanMixin:
 
     def _on_plan_confirmed(self, plan_data: dict):
         """用户点击 Confirm 按钮 → 启动执行阶段"""
+        from .runtime_state_mixin import run_admission_closed
+        if run_admission_closed(self):
+            return
         try:
             plan_data = self._get_plan_manager().confirm_plan(self._session_id)
         except Exception as exc:
@@ -483,7 +503,8 @@ class PlanMixin:
         if self._active_plan_viewer:
             self._active_plan_viewer.set_confirmed()
 
-        # 构造执行提示消息
+        # A model-generated plan title is not user consent to capture a panel.
+        user_message = self._latest_user_message()
         exec_msg = tr('ai.plan_confirmed_msg', plan_data.get('title', 'Plan'))
         self._conversation_history.append({
             'role': 'user', 'content': exec_msg
@@ -496,7 +517,7 @@ class PlanMixin:
                 'type': 'confirmed_plan',
                 'plan_data': plan_data,
             },
-        }, user_message=exec_msg)
+        }, user_message=user_message)
 
     def _on_plan_rejected(self):
         """用户点击 Reject 按钮 → 持久化拒绝并保留 Plan 文件"""

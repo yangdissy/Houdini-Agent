@@ -6,6 +6,8 @@ import os
 import shutil
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,20 +42,64 @@ def build_manifest(manifest_tabs: Sequence[dict], requested_id: str) -> dict:
     }
 
 
-def atomic_write_json(path: Path, data: dict, indent: int = 2) -> None:
-    temp_path = path.with_name(f'.{path.name}.tmp')
+def _clear_token(cache_dir: Path) -> Optional[str]:
     try:
-        with open(temp_path, 'w', encoding='utf-8') as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=indent)
+        with (cache_dir / CLEAR_MARKER_NAME).open(encoding='utf-8') as stream:
+            marker = json.load(stream)
+    except (FileNotFoundError, ValueError):
+        return None
+    token = marker.get('cleared_at') if isinstance(marker, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _manifest_for_save(cache_dir: Path, tabs: Sequence[dict], requested_id: str) -> dict:
+    manifest = build_manifest(tabs, requested_id)
+    if tabs:
+        token = _clear_token(cache_dir)
+        if token:
+            # This publication supersedes this specific clear, not a subsequent one.
+            manifest['supersedes_clear'] = token
+    return manifest
+
+
+def atomic_write_json(path: Path, data: dict, indent: int = 2) -> None:
+    staged = _stage_json(path, data, indent)
+    try:
+        os.replace(str(staged), str(path))
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _same_json_value(disk, current) -> bool:
+    # Python 的 == 会把嵌套的 true、1、1.0 视为相等；JSON 写回不能混淆它们。
+    if disk is current:
+        return True
+    kind = type(disk)
+    if kind is not type(current):
+        return False
+    if kind is dict:
+        return (list(disk) == list(current)
+                and all(_same_json_value(value, current[key]) for key, value in disk.items()))
+    if kind is list:
+        return len(disk) == len(current) and all(_same_json_value(a, b) for a, b in zip(disk, current))
+    if kind is float:
+        return repr(disk) == repr(current)  # 包括 -0.0、NaN。
+    return disk == current
+
+
+def _stage_json(path: Path, data: dict, indent: int = 2) -> Path:
+    # 恢复流程不会读取 .stage；不必再为它创建第二个临时文件。
+    staged = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.stage')
+    stream = staged.open('x', encoding='utf-8')
+    try:
+        with stream:
+            stream.write(json.dumps(data, ensure_ascii=False, indent=indent))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(str(temp_path), str(path))
-    except Exception:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
+    except BaseException:
+        staged.unlink(missing_ok=True)
         raise
+    return staged
 
 
 def replace_file(source: Path, target: Path) -> None:
@@ -62,19 +108,19 @@ def replace_file(source: Path, target: Path) -> None:
 
 def write_manifest(cache_dir: Path, manifest_tabs: Sequence[dict], requested_id: str,
                    indent: int = 2) -> None:
-    atomic_write_json(cache_dir / MANIFEST_NAME, build_manifest(manifest_tabs, requested_id), indent)
+    atomic_write_json(cache_dir / MANIFEST_NAME, _manifest_for_save(cache_dir, manifest_tabs, requested_id), indent)
     _update_clear_marker(cache_dir, bool(manifest_tabs))
 
 
 def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                    tabs: Sequence[Tuple[str, str]], requested_id: str,
                    replace: Callable[[Path, Path], None] = replace_file) -> bool:
-    """Stage all records, publish sessions first, and roll them back on failure."""
+    """暂存变更的记录，先发布会话，再发布清单；发布失败时回滚。"""
     manifest_tabs = []
     staged_files = []
     empty_files = []
     manifest_target = cache_dir / MANIFEST_NAME
-    staged_manifest = cache_dir / f'.{manifest_target.name}.{uuid.uuid4().hex}.stage'
+    staged_manifest = None
 
     backups = []
     retained_backups = set()
@@ -87,27 +133,33 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
             if not state.conversation_history:
                 empty_files.append(target)
                 continue
-            staged = cache_dir / f'.{target.name}.{uuid.uuid4().hex}.stage'
-            staged_files.append((staged, target, state))
-            atomic_write_json(staged, state.to_cache_record().to_cache_data())
+            record = state.to_cache_record().to_cache_data()
             manifest_tabs.append({'session_id': sid, 'tab_label': label, 'file': target.name})
-        atomic_write_json(staged_manifest, build_manifest(manifest_tabs, requested_id))
+            try:
+                existing = json.loads(target.read_bytes().decode('utf-8'))
+            except FileNotFoundError:
+                pass
+            else:
+                if _same_json_value(existing, record):
+                    continue
+            staged_files.append((_stage_json(target, record), target, record))
+        staged_manifest = _stage_json(manifest_target, _manifest_for_save(cache_dir, manifest_tabs, requested_id))
 
-        for staged, target, state in staged_files:
+        for staged, target, record in staged_files:
             backup = cache_dir / f'.{target.name}.{uuid.uuid4().hex}.rollback'
-            if target.exists():
-                with target.open(encoding='utf-8') as stream:
-                    existing = json.load(stream)
-                history = state.conversation_history
+            try:
+                existing = json.loads(target.read_bytes().decode('utf-8'))
+            except FileNotFoundError:
+                backup = None
+            else:
+                history = record['conversation_history']
                 saved_history = existing.get('conversation_history', [])
-                if (existing.get('session_id') == state.session_id
-                        and existing.get('created_at') == state.created_at
+                if (existing.get('session_id') == record['session_id']
+                        and existing.get('created_at') == record['created_at']
                         and len(saved_history) > len(history)
-                        and saved_history[:len(history)] == history):
+                        and _same_json_value(saved_history[:len(history)], history)):
                     continue
                 shutil.copy2(str(target), str(backup))
-            else:
-                backup = None
             backups.append((target, backup))
             replace(staged, target)
         replace(staged_manifest, manifest_target)
@@ -124,19 +176,19 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                             break
                         except PermissionError:
                             if attempt == 4:
-                                retained_backups.add(backup)
-                                print(f'[Cache] Rollback failed; old data retained at {backup}')
-                            else:
-                                time.sleep(0.05)
-            except OSError:
-                pass
+                                raise
+                            time.sleep(0.05)
+            except OSError as exc:
+                if backup is not None:
+                    retained_backups.add(backup)
+                    print(f'[Cache] Rollback failed; old data retained at {backup}: {exc}')
         raise
     finally:
         for staged, _, _ in staged_files:
             if staged.exists():
                 staged.unlink()
-        if staged_manifest.exists():
-            staged_manifest.unlink()
+        if staged_manifest is not None:
+            staged_manifest.unlink(missing_ok=True)
         for _, backup in backups:
             if backup is not None and backup not in retained_backups and backup.exists():
                 backup.unlink()
@@ -154,9 +206,7 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
 def load_restore_plan(cache_dir: Path, orphan_scan: Optional[bool] = None) -> WorkspaceRestorePlan:
     """Load plain records according to the existing clear-marker/orphan policy."""
     manifest_path = cache_dir / MANIFEST_NAME
-    if (cache_dir / CLEAR_MARKER_NAME).exists():
-        return WorkspaceRestorePlan('', [], manifest_path.exists(), cleared=True)
-
+    has_clear_marker = (cache_dir / CLEAR_MARKER_NAME).exists()
     manifest_exists = manifest_path.exists()
     manifest = {}
     tabs_info = []
@@ -164,6 +214,13 @@ def load_restore_plan(cache_dir: Path, orphan_scan: Optional[bool] = None) -> Wo
         with open(manifest_path, 'r', encoding='utf-8') as stream:
             manifest = json.load(stream)
         tabs_info = list(manifest.get('tabs', []) or [])
+
+    if has_clear_marker:
+        token = _clear_token(cache_dir)
+        if not tabs_info or not token or manifest.get('supersedes_clear') != token:
+            return WorkspaceRestorePlan('', [], manifest_exists, cleared=True)
+        # Only the listed tabs supersede the clear; unlisted files remain cleared.
+        orphan_scan = False
 
     should_scan = not manifest_exists if orphan_scan is None else bool(orphan_scan)
     if should_scan:

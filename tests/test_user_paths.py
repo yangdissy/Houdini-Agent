@@ -4,6 +4,41 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from shared.user_paths import UserPaths
+from houdini_agent.utils.visual_review_settings import is_auto_visual_review_enabled, set_auto_visual_review_enabled
+
+
+class VisualReviewSettingsTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = mock.patch('shared.user_paths.get_repo_root', return_value=directory.name)
+        root.start()
+        self.addCleanup(root.stop)
+        self.alice = UserPaths('Alice')
+        self.bob = UserPaths('Bob')
+        for user in (self.alice, self.bob):
+            user.user_root.mkdir(parents=True)
+
+    def test_new_user_defaults_on_but_opt_out_persists_only_for_that_user(self):
+        self.assertIs(is_auto_visual_review_enabled(self.alice), True)
+        self.assertEqual(list(self.alice.user_root.iterdir()), [])
+        set_auto_visual_review_enabled(self.alice, False)
+        self.assertIs(is_auto_visual_review_enabled(self.bob), True)
+        self.assertIs(is_auto_visual_review_enabled(UserPaths('ALICE')), False)
+        set_auto_visual_review_enabled(self.alice, True)
+        self.assertIs(is_auto_visual_review_enabled(UserPaths('Alice')), True)
+
+    def test_invalid_unreadable_or_unavailable_settings_fail_closed(self):
+        set_auto_visual_review_enabled(self.alice, False)
+        path, = self.alice.user_root.iterdir()
+        for raw in (b'', b'\xff', b'[]', b'{}', b'{"enabled":"false"}', b'{"enabled":1}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertIs(is_auto_visual_review_enabled(self.alice), False)
+        with mock.patch.object(Path, 'read_text', side_effect=PermissionError):
+            self.assertIs(is_auto_visual_review_enabled(self.alice), False)
+        self.assertIs(is_auto_visual_review_enabled(UserPaths('unavailable')), False)
+        self.assertIs(is_auto_visual_review_enabled(None), False)
 
 
 class UserMemoryPathTest(unittest.TestCase):

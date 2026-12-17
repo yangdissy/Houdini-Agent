@@ -17,7 +17,12 @@ class ToolResultStore:
         self._threshold = max(1, int(threshold))
 
     def archive_if_large(self, tool_name: str, result: dict) -> dict:
-        payload = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        # 截图是本轮视觉消息的附件，不是需要归档、分页或塞入工具正文的文本。
+        attachment = {}
+        if tool_name in {'capture_network', 'capture_viewport', 'visual_review'} and result.get('_viewport_image'):
+            attachment = {key: result[key] for key in ('_viewport_image', '_image_media_type', '_image_prompt') if key in result}
+        record = {key: value for key, value in result.items() if key not in attachment} if attachment else result
+        payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
         size = len(payload.encode("utf-8"))
         if size <= self._threshold:
             return result
@@ -30,7 +35,7 @@ class ToolResultStore:
             "tool_name": str(tool_name),
             "sha256": sha256,
             "size": size,
-            "result": result,
+            "result": record,
         }
         self._root.mkdir(parents=True, exist_ok=True)
         target = self._path(result_ref)
@@ -45,11 +50,12 @@ class ToolResultStore:
             "size": size,
             "sha256": sha256,
             "content_type": "application/json",
+            **attachment,
             **({"operation_receipt": result["operation_receipt"]} if "operation_receipt" in result else {}),
             **{key: result[key] for key in (
                 "audit_status", "audit_warning", "audit_call_id", "replay_safe", "operation_id", "request_ref",
                 "scene_consistency", "thread_still_running", "verification", "error_code",
-                "execution_stage", "recommended_next_action",
+                "execution_stage", "recommended_next_action", "camera_path", "camera_paths", "network_path", "fingerprint",
             ) if key in result},
         }
 

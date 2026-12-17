@@ -63,6 +63,24 @@ class _ThreadStub:
 
 
 class HarnessExecutionBoundaryTest(unittest.TestCase):
+    def test_registered_scene_tool_only_reaches_main_thread_when_authorized(self):
+        tab = self._make_tab()
+        del tab._execute_tool_impl
+        tab._showToolStatus = _SignalStub()
+        tab._hideToolStatus = _SignalStub()
+        args = {'parent_path': '/obj', 'node_type': 'geo'}
+        with patch.object(tab, '_execute_tool_in_main_thread', return_value={'success': True}) as dispatch:
+            tab._agent_mode = True
+            allowed = tab._execute_tool_with_todo('create_node', **args)
+            self.assertTrue(allowed['success'], allowed)
+            dispatch.assert_called_once_with('create_node', args)
+
+            tab._agent_mode = False
+            denied = tab._execute_tool_with_todo('create_node', **args)
+            self.assertFalse(denied['success'], denied)
+            self.assertIn('ask', denied['error'].lower())
+            dispatch.assert_called_once_with('create_node', args)
+
     def test_web_dispatch_uses_same_governed_audit_chain(self):
         import threading
         from types import SimpleNamespace
@@ -221,6 +239,21 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(confirmations[0][0], "execute_shell")
 
+    def test_governed_capture_preserves_image_when_text_is_archived(self):
+        tab = self._make_tab()
+        tab._agent_mode = True
+        image = 'QUJD' * 6000
+        diagnostics = []
+        tab._append_session_diagnostics_records = lambda rows, **kwargs: diagnostics.extend(rows)
+        tab._execute_tool_impl = lambda *args, **kwargs: {
+            'success': True, 'result': 'details' * 3000, '_viewport_image': image,
+            '_image_media_type': 'image/png', '_image_prompt': '检查截图'}
+        result = AITab._execute_tool_with_todo(tab, 'capture_network', framing='current')
+        self.assertTrue(result['success'], result.get('error'))
+        self.assertTrue(result['stored'])
+        self.assertEqual(result['_viewport_image'], image)
+        self.assertNotIn(image, repr(diagnostics))
+
     def test_archival_failure_preserves_successful_tool_result(self):
         tab = self._make_tab()
         tab._agent_mode = True
@@ -252,8 +285,90 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error"], "original error")
 
-    def test_start_agent_run_captures_user_message_in_thread_params(self):
+    def test_worker_budgets_and_schedules_with_the_same_turn_capture_scope(self):
+        from queue import Queue
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from houdini_agent.core.visual_acceptance import CAPTURE_TOOLS, capture_permission_for_request
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        schemas = [{'type': 'function', 'function': {'name': n, 'description': n, 'parameters': {}}}
+                   for n in sorted(CAPTURE_TOOLS | {'inspect_node'})]
+        registry = ToolRegistry()
+        registry.register_core_tools(schemas)
+        run = Mock()
+        run._run_session = SimpleNamespace(session_id='offline', context_anchor={}, context_summary='')
+        run._harness_state = SimpleNamespace(run_id='run', session_id='offline', audit_state={})
+        run._pending_terminal_events = Queue()
+        run._cached_prompt_no_think = 'base'
+        run._get_personality_injection.return_value = run._get_user_rules_injection.return_value = ''
+        run._build_manual_mode_directive.return_value = run._get_context_reminder.return_value = ''
+        run._auto_rag_retrieve.return_value = run._activate_long_term_memory.return_value = ''
+        run._fix_message_alternation.side_effect = lambda messages: messages
+        run._memory_initialized = run._auto_optimize = False
+        run._SILENT_TOOLS = run._PLAN_SILENT_TOOLS = set()
+        run._agent_run_limits.return_value = {}
+        run._get_plan_manager.return_value.get_plan_for_context.return_value = ''
+        run._select_agent_tools_for_message.return_value = schemas  # Prewarm even the forbidden tools.
+        run.token_optimizer.calculate_message_tokens.return_value = 100
+        run.client.is_stop_requested.return_value = False
+        run.client.agent_loop_auto.return_value = {'ok': True}
+        graph, view = {'capture_network'}, {'capture_viewport'}
+        cases = [
+            ('agent', True, '禁止自动截取视口画面', set(), False),
+            ('agent', False, '截图功能怎么用？', set(), False),
+            ('agent', True, '请截图，只截节点图', graph, True),
+            ('plan_executing', True, '请截图，只截镜头', view, True),
+            ('agent', False, '请截图，只截节点图', graph, False),
+            ('ask', True, '截图功能怎么用？', set(), False),
+            ('plan_planning', True, '调整镜头', set(), False),
+            ('ask', False, '请截图，只截镜头', view, False),
+        ]
+        for mode, setting, message, allowed, auto_gate in cases:
+            with self.subTest(mode=mode, message=message, setting=setting):
+                run.token_optimizer.calculate_message_tokens.reset_mock()
+                run._run_session.conversation_history = [{'role': 'user', 'content': message}]
+                with patch('houdini_agent.utils.tool_registry.get_tool_registry', return_value=registry), patch(
+                    'houdini_agent.core.send_orchestrator_mixin.capture_permission_for_request',
+                    wraps=capture_permission_for_request,
+                ) as resolve, patch('houdini_agent.core.agent_execution.capture_permission_for_request',
+                                    side_effect=AssertionError('scope recalculated')), patch(
+                    'houdini_agent.core.agent_execution.VisualAcceptance',
+                ) as gate:
+                    SendOrchestratorMixin._run_agent(run, dict(
+                        provider='offline', model='offline', use_agent=mode != 'ask', use_web=False,
+                        use_think=False, plan_mode=mode == 'plan_planning', context_limit=16000,
+                        execution_context={'type': 'confirmed_plan'} if mode == 'plan_executing' else {},
+                        user_message=message, auto_visual_review=setting,
+                    ))
+                _, outcome, result = run._pending_terminal_events.get_nowait()
+                self.assertEqual(outcome, 'completed', result)
+                resolve.assert_called_once_with(setting, message, mode)
+                if auto_gate:
+                    gate.assert_called_once_with(True, message, allowed_tools=allowed)
+                else:
+                    gate.assert_not_called()
+                calls = run.token_optimizer.calculate_message_tokens.call_args_list
+                self.assertTrue(calls)
+                for budget_call in calls:
+                    messages, tools = budget_call.args
+                    prompt = messages[0]['content']
+                    self.assertIn('Automatic visual review this turn: %s.' % ('on' if auto_gate else 'off'), prompt)
+                    self.assertIn('setting: %s.' % ('on' if setting else 'off'), prompt)
+                    self.assertEqual({n for n in CAPTURE_TOOLS if n in prompt}, allowed)
+                    self.assertEqual({t['function']['name'] for t in tools} & CAPTURE_TOOLS, allowed)
+
+    def test_start_agent_run_snapshots_visual_review_and_user_message(self):
+        from shared.user_paths import UserPaths
+        from houdini_agent.utils.visual_review_settings import set_auto_visual_review_enabled
+
         tab = self._make_tab()
+        with patch('shared.user_paths.get_repo_root', return_value=tab._cache_dir):
+            alice, bob = UserPaths('Alice'), UserPaths('Bob')
+        for user in (alice, bob):
+            user.user_root.mkdir(parents=True)
+        tab._user_paths = alice
+        set_auto_visual_review_enabled(alice, False)
         tab._current_user_message = "上一轮消息"
         tab._capture_pre_agent_update_mode = lambda: None
         tab._update_context_stats = lambda: None
@@ -273,12 +388,17 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
         with patch("houdini_agent.core.send_orchestrator_mixin.threading.Thread", _ThreadStub):
             SendOrchestratorMixin._start_agent_run(
-                tab, inject_scene=False, user_message="记住上面这次的回答"
+                tab, {'auto_visual_review': True}, inject_scene=False, user_message="记住上面这次的回答"
             )
+            first = _ThreadStub.last_args[0]
+            self.assertEqual(tab._current_user_message, "记住上面这次的回答")
+            set_auto_visual_review_enabled(alice, True)
+            tab._user_paths = bob
+            SendOrchestratorMixin._start_agent_run(tab, inject_scene=False, user_message='下一次')
 
-        params = _ThreadStub.last_args[0]
-        self.assertEqual(params["user_message"], "记住上面这次的回答")
-        self.assertEqual(tab._current_user_message, "记住上面这次的回答")
+        self.assertIs(first['auto_visual_review'], False)
+        self.assertEqual(first['user_message'], "记住上面这次的回答")
+        self.assertIs(_ThreadStub.last_args[0]['auto_visual_review'], True)
 
     def test_empty_geometry_after_cook_blocks_validation_signal(self):
         tab = self._make_tab()

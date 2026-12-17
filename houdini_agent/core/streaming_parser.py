@@ -18,6 +18,12 @@ from .thinking_stream_parser import ThinkingStreamParser
 from ..ui.i18n import tr
 
 
+def response_for_output(tab):
+    if getattr(tab, '_discard_run_output', False) is True:
+        return None
+    return tab._agent_response or tab._current_response
+
+
 class StreamingParserMixin:
     """<think> 标签流式解析、自适应缓冲输出、思考区块管理"""
 
@@ -32,7 +38,7 @@ class StreamingParserMixin:
         _emit_normal_content 中经过了 <think> 标签过滤和伪造检测。
         这里只负责将文本交给 UI 控件显示，不做额外过滤。
         """
-        resp = self._agent_response or self._current_response
+        resp = response_for_output(self)
         if not text or not resp:
             return
         # ★ 修复：不丢弃包含换行符的 chunk
@@ -51,7 +57,7 @@ class StreamingParserMixin:
 
     def _on_content_with_limit(self, text: str):
         """处理内容追加，解析 <think> 标签，分离思考和正式内容"""
-        if not text:
+        if not text or getattr(self, '_discard_run_output', False) is True:
             return
 
         # 初始化输出缓冲
@@ -105,7 +111,7 @@ class StreamingParserMixin:
     def _finalize_thinking_main_thread(self):
         """[主线程] 实际执行 finalize 思考区块并停止计时器"""
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp and resp._has_thinking:
                 if not resp.thinking_section._finalized:
                     resp.thinking_section.finalize()
@@ -126,7 +132,7 @@ class StreamingParserMixin:
         if not getattr(self, '_is_running', False):
             return  # Agent 已停止，忽略延迟到达的信号
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp and resp._has_thinking:
                 ts = resp.thinking_section
                 if ts._finalized:
@@ -269,7 +275,7 @@ class StreamingParserMixin:
         if not getattr(self, '_is_running', False):
             return  # Agent 已停止，忽略延迟到达的信号
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp:
                 resp.add_thinking(text)
                 # ★ 首次思考内容 → 启动输入框上方思考指示条
@@ -281,7 +287,7 @@ class StreamingParserMixin:
 
     def _on_add_status(self, text: str):
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp:
                 resp.add_status(text)
                 self._scroll_agent_to_bottom(force=False)
@@ -290,7 +296,7 @@ class StreamingParserMixin:
 
     def _on_update_thinking(self):
         try:
-            resp = self._agent_response or self._current_response
+            resp = response_for_output(self)
             if resp:
                 resp.update_thinking_time()
                 # ★ 同步更新输入框上方思考指示条的时间

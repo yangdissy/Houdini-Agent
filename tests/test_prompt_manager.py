@@ -103,7 +103,7 @@ def test_core_prompt_requires_result_verification_at_task_completion():
     assert 'final Plan step' in prompt
     assert 'reuse a successful verify_network result' in prompt
     assert 'call verify_network once' in prompt
-    assert 'call visual_review exactly once' in prompt
+    assert 'let the host schedule the appropriate final panel capture' in prompt
     assert 'Do not call run_skill("verify_agent_result")' in prompt
     assert 'run_skill(skill_name="verify_agent_result"' not in prompt
     assert 'temporary_auto_validate_geometry' in prompt
@@ -152,7 +152,8 @@ def test_visual_verification_is_conditional_in_core_full_and_fallback(monkeypatc
             )
             prompt = ''.join(section.content for section in sections)
 
-        assert 'For vision-capable models, call visual_review exactly once' in prompt
+        assert 'Do not wait for the user to request a screenshot' in prompt
+        assert 'legibility, overlap and wiring' in prompt
         assert 'visual_observations as not reviewed' in prompt
         assert 'visual verdict as inconclusive' in prompt
         assert 'Do not automatically capture_viewport' in prompt

@@ -244,6 +244,28 @@ class GeometryValidationSignalsTest(unittest.TestCase):
             "temporary_auto_validate",
         )
 
+    def test_verify_report_and_signal_share_one_geometry_read(self):
+        from unittest.mock import Mock
+
+        for geometry in (_Geometry(4, 2, 8), None):
+            with self.subTest(geometry=geometry):
+                node = _Node(geometry)
+                node.geometry = Mock(return_value=geometry)
+                if geometry is None:
+                    node.geometry.side_effect = RuntimeError('读取失败')
+                mcp_client.hou = _HouStub(_UpdateMode.AutoUpdate, {'/obj/geo1': _ParentNode(node)})
+                client = object.__new__(mcp_client.HoudiniMCP)
+                result = client._tool_verify_network({'parent_path': '/obj/geo1'})
+                node.geometry.assert_called_once_with()
+                self.assertEqual(node.cook_calls, [False])
+                signal = result['validation_signal']
+                if geometry is None:
+                    self.assertIsNone(signal['display_geometry_empty'])
+                    self.assertNotIn('display_geometry', signal)
+                else:
+                    self.assertIn('points=4, prims=2, vertices=8', result['result'])
+                    self.assertEqual(signal['display_geometry'], {'points': 4, 'prims': 2, 'vertices': 8})
+
     def test_temporary_auto_validate_geometry_restores_update_mode(self):
         hou_stub = _HouStub(_UpdateMode.Manual)
         mcp_client.hou = hou_stub

@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
+from .visual_acceptance import CAPTURE_TOOLS, CapturePermission
 from houdini_agent.utils.token_optimizer import (
     ContextAssembly,
     ContextPruneResult,
@@ -48,20 +49,25 @@ class ToolExposureState:
 
     def __init__(self, registry, initial_tools: Sequence[dict], mode: str = "agent",
                  use_web: bool = True, supports_vision: bool = True,
-                 max_schema_tokens: int = 16000, record_event=None):
+                 max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
+                 capture_permission: Optional[CapturePermission] = None):
         from houdini_agent.utils.token_optimizer import TokenOptimizer
 
         self.registry = registry
         self.mode = mode
         self.use_web = use_web
         self.supports_vision = supports_vision
+        # None preserves legacy unscoped callers. An explicit empty scope must
+        # stay empty through dependency expansion, discovery, and gate retries.
+        self.capture_permission = capture_permission if allow_capture else CapturePermission(frozenset(), False)
         self.max_schema_tokens = max_schema_tokens
         self._record_event = record_event
         self._lock = threading.RLock()
         self._counter = TokenOptimizer().calculate_message_tokens
         initial_names = {tool.get("function", {}).get("name", "") for tool in initial_tools}
         initial_names = registry._expand_tool_dependencies(initial_names)
-        self._names = [meta["name"] for meta in registry.list_all() if meta["name"] in initial_names]
+        self._names = [meta["name"] for meta in registry.list_all()
+                       if meta["name"] in initial_names and self._allowed(meta["name"])]
         initial_tokens = self._counter([], tools=self.snapshot())
         if initial_tokens > self.max_schema_tokens:
             minimum = {"search_tool_contracts"}
@@ -83,6 +89,9 @@ class ToolExposureState:
     def _allowed(self, name: str) -> bool:
         if self.registry.policy.error or not self.registry.is_tool_allowed_in_mode(name, self.mode):
             return False
+        if name in CAPTURE_TOOLS and self.capture_permission is not None:
+            if name not in self.capture_permission.allowed_tools:
+                return False
         if not self.use_web and name in {"web_search", "fetch_webpage"}:
             return False
         return self.supports_vision or name not in ("visual_review", "capture_network")

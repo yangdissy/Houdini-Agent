@@ -1673,8 +1673,10 @@ class NodeOperationLabel(QtWidgets.QWidget):
             self._diff_widget.collapse()
     
     def _on_undo(self):
-        if self._decided:
-            return
+        if not self._decided:
+            self.undoRequested.emit()
+
+    def mark_undone(self):
         self._decided = True
         self._undo_btn.setVisible(False)
         self._keep_btn.setVisible(False)
@@ -1683,7 +1685,6 @@ class NodeOperationLabel(QtWidgets.QWidget):
         self._status_label.style().unpolish(self._status_label)
         self._status_label.style().polish(self._status_label)
         self._status_label.setVisible(True)
-        self.undoRequested.emit()
         self.decided.emit()
     
     def _on_keep(self):

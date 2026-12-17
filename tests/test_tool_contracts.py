@@ -28,10 +28,18 @@ class CoreToolContractTest(unittest.TestCase):
         self.registry.register_core_tools(HOUDINI_TOOLS)
 
     def test_tool_schema_names_match_registry_names(self):
-        for meta in self.registry._tools.values():
-            with self.subTest(tool=meta.name):
-                self.assertEqual(meta.schema.get("type"), "function")
-                self.assertEqual(meta.schema.get("function", {}).get("name"), meta.name)
+        declared = [schema["function"]["name"] for schema in HOUDINI_TOOLS]
+        registered = [entry["name"] for entry in self.registry.list_all()]
+        self.assertCountEqual(declared, registered)
+        for schema in HOUDINI_TOOLS:
+            name = schema["function"]["name"]
+            with self.subTest(tool=name):
+                self.assertTrue(name.strip())
+                self.assertEqual(schema["type"], "function")
+                meta = self.registry.get_meta(name)
+                self.assertEqual(meta.name, name)
+                self.assertEqual(meta.source, "core")
+                self.assertEqual(meta.schema, schema)
 
     def test_all_core_tools_have_descriptions(self):
         for meta in self.registry._tools.values():

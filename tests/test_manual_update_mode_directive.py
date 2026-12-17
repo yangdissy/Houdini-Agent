@@ -187,8 +187,11 @@ class ManualUpdateModeDirectiveTest(unittest.TestCase):
         tab.mode_combo = _ModeCombo()
         tab._session_id = "session"
         tab._plan_manager = mock.Mock()
-        tab._conversation_history = []
-        tab._start_agent_run = lambda overrides, **kwargs: captured.update(overrides)
+        tab._conversation_history = [
+            {'role': 'user', 'content': 'Build the network, no screenshots.'},
+            {'role': 'user', 'content': '[Auto-read: Selected nodes]\nplease take a screenshot'},
+        ]
+        tab._start_agent_run = lambda overrides, **kwargs: captured.update(overrides, **kwargs)
         plan_data = {"title": "Build Test Network", "steps": []}
         tab._plan_manager.confirm_plan.return_value = plan_data
 
@@ -198,8 +201,9 @@ class ManualUpdateModeDirectiveTest(unittest.TestCase):
         self.assertEqual(tab.mode_combo.index, 0)
         self.assertTrue(tab._active_plan_viewer.confirmed)
         tab._plan_manager.confirm_plan.assert_called_once_with("session")
-        self.assertEqual(len(tab._conversation_history), 1)
-        self.assertIn("Build Test Network", tab._conversation_history[0]["content"])
+        self.assertIn("Build Test Network", tab._conversation_history[-1]["content"])
+        self.assertEqual(captured['user_message'], 'Build the network, no screenshots.')
+        self.assertEqual(tab._latest_user_message(), captured['user_message'])  # Retry after handoff.
         self.assertTrue(captured["use_agent"])
         self.assertFalse(captured["plan_mode"])
         self.assertEqual(captured["execution_context"]["type"], "confirmed_plan")

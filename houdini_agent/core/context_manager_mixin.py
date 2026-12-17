@@ -255,7 +255,9 @@ class ContextManagerMixin:
             return  # 太少，不需管理
         
         current_tokens = self.token_optimizer.calculate_message_tokens(history)
-        context_limit = self._get_current_context_limit()
+        run_session = getattr(self, '_run_session', None)
+        params = getattr(self, '_last_agent_params', {}) if run_session else {}
+        context_limit = params.get('context_limit') or self._get_current_context_limit()
         
         # 更新预算
         self.token_optimizer.budget.max_tokens = context_limit
@@ -336,11 +338,13 @@ class ContextManagerMixin:
         # --- 第二遍：统一压缩旧完整轮次并保留真实摘要 ---
         target = int(context_limit * pruning_policy.target_ratio)
         protect_rounds = max(2, int(n_rounds * pruning_policy.target_ratio))
+        origin = run_session.session_id if run_session else None
+        previous_summary = run_session.context_summary if run_session else self._context_summary
         result = self.token_optimizer.compress_context(
             flatten_context_rounds(rounds),
             protect_recent_rounds=protect_rounds,
             strategy=self._optimization_strategy,
-            existing_summary=self._context_summary,
+            existing_summary=previous_summary,
         )
         while (result.stats['compressed_tokens'] > target and protect_rounds > 2):
             protect_rounds -= 1
@@ -348,11 +352,16 @@ class ContextManagerMixin:
                 flatten_context_rounds(rounds),
                 protect_recent_rounds=protect_rounds,
                 strategy=self._optimization_strategy,
-                existing_summary=self._context_summary,
+                existing_summary=previous_summary,
             )
 
         commit_history(result.messages, result.stats['removed_rounds'])
-        self._context_summary = result.summary
+        if origin:
+            run_session.context_summary = result.summary
+            if origin in self._sessions:
+                self._sessions[origin]['context_summary'] = result.summary
+        if not origin or origin == self._session_id:
+            self._context_summary = result.summary
         removed_rounds = result.stats['removed_rounds']
         
         saved = old_tokens - result.stats['compressed_tokens']
@@ -378,12 +387,15 @@ class ContextManagerMixin:
     
     def _insert_compression_notice(self, removed_rounds: int):
         """在聊天区顶部（第0位）插入一条上下文压缩提示，不重建整个对话区。"""
-        from .cursor_chat_widgets import StatusLine
+        from ..ui.cursor_chat_widgets import StatusLine
+        layout = self._agent_chat_layout if getattr(self, '_agent_session_id', None) else self.chat_layout
+        if layout is None:
+            return
         text = f"🗜 已自动压缩 {removed_rounds} 轮旧对话以节省 Token"
         notice = StatusLine(text)
         notice.setStyleSheet("background:#1e293b; color:#64748b; font-size:11px; padding:4px 12px; border-radius:4px;")
         # 插到 stretch 之前的第 0 位（最顶部）
-        self.chat_layout.insertWidget(0, notice)
+        layout.insertWidget(0, notice)
 
     def _get_context_reminder(self) -> str:
         """生成上下文提醒（极简，强调复用）"""

@@ -22,6 +22,53 @@ def _call(tool_name, args=None):
 
 
 class AIClientThinkingHintTest(unittest.TestCase):
+    def test_compaction_uses_actual_anchor_and_stops_after_no_gain(self):
+        for native in (True, False):
+            with self.subTest(native=native):
+                tool = self._tool_call_chunk('one') if native else {
+                    'type': 'content', 'content': '```json\n{"tool":"inspect_node","args":{}}\n```'}
+                client = self._loop_client([[tool, {'type': 'done'}],
+                    [{'type': 'content', 'content': 'Complete.'}, {'type': 'done'}]])
+                schemas = [{'type': 'function', 'function': {'name': 'inspect_node', 'description': 'inspect', 'parameters': {}}}]
+                client._estimate_messages_tokens = mock.Mock(return_value=10)
+                client._smart_compress_in_loop = mock.Mock(side_effect=lambda messages, *args, **kwargs: messages)
+                limit = 16000
+                threshold = client._compaction_threshold(limit)
+                run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=schemas,
+                             provider='test-provider', model='test-model', context_limit=limit,
+                             initial_actual_tokens=threshold, state_context='keep todo')
+                self.assertTrue(result['ok'], result)
+                client._smart_compress_in_loop.assert_called_once()
+                args, kwargs = client._smart_compress_in_loop.call_args
+                self.assertEqual(args[4], schemas if native else None)
+                self.assertEqual(kwargs['state_context'], 'keep todo')
+                self.assertEqual(kwargs['current_tokens'], threshold)
+
+    def test_next_round_compaction_uses_provider_usage_and_counts_summary_once(self):
+        for native in (True, False):
+            with self.subTest(native=native):
+                schema = {'name': 'inspect_node', 'description': 'inspect', 'parameters': {}}
+                tool = self._tool_call_chunk('one') if native else {
+                    'type': 'content', 'content': '```json\n{"tool":"inspect_node","args":{}}\n```'}
+                usage = {'prompt_tokens': 13500, 'completion_tokens': 150, 'reasoning_tokens': 50, 'total_tokens': 13650}
+                client = self._loop_client([[tool, {'type': 'done', 'usage': usage}],
+                    [{'type': 'content', 'content': 'Complete.'}, {'type': 'done'}]])
+                client._estimate_messages_tokens = mock.Mock(return_value=10)
+                def compact(messages, *args, **kwargs):
+                    self.assertEqual(kwargs['current_tokens'], 13600)
+                    kwargs['meta_out'].update(usage={'prompt_tokens': 6, 'completion_tokens': 4}, model='test-model')
+                    return messages[:1]
+                client._smart_compress_in_loop = mock.Mock(side_effect=compact)
+                notified = mock.Mock()
+                run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=[{'type': 'function', 'function': schema}],
+                             provider='test-provider', model='test-model', context_limit=16000, on_compacted=notified)
+                self.assertTrue(result['ok'], result)
+                notified.assert_called_once()
+                self.assertEqual(result['usage']['total_tokens'], 13660)
+                self.assertEqual([rec['iteration'] for rec in result['call_records'] if rec['total_tokens'] == 10], [2])
+
     def test_of3d_default_effort_is_medium(self):
         client = AIClient.__new__(AIClient)
         for thinking in (False, True):
@@ -93,6 +140,163 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(events[-1]["finish_reason"], "tool_calls")
         self.assertEqual(events[-1]["usage"]["prompt_tokens"], 10)
+
+    # Exercise the real HTTP readers and agent loops; only transport and dispatch are fake.
+    _stream_providers = ('of3d', 'openai', 'duojie')
+
+    def _wire_client(self, attempts):
+        client = self._loop_client([])
+        del client.chat_stream
+        client._max_retries = 2
+        client._retry_delay = 0
+        client._chunk_timeout = 1
+        client._get_api_key = lambda provider: 'offline'
+        client._get_api_url = lambda provider, model: 'https://offline.invalid'
+        client._is_anthropic_protocol = lambda provider, model: provider == 'duojie'
+        client._fit_messages_to_request_body_budget = lambda messages, tools: (messages, 0)
+        exceptions = mock.patch('houdini_agent.utils.ai_client.requests.exceptions',
+                                Timeout=TimeoutError, ConnectionError=ConnectionError,
+                                ChunkedEncodingError=EOFError)
+        exceptions.start()
+        self.addCleanup(exceptions.stop)
+
+        def read(events):
+            for event in events:
+                if isinstance(event, Exception):
+                    raise event
+                data = event if isinstance(event, str) else json.dumps(event)
+                yield ('data: ' + data + '\n\n').encode()
+
+        responses = []
+        for events in attempts:
+            r = mock.MagicMock(status_code=200)
+            r.__enter__.return_value = r
+            r.iter_content.return_value = read(events)
+            responses.append(r)
+        client._http_session = mock.Mock()
+        client._http_session.post.side_effect = responses
+        return client
+
+    @staticmethod
+    def _wire_attempt(provider, ids=(), text='preview', arguments='{}'):
+        # body ends after the last *local* completion, before the response terminal.
+        if provider == 'of3d':
+            body = [{'type': 'response.output_text.delta', 'delta': text}]
+            for i, call_id in enumerate(ids):
+                item = {'type': 'function_call', 'call_id': call_id, 'name': 'inspect_node'}
+                body.extend([
+                    {'type': 'response.output_item.added', 'output_index': i, 'item': item},
+                    {'type': 'response.function_call_arguments.delta', 'output_index': i, 'delta': arguments},
+                    {'type': 'response.output_item.done', 'output_index': i, 'item': dict(item, arguments=arguments)},
+                ])
+            return body, [{'type': 'response.completed', 'response': {'usage': {'output_tokens': 4}}}]
+        if provider == 'openai':
+            body = [{'choices': [{'delta': {'content': text}}]}]
+            for i, call_id in enumerate(ids):
+                body.append({'choices': [{'delta': {'tool_calls': [{'index': i, 'id': call_id,
+                    'function': {'name': 'inspect_node', 'arguments': arguments}}]}}]})
+            body.append({'choices': [{'delta': {}, 'finish_reason': 'tool_calls' if ids else 'stop'}]})
+            return body, [{'choices': [], 'usage': {'completion_tokens': 4}}, '[DONE]']
+        body = [{'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}}]
+        for i, call_id in enumerate(ids, 1):
+            body.extend([
+                {'type': 'content_block_start', 'index': i, 'content_block': {
+                    'type': 'tool_use', 'name': 'inspect_node', 'id': call_id, 'input': {}}},
+                {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'input_json_delta', 'partial_json': arguments}},
+                {'type': 'content_block_stop', 'index': i},
+            ])
+        body.append({'type': 'message_delta', 'delta': {'stop_reason': 'tool_use' if ids else 'end_turn'},
+                     'usage': {'output_tokens': 4}})
+        return body, [{'type': 'message_stop'}]
+
+    def test_transport_commits_only_successful_attempt_including_identical_calls(self):
+        for provider in self._stream_providers:
+            first, _ = self._wire_attempt(provider, ['stale'])
+            second, terminal = self._wire_attempt(provider, ['one', 'two'])
+            for end, expected in ((terminal, ['one', 'two']), ([TimeoutError()], [])):
+                with self.subTest(provider=provider, expected=expected):
+                    client = self._wire_client([first + [ConnectionError('offline')], second + end])
+                    stream = client.chat_stream([], provider=provider, model='test')
+                    self.assertEqual(next(stream), {'type': 'content', 'content': 'preview'})
+                    self.assertEqual(next(stream)['type'], 'tool_args_delta')
+                    events = list(stream)
+                    self.assertEqual(client._http_session.post.call_count, 2)
+                    self.assertEqual([e['tool_call']['id'] for e in events if e['type'] == 'tool_call'], expected)
+                    self.assertEqual(events[-1]['type'], 'done' if expected else 'error')
+                    if expected:
+                        self.assertEqual([e['type'] for e in events[-3:]], ['tool_call', 'tool_call', 'done'])
+                        self.assertEqual(events[-1]['usage']['completion_tokens'], 4)
+
+    def test_incomplete_eof_or_invalid_final_argument_never_publishes_a_prefix(self):
+        for provider in self._stream_providers:
+            body, _ = self._wire_attempt(provider, ['one'])
+            if provider == 'openai':
+                body.pop()  # clean EOF without finish_reason (even a complete JSON object is not enough)
+            bad, end = self._wire_attempt(provider, ['zero', 'bad'], arguments='{}')
+            if provider == 'of3d':
+                bad[-1]['item']['arguments'] = '{}{'
+            elif provider == 'openai':
+                bad[-2]['choices'][0]['delta']['tool_calls'][0]['function']['arguments'] = '{}{'
+            else:
+                bad[-3]['delta']['partial_json'] = '{}{'
+            for attempts in ([body, body], [bad + end]):
+                with self.subTest(provider=provider, attempts=len(attempts)):
+                    client = self._wire_client(attempts)
+                    events = list(client.chat_stream([], provider=provider, model='test'))
+                    self.assertFalse(any(e['type'] in ('tool_call', 'done') for e in events))
+                    self.assertEqual(events[-1]['type'], 'error')
+                    self.assertEqual(client._http_session.post.call_count, len(attempts))
+
+    def test_wire_retry_to_dispatch_native_and_text_json(self):
+        schemas = [{'type': 'function', 'function': {'name': 'inspect_node', 'description': 'inspect', 'parameters': {}}}]
+        cmd = '```json\n{"tool":"inspect_node","args":{}}\n```'
+        for provider in self._stream_providers:
+            for native in (True, False):
+                with self.subTest(provider=provider, native=native):
+                    args = {'ids': ['one']} if native else {'text': cmd}
+                    body, end = self._wire_attempt(provider, **args)
+                    answer, stop = self._wire_attempt(provider, text='Complete.')
+                    client = self._wire_client([body + [EOFError('disconnect')], body + end, answer + stop])
+                    run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                    result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=schemas,
+                                 provider=provider, model='test-model')
+                    self.assertTrue(result['ok'], result)
+                    dispatch = client._get_streaming_tool_executor.return_value.execute_round
+                    dispatch.assert_called_once()
+                    self.assertEqual(len(dispatch.call_args.args[0]), 1)
+                    self.assertEqual([c['tool_name'] for c in result['tool_calls_history']], ['inspect_node'])
+
+    def test_protocol_completion_boundaries(self):
+        for provider in self._stream_providers:
+            body, end = self._wire_attempt(provider, ['one'])
+            if provider == 'of3d':
+                cases = [(body[:-1] + end, False)]  # completed with an open function item
+            elif provider == 'duojie':
+                cases = [(body[:-2] + body[-1:] + end, False)]  # message_stop with an open tool block
+            else:
+                cases = [(body + end[:-1], True),  # clean EOF after finish and usage
+                         (body[:-1] + end, False),  # [DONE] without choice finish
+                         (body[:-1] + [{'choices': [{'delta': {}, 'finish_reason': 'length'}]}] + end, False)]
+            for events, success in cases:
+                with self.subTest(provider=provider, success=success):
+                    result = list(self._wire_client([events]).chat_stream([], provider=provider, model='test'))
+                    self.assertEqual([e['type'] for e in result if e['type'] in ('tool_call', 'done', 'error')],
+                                     ['tool_call', 'done'] if success else ['error'])
+                    if success:
+                        self.assertEqual(result[-1]['usage']['completion_tokens'], 4)
+
+    def test_json_dispatch_rejects_incomplete_or_failed_round(self):
+        cmd = {'type': 'content', 'content': '```json\n{"tool":"inspect_node","args":{}}\n```'}
+        for end in ([], [{'type': 'stopped'}], [{'type': 'done', 'finish_reason': 'length'}],
+                    [{'type': 'error', 'error': 'HTTP 503'}]):
+            with self.subTest(end=end):
+                client = self._loop_client([[cmd] + end, [{'type': 'content', 'content': 'Complete.'}, {'type': 'done'}]])
+                with mock.patch('houdini_agent.utils.ai_client.time.sleep'):
+                    result = client.agent_loop_json_mode(messages=[{'role': 'user', 'content': 'inspect'}],
+                        tools_override=[{'type': 'function', 'function': {
+                            'name': 'inspect_node', 'description': 'inspect', 'parameters': {}}}])
+                self.assertEqual(result['ok'], bool(end and end[0]['type'] == 'error'))  # 503 recovered on next round
+                client._get_streaming_tool_executor.return_value.execute_round.assert_not_called()
 
     def test_of3d_stream_reports_gateway_error_event_without_type(self):
         client = AIClient.__new__(AIClient)
@@ -476,6 +680,40 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertEqual(calls, ["execute_python"])
         self.assertEqual(result["final_content"].strip(), "Complete.")
 
+    def test_prepared_request_executes_readonly_tool_without_ui(self):
+        from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
+        from houdini_agent.core.agent_request_assembly import AgentRequest, ToolExposureState
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        schemas = [{'type': 'function', 'function': {'name': 'inspect_node', 'parameters': {}}}]
+        registry = ToolRegistry()
+        registry.register_core_tools(schemas)
+        for native in (True, False):
+            with self.subTest(native=native):
+                call = self._tool_call_chunk('inspect-1') if native else {
+                    'type': 'content', 'content': '```json\n{"tool":"inspect_node","args":{}}\n```'}
+                done = {'type': 'done', 'usage': {}}
+                client = self._loop_client([[call, done], [{'type': 'content', 'content': 'Complete.'}, done]])
+                client._supports_function_calling = mock.Mock(return_value=native)
+                handler = mock.Mock(return_value={'success': True, 'result': 'inspected'})
+                client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                sink = mock.Mock()
+                result = execute_agent_request(client,
+                    AgentRequest([{'role': 'user', 'content': 'inspect'}], schemas, mock.Mock()),
+                    mode='ask', model='test-model', provider='test-provider', enable_thinking=False,
+                    supports_vision=False, context_limit=16000, tool_exposure=ToolExposureState(registry, schemas),
+                    run_limits={}, plan_resume=None, initial_actual_tokens=0, state_context='',
+                    events=ExecutionEvents(sink.generating, sink.content, sink.thinking, sink.tool_call,
+                                           sink.tool_result, sink.delta, sink.iteration, sink.compacted))
+                self.assertTrue(result['ok'])
+                if native:
+                    self.assertEqual(result['final_content'].strip(), 'Complete.')
+                else:
+                    self.assertTrue(result['content'].rstrip().endswith('Complete.'))
+                handler.assert_called_once_with('inspect_node', {})
+                self.assertEqual(sink.tool_result.call_args.args[2]['result'], 'inspected')
+
     def test_mixed_round_pairs_and_audits_native_and_json(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
@@ -658,6 +896,129 @@ class AIClientThinkingHintTest(unittest.TestCase):
         resume.assert_not_called()
         self.assertEqual(client.chat_stream.call_count, 1)
 
+    @staticmethod
+    def _fake_visual_gate():
+        gate = mock.Mock()
+        def has_image(history):
+            return any(call['result'].get('_viewport_image') for call in history)
+        gate.next_capture.side_effect = lambda h: None if has_image(h) else (
+            'capture_network', {'network_path': '/obj/g'})
+        gate.notice.side_effect = lambda h: '' if has_image(h) else '未取得验收图'
+        return gate
+
+    def _visual_loop(self, native, rounds):
+        # Text is model output; a tuple is an explicit model tool call.
+        streams = []
+        for i, turn in enumerate(rounds):
+            if isinstance(turn, tuple):
+                name, args = turn
+                chunk = {'type': 'tool_call', 'tool_call': {'id': str(i), 'type': 'function',
+                         'function': {'name': name, 'arguments': json.dumps(args)}}} if native else {
+                    'type': 'content', 'content': '```json\n' + json.dumps({'tool': name, 'args': args}) + '\n```'}
+            else:
+                chunk = {'type': 'content', 'content': turn}
+            streams.append([chunk, {'type': 'done'}])
+        client = self._loop_client(streams)
+        schemas = [{'type': 'function', 'function': {'name': name, 'description': name, 'parameters': {}}}
+                   for name in ('set_node_position', 'capture_network')]
+        options = dict(messages=[{'role': 'user', 'content': '把 OUT 节点移到右边'}], tools_override=schemas,
+                       provider='test-provider', model='test-model')
+        run = client.agent_loop_stream if native else client.agent_loop_json_mode
+        return client, run, options
+
+    def test_visual_gate_runs_after_continuation_and_publishes_only_review(self):
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+
+        for native in (True, False):
+            with self.subTest(native=native):
+                client, run, options = self._visual_loop(native, [
+                    ('set_node_position', {}), 'Plan draft', 'Unchecked pass', 'Crossing still visible.'])
+                gate = self._fake_visual_gate()
+                resume = mock.Mock(side_effect=['Check the plan first', None, None])
+                callbacks = mock.Mock()
+                image = {'success': True, '_viewport_image': 'encoded', '_image_media_type': 'image/png'}
+                handler = mock.Mock(side_effect=[{'success': True}, image])
+                client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                result = run(**options, visual_gate=gate, on_plan_incomplete=resume,
+                             on_content=callbacks.content, on_tool_result=callbacks.result)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(handler.call_args_list, [mock.call('set_node_position', {}),
+                    mock.call('capture_network', {'network_path': '/obj/g'})])
+                callbacks.result.assert_called_with('capture_network', {'network_path': '/obj/g'}, image)
+                self.assertEqual(result['iterations'], 4)
+                self.assertEqual(gate.next_capture.call_count, 2)
+                self.assertEqual(result['content'].strip(), 'Crossing still visible.')
+                self.assertEqual(result['final_content'].strip(), 'Crossing still visible.')
+                self.assertEqual(''.join(c.args[0] for c in callbacks.content.call_args_list).strip(),
+                                 'Crossing still visible.')
+                sent = client.chat_stream.call_args_list[-1].kwargs['messages']
+                self.assertNotIn('Unchecked pass', str(sent))
+                self.assertEqual([p['image_url']['url'] for m in sent if isinstance(m['content'], list)
+                                  for p in m['content'] if p['type'] == 'image_url'], ['data:image/png;base64,encoded'])
+                if native:
+                    call_id = next(m['tool_calls'][0]['id'] for m in sent if m.get('tool_calls') and
+                                   m['tool_calls'][0]['function']['name'] == 'capture_network')
+                    self.assertTrue(any(m.get('tool_call_id') == call_id for m in sent))
+
+    def test_visual_gate_does_not_dispatch_without_authorization_or_budget(self):
+        for native in (True, False):
+            for case in ('missing_schema', 'wrong_match', 'load_error', 'stopped', 'max_iterations', 'max_tool_calls'):
+                with self.subTest(native=native, case=case):
+                    client, run, options = self._visual_loop(native, ['Unchecked pass'])
+                    schemas = options['tools_override']
+                    gate, exposure, sink = self._fake_visual_gate(), mock.Mock(), mock.Mock()
+                    options['tool_exposure'] = exposure
+                    exposure.snapshot.return_value = schemas[:1]
+                    exposure.load.return_value = {'success': True}  # fuzzy match isn't authorization
+                    if case == 'missing_schema':
+                        options.update(tool_exposure=None, tools_override=schemas[:1])
+                    elif case == 'load_error':
+                        exposure.load.side_effect = ValueError('denied')
+                    elif case == 'stopped':
+                        def stop(**kwargs):
+                            client._stop_event.is_set.return_value = True
+                            exposure.snapshot.return_value = schemas
+                            return {'success': True}
+                        exposure.load.side_effect = stop
+                    elif case.startswith('max_'):
+                        options[case] = 1 if case == 'max_iterations' else 0
+                    result = run(**options, visual_gate=gate, on_content=sink)
+                    self.assertEqual(result['ok'], case != 'stopped', result)
+                    self.assertEqual(result.get('stopped', False), case == 'stopped')
+                    if case.startswith('max_'):
+                        self.assertEqual(result['stop_reason'], case)
+                        exposure.load.assert_not_called()
+                    elif case != 'missing_schema':
+                        exposure.load.assert_called_once_with(query='capture_network', limit=1)
+                    client._get_streaming_tool_executor.return_value.execute_round.assert_not_called()
+                    client._tool_executor.assert_not_called()
+                    gate.note_unavailable.assert_called_once()
+                    self.assertEqual(gate.note_unavailable.call_args.args[0], 'capture_network')
+                    self.assertNotIn('Unchecked pass', result['content'])
+                    self.assertEqual(result['content'].count('未取得验收图'), 1)
+                    self.assertEqual(''.join(c.args[0] for c in sink.call_args_list), result['content'])
+
+    def test_visual_gate_failed_capture_not_replayed_and_existing_image_respected(self):
+        for native in (True, False):
+            for kind in ('failed', 'no_image', 'existing'):
+                with self.subTest(native=native, kind=kind):
+                    first = ('capture_network', {'network_path': '/obj/g'}) if kind == 'existing' else 'Unchecked'
+                    final = 'Image reviewed' if kind == 'existing' else '没有图。未取得验收图'
+                    client, run, options = self._visual_loop(native, [first, final])
+                    capture = {'success': kind != 'failed'}
+                    if kind == 'existing':
+                        capture['_viewport_image'] = 'encoded'
+                    gate, sink = self._fake_visual_gate(), mock.Mock()
+                    executor = client._get_streaming_tool_executor.return_value.execute_round
+                    executor.return_value = {'results_ordered': [capture]}
+                    result = run(**options, visual_gate=gate, on_content=sink)
+                    executor.assert_called_once()
+                    self.assertEqual(result['content'].strip(), final)
+                    self.assertEqual(result['final_content'].strip(), final)
+                    self.assertEqual(''.join(c.args[0] for c in sink.call_args_list).strip(), final)
+                    self.assertEqual(gate.note_unavailable.call_count, int(kind != 'existing'))
+                    self.assertEqual(len(result['tool_calls_history']), 1)
+
     def test_visual_review_finishes_without_forced_correction(self):
         visual_result = {
             "success": True,
@@ -714,6 +1075,40 @@ class AIClientThinkingHintTest(unittest.TestCase):
                               if isinstance(message.get("content"), list)
                               for part in message["content"] if part.get("type") == "image_url"]
                     self.assertEqual(len(images), 1)
+
+    def test_large_capture_reaches_next_vision_request_after_archival(self):
+        image = 'QUJD' * 6000
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ToolResultStore(Path(tmp), 'vision')
+            for name in ('capture_network', 'capture_viewport', 'visual_review'):
+                for large_text in (False, True):
+                    raw = {'success': True, 'result': 'x' * (20000 if large_text else 10),
+                           '_viewport_image': image, '_image_media_type': 'image/png', '_image_prompt': '检查画面'}
+                    received = store.archive_if_large(name, raw)
+                    self.assertEqual(bool(received.get('stored')), large_text)
+                    if large_text:
+                        self.assertEqual(store.describe(received['result_ref'])['tool_name'], name)
+                        with self.assertRaises(KeyError):
+                            store.read(received['result_ref'], pointer='/_viewport_image')
+                    for native in (True, False):
+                        with self.subTest(name=name, archived=large_text, native=native):
+                            call = self._tool_call_chunk('s', name) if native else {
+                                'type': 'content', 'content': '```json\n' + json.dumps({'tool': name, 'args': {}}) + '\n```'}
+                            client = self._loop_client([[call, {'type': 'done'}],
+                                [{'type': 'content', 'content': 'Reviewed.'}, {'type': 'done'}]])
+                            client._get_streaming_tool_executor.return_value.execute_round.return_value = {
+                                'results_ordered': [received], 'dedup_flags': [False]}
+                            client._tool_executor = lambda *args, **kwargs: received
+                            run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                            result = run(messages=[{'role': 'user', 'content': 'Review'}], model='test-model',
+                                         provider='test-provider', supports_vision=True, tools_override=[
+                                             {'type': 'function', 'function': {'name': name, 'description': '截图', 'parameters': {}}}])
+                            self.assertTrue(result['ok'], result)
+                            messages = client.chat_stream.call_args_list[1].kwargs['messages']
+                            images = [part['image_url']['url'] for m in messages if isinstance(m['content'], list)
+                                      for part in m['content'] if part['type'] == 'image_url']
+                            self.assertEqual(images, ['data:image/png;base64,' + image])
+                            self.assertNotIn(image, client._compress_tool_result(name, received))
 
     def test_viewport_batch_keeps_all_tool_results_before_images(self):
         cases = (
@@ -999,6 +1394,46 @@ class AIClientThinkingHintTest(unittest.TestCase):
         self.assertEqual({m["tool_call_id"] for m in tool_msgs}, {"a", "b"})
         self.assertTrue(all("未执行" in m["content"] for m in tool_msgs))
         self.assertTrue(any("继续" in s for s in streamed))
+
+    def test_tool_call_budget_admits_or_skips_whole_round_in_both_protocols(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        names = ['inspect_node', 'list_skills', 'read_detail', 'read_summary']
+        schemas = [{'type': 'function', 'function': {'name': name, 'parameters': {}}} for name in names]
+        registry = ToolRegistry()
+        registry.register_core_tools(schemas)
+        for native in (True, False):
+            for batch_size in (2, 3):
+                with self.subTest(native=native, batch_size=batch_size):
+                    batch = names[1:1 + batch_size]
+                    streams = []
+                    for requested in ([names[0]], batch):
+                        if native:
+                            chunks = [self._tool_call_chunk('id-' + name, name) for name in requested]
+                        else:
+                            chunks = [{'type': 'content', 'content': '\n'.join(
+                                '```json\n{"tool":"%s","args":{}}\n```' % name for name in requested)}]
+                        streams.append(chunks + [{'type': 'done'}])
+                    streams.append([{'type': 'content', 'content': 'Complete.'}, {'type': 'done'}])
+                    client = self._loop_client(streams)
+                    handler = mock.Mock(return_value={'success': True, 'result': 'inspected'})
+                    client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                    exposure = ToolExposureState(registry, schemas)
+                    run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                    with mock.patch.object(exposure, 'record_skip', wraps=exposure.record_skip) as skipped:
+                        result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=schemas,
+                                     tool_exposure=exposure, model='test-model', provider='test-provider', max_tool_calls=3)
+                    if batch_size == 2:
+                        self.assertEqual([call.args[0] for call in handler.call_args_list], names[:3])
+                        self.assertNotEqual(result.get('stop_reason'), 'max_tool_calls')
+                        skipped.assert_not_called()
+                    else:
+                        handler.assert_called_once_with(names[0], {})
+                        self.assertEqual(result['stop_reason'], 'max_tool_calls')
+                        self.assertEqual(skipped.call_args_list, [mock.call(name, 'tool_limit', 'id-' + name)
+                            if native else mock.call(name, 'tool_limit') for name in batch])
 
     def test_max_iterations_reports_visible_stop_reason(self):
         tool_round = [self._tool_call_chunk("a"), {"type": "done", "usage": {}}]

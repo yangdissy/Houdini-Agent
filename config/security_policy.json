@@ -12,7 +12,7 @@
       "rename_node", "set_node_parameter", "set_parameter_expression", "set_parameter_reference", "upsert_spare_parameter",
       "insert_multiparm_instance", "remove_multiparm_instance", "create_object_merges_batch", "batch_set_parameters",
       "connect_nodes", "cook_node", "cook_sample_frames", "copy_node", "set_display_flag", "disconnect_nodes",
-      "set_node_flags", "create_network_box", "add_nodes_to_box", "set_network_box_comment", "layout_nodes"
+      "set_node_flags", "create_network_box", "add_nodes_to_box", "set_network_box_comment", "layout_nodes", "set_node_position"
     ],
     "confirmation_tools": [
       "delete_node", "save_hip", "execute_python", "execute_shell", "create_wrangle_node", "create_node",
@@ -20,7 +20,7 @@
       "set_parameter_reference", "upsert_spare_parameter", "insert_multiparm_instance", "remove_multiparm_instance",
       "create_object_merges_batch", "batch_set_parameters", "connect_nodes", "cook_node", "cook_sample_frames",
       "copy_node", "set_display_flag", "disconnect_nodes", "set_node_flags", "create_network_box",
-      "add_nodes_to_box", "set_network_box_comment", "layout_nodes", "set_update_mode"
+      "add_nodes_to_box", "set_network_box_comment", "layout_nodes", "set_node_position", "set_viewport_camera", "set_update_mode"
     ],
     "mode_tools": {
       "ask": [

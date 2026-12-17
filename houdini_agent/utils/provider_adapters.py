@@ -390,6 +390,10 @@ class AnthropicStreamEventParser:
     def last_stop_reason(self) -> Optional[str]:
         return self._last_stop_reason
 
+    @property
+    def has_open_tool_block(self) -> bool:
+        return bool(self._tool_args_acc)
+
     def process_event(self, event_type: str, data_str: str) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
 
@@ -421,6 +425,7 @@ class AnthropicStreamEventParser:
             }
             if btype == "tool_use":
                 self._tool_args_acc[idx] = ""
+                self._content_blocks[idx]["input"] = block.get("input", {})
 
         elif ev_type == "content_block_delta":
             idx = data.get("index", 0)
@@ -467,7 +472,7 @@ class AnthropicStreamEventParser:
 
         elif ev_type == "content_block_stop":
             idx = data.get("index", 0)
-            block_info = self._content_blocks.get(idx, {})
+            block_info = self._content_blocks.pop(idx, {})
             btype = block_info.get("type")
             if btype == "tool_use":
                 results.append({
@@ -477,7 +482,7 @@ class AnthropicStreamEventParser:
                         "type": "function",
                         "function": {
                             "name": block_info.get("name", ""),
-                            "arguments": self._tool_args_acc.get(idx, "{}"),
+                            "arguments": self._tool_args_acc.pop(idx) or json.dumps(block_info["input"]),
                         },
                     },
                 })

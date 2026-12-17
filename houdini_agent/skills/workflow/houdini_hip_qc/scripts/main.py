@@ -90,9 +90,10 @@ def _looks_like_path(value):
 
 
 def _path_parameters(node, scan_fallback):
-    all_parms = list(_safe_call(lambda: node.parms(), ()) or ())
     base_type = _base_type_name(node)
     configured = _PATH_PARMS_BY_TYPE.get(base_type)
+    if not configured or "#" in configured:
+        all_parms = _safe_call(lambda: node.parms(), ()) or ()
     selected = []
     if configured:
         for name in (item.strip() for item in configured.split(",")):
@@ -131,8 +132,11 @@ def _normalize_checks(checks):
         check = str(check).strip().lower()
         if check == "all":
             return list(_CHECKS)
+        if check == "quick":
+            selected.extend(item for item in _CHECKS if item != "network_analysis" and item not in selected)
+            continue
         if check not in _CHECKS:
-            raise ValueError("未知检查范围：{}。可选值：{} 或 all".format(check, ", ".join(_CHECKS)))
+            raise ValueError("未知检查范围：{}。可选值：quick, {} 或 all".format(check, ", ".join(_CHECKS)))
         if check not in selected:
             selected.append(check)
     if not selected:
@@ -317,7 +321,7 @@ def _collect_scene(hou, max_nodes, checks):
         output_paths = []
         parent_path = ""
         network_boxes = []
-        if "workflow_rules" in checks or "network_analysis" in checks:
+        if "network_analysis" in checks or ("workflow_rules" in checks and "filecache" in type_name.lower()):
             input_paths = [
                 _safe_call(lambda item=input_node: item.path(), "") or ""
                 for input_node in (_safe_call(lambda n=node: n.inputs(), ()) or ())
@@ -338,11 +342,10 @@ def _collect_scene(hou, max_nodes, checks):
                         "name": _safe_call(lambda item=box: item.name(), "") or "",
                         "comment": _safe_call(lambda item=box: item.comment(), "") or "",
                     })
-        depth = len([part for part in path.split("/") if part])
-        child_count = len(_safe_call(lambda n=node: n.children(), ()) or ()) if "network_analysis" in checks else 0
-        is_network_container = child_count > 0 or bool(_safe_call(lambda n=node: n.isNetwork(), False))
-        key_parameters = {}
-        if "network_analysis" in checks:
+            depth = len([part for part in path.split("/") if part])
+            child_count = len(_safe_call(lambda n=node: n.children(), ()) or ())
+            is_network_container = child_count > 0 or bool(_safe_call(lambda n=node: n.isNetwork(), False))
+            key_parameters = {}
             for parm in (_safe_call(lambda n=node: n.parms(), ()) or ()):
                 if _safe_call(lambda item=parm: item.isAtDefault(), True):
                     continue
@@ -350,21 +353,21 @@ def _collect_scene(hou, max_nodes, checks):
                 value = _raw_value(parm)
                 if parm_name and value is not None and len(key_parameters) < 32:
                     key_parameters[parm_name] = value[:500]
-        nodes.append({
-            "path": path,
-            "name": name,
-            "type": type_name,
-            "parent_path": parent_path,
-            "depth": depth,
-            "is_network_container": is_network_container,
-            "child_count": child_count,
-            "inputs": input_paths,
-            "outputs": output_paths,
-            "key_parameters": key_parameters,
-            "comment": _safe_call(lambda n=node: n.comment(), "") or "" if "network_analysis" in checks else "",
-            "bypassed": bool(_safe_call(lambda n=node: n.isBypassed(), False)) if "network_analysis" in checks else False,
-            "network_boxes": network_boxes,
-        })
+            nodes.append({
+                "path": path,
+                "name": name,
+                "type": type_name,
+                "parent_path": parent_path,
+                "depth": depth,
+                "is_network_container": is_network_container,
+                "child_count": child_count,
+                "inputs": input_paths,
+                "outputs": output_paths,
+                "key_parameters": key_parameters,
+                "comment": _safe_call(lambda n=node: n.comment(), "") or "",
+                "bypassed": bool(_safe_call(lambda n=node: n.isBypassed(), False)),
+                "network_boxes": network_boxes,
+            })
         lowered = f"{type_name} {name}".lower()
         if "workflow_rules" not in checks and not any(hint in lowered for hint in _KEY_TYPE_HINTS):
             continue
@@ -378,14 +381,17 @@ def _collect_scene(hou, max_nodes, checks):
 
     references = []
     if "external_references" in checks:
+        existence = {}
         for _, reference in _safe_call(lambda: list(hou.fileReferences()), ()) or ():
             if not isinstance(reference, str):
                 continue
             expanded = _safe_call(lambda value=reference: hou.expandString(value), reference)
+            if expanded not in existence:
+                existence[expanded] = os.path.exists(expanded) if expanded else False
             references.append({
                 "reference": reference,
                 "expanded": expanded,
-                "exists": os.path.exists(expanded) if expanded else False,
+                "exists": existence[expanded],
             })
 
     return {
@@ -438,9 +444,13 @@ def _uses_illegal_path_variable(value):
     return any(variable in lowered for variable in _ILLEGAL_PATH_VARIABLES)
 
 
-def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
+def _evaluate(scene, project_fps=None, checks=None, include_manual=True, quick=False):
     checks = list(_CHECKS) if checks is None else _normalize_checks(checks)
     findings = []
+
+    def path_list(paths):
+        return f"{len(paths)} 项" if quick else ", ".join(paths)
+
     if "scene_settings" in checks:
         version = scene.get("application_version") or []
         if len(version) >= 2 and tuple(version[:2]) >= (19, 5):
@@ -468,7 +478,7 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
         default_nodes = [node["path"] for node in key_nodes if node.get("name", "").lower() in _DEFAULT_INTEGRATION_NAMES]
         findings.append(_finding(
             "C", "C2 集成节点必须改名", "fail" if default_nodes else "pass",
-            "仍使用默认名称：" + ", ".join(default_nodes) if default_nodes else "未发现四类集成节点使用默认名称。",
+            "仍使用默认名称：" + path_list(default_nodes) if default_nodes else "未发现四类集成节点使用默认名称。",
             "将节点改为有意义的元素名。" if default_nodes else "无需处理。",
             {"default_named_nodes": default_nodes},
         ))
@@ -482,9 +492,9 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
                 bad_cache_paths.append(node["path"])
         findings.append(_finding(
             "C", "C4 缓存路径与扩展名", "fail" if bad_cache_paths else ("pass" if file_caches else "uncertain"),
-            "路径不符合 $HIP/geo/.../$F4.bgeo.sc：" + ", ".join(bad_cache_paths) if bad_cache_paths else ("File Cache 路径符合规范。" if file_caches else "未发现 File Cache 节点。"),
+            "路径不符合 $HIP/geo/.../$F4.bgeo.sc：" + path_list(bad_cache_paths) if bad_cache_paths else ("File Cache 路径符合规范。" if file_caches else "未发现 File Cache 节点。"),
             "改回 TD 预设路径表达式。" if bad_cache_paths else ("无需处理。" if file_caches else "确认场景是否应包含缓存节点。"),
-            {"nodes": [{"path": node["path"], "parameters": node.get("parameters", {})} for node in file_caches]},
+            {"nodes": bad_cache_paths if quick else [{"path": node["path"], "parameters": node.get("parameters", {})} for node in file_caches]},
             "high" if file_caches else "low",
         ))
 
@@ -492,9 +502,9 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
         bad_vdb_paths = [node["path"] for node in vdb_nodes if not any("$PUBLISHTOMAYA_PATH" in value for value in _path_values(node))]
         findings.append(_finding(
             "E", "E3 VDB 发布路径", "fail" if bad_vdb_paths else ("pass" if vdb_nodes else "uncertain"),
-            "未使用 $PUBLISHTOMAYA_PATH：" + ", ".join(bad_vdb_paths) if bad_vdb_paths else ("VDB 导出路径使用发布变量。" if vdb_nodes else "未发现 VDB 导出节点。"),
+            "未使用 $PUBLISHTOMAYA_PATH：" + path_list(bad_vdb_paths) if bad_vdb_paths else ("VDB 导出路径使用发布变量。" if vdb_nodes else "未发现 VDB 导出节点。"),
             "将 VDB Path 改为 $PUBLISHTOMAYA_PATH/vdb/...。" if bad_vdb_paths else ("无需处理。" if vdb_nodes else "确认场景是否需要 VDB 导出。"),
-            {"nodes": [{"path": node["path"], "parameters": node.get("parameters", {})} for node in vdb_nodes]},
+            {"nodes": bad_vdb_paths if quick else [{"path": node["path"], "parameters": node.get("parameters", {})} for node in vdb_nodes]},
             "high" if vdb_nodes else "low",
         ))
 
@@ -512,7 +522,7 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
         missing = [item["reference"] for item in scene.get("references", []) if not item.get("exists")]
         findings.append(_finding(
             "F", "F3 外部引用", "fail" if missing else "pass",
-            "缺失引用：" + ", ".join(missing) if missing else "未发现缺失的外部文件引用。",
+            "缺失引用：" + path_list(missing) if missing else "未发现缺失的外部文件引用。",
             "修复为下游机器可访问的规范路径。" if missing else "无需处理。",
             {"missing_references": missing, "checked_reference_count": len(scene.get("references", []))},
         ))
@@ -529,7 +539,7 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
                     absolute_paths.append(path_item)
                 if _uses_illegal_path_variable(str(value)):
                     illegal_variable_paths.append(path_item)
-                if "$HIP" in str(value).upper():
+                if not quick and "$HIP" in str(value).upper():
                     hip_paths.append(path_item)
         findings.append(_finding(
             "W", "W1 路径变量规范", "fail" if absolute_paths or illegal_variable_paths else "pass",
@@ -546,7 +556,7 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
         ]
         findings.append(_finding(
             "W", "W2 缓存与渲染节点不要自加版本号", "fail" if versioned_names else "pass",
-            "节点名包含额外 v* 版本号：" + ", ".join(versioned_names) if versioned_names else "未发现缓存或渲染节点名包含额外 v* 版本号。",
+            "节点名包含额外 v* 版本号：" + path_list(versioned_names) if versioned_names else "未发现缓存或渲染节点名包含额外 v* 版本号。",
             "移除节点名中的版本号，使用流程预设版本控制。" if versioned_names else "无需处理。",
             {"versioned_nodes": versioned_names},
         ))
@@ -558,7 +568,7 @@ def _evaluate(scene, project_fps=None, checks=None, include_manual=True):
         ]
         findings.append(_finding(
             "W", "W3 仅使用流程 File Cache", "fail" if unsupported_caches else "pass",
-            "发现流程不支持的 File Cache 类型：" + ", ".join(unsupported_caches) if unsupported_caches else "未发现 Labs 或带命名空间的 File Cache。",
+            "发现流程不支持的 File Cache 类型：" + path_list(unsupported_caches) if unsupported_caches else "未发现 Labs 或带命名空间的 File Cache。",
             "替换为公司流程提供的 File Cache 节点。" if unsupported_caches else "无需处理。",
             {"unsupported_filecache_nodes": unsupported_caches},
         ))
@@ -627,21 +637,29 @@ def run(checks=None, project_fps=None, max_nodes=10000):
         return {
             "status": "selection_required",
             "read_only": True,
-            "available_checks": list(_CHECKS) + ["all"],
-            "message": "请先确认要检查的范围，可多选，或选择 all。",
+            "available_checks": ["quick"] + list(_CHECKS) + ["all"],
+            "message": "请选择范围：推荐 quick（日常六项质检，只展开问题），也可选单项或 all（含逐节点分析和人工清单）。",
         }
 
     max_nodes = max(1, min(int(max_nodes), 50000))
     scene = _collect_scene(hou, max_nodes, selected_checks)
-    include_manual = isinstance(checks, str) and checks.strip().lower() == "all"
-    include_manual = include_manual or any(str(check).strip().lower() == "all" for check in checks)
-    findings = _evaluate(scene, project_fps, selected_checks, include_manual=include_manual)
+    requested = {str(check).strip().lower() for check in ([checks] if isinstance(checks, str) else checks)}
+    quick = "quick" in requested and "network_analysis" not in selected_checks
+    findings = _evaluate(scene, project_fps, selected_checks, include_manual="all" in requested, quick=quick)
     summary = {
         "fail": sum(item["status"] == "fail" for item in findings),
         "uncertain": sum(item["status"] == "uncertain" for item in findings),
         "pass": sum(item["status"] == "pass" for item in findings),
     }
     network_analysis = None
+    if quick:
+        findings = [item for item in findings if item["status"] != "pass"]
+        for item in findings:
+            evidence = item["evidence"]
+            for key, values in list(evidence.items()):
+                if isinstance(values, list) and len(values) > 3:
+                    evidence[key + "_count"] = len(values)
+                    evidence[key] = values[:3]
     if "network_analysis" in selected_checks:
         network_analysis = _network_analysis_contract(
             scene["nodes"], scene["node_groups"], scene["network_containers"]
@@ -653,8 +671,9 @@ def run(checks=None, project_fps=None, max_nodes=10000):
         "read_only": True,
         "checks": selected_checks,
         "summary": summary,
-        "priority_fixes": [item for item in findings if item["status"] == "fail"],
+        "priority_fixes": [item["item"] if quick else item for item in findings if item["status"] == "fail"],
         "findings": findings,
         "network_analysis": network_analysis,
-        "scope": "只读：输出逐组分析报告；不写节点注释，不创建或修改 NetworkBox，不修改 HIP。",
+        "scope": ("只读快检：仅报告失败和存疑项，每类证据最多举 3 例，含 _count 时为总数。按需单查对应范围看全量。"
+              if quick else "只读：输出逐组分析报告；不写节点注释，不创建或修改 NetworkBox，不修改 HIP。"),
     }

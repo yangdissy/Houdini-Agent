@@ -146,7 +146,7 @@ _MUTATING_TOOLS = frozenset({
     'remove_multiparm_instance',
     'create_object_merges_batch',
     'batch_set_parameters', 'connect_nodes', 'disconnect_nodes', 'copy_node',
-    'create_wrangle_node', 'set_display_flag', 'set_node_flags', 'layout_nodes',
+    'create_wrangle_node', 'set_display_flag', 'set_node_flags', 'layout_nodes', 'set_node_position',
     'create_network_box', 'add_nodes_to_box', 'set_network_box_comment',
     'execute_python', 'save_hip', 'cook_sample_frames',
     'run_skill', 'undo_redo',
@@ -155,14 +155,14 @@ _MUTATING_TOOLS = frozenset({
 _EXECUTION_BARRIER_TOOLS = frozenset(
     set(_MUTATING_TOOLS) | {
         "cook_node",
-        "set_update_mode", "temporary_auto_validate_geometry",
+        "set_update_mode", "set_viewport_camera", "temporary_auto_validate_geometry",
         "perf_start_profile", "perf_stop_and_report",
     }
 )
 
 _NODE_PATH_KEYS = frozenset({
     "node_path", "source_path", "source_paths", "target_path", "network_path", "parent_path",
-    "from_path", "to_path", "input_path", "path", "root_path",
+    "from_path", "to_path", "input_path", "path", "root_path", "camera_path",
 })
 
 _FILE_PATH_KEYS = frozenset({"file_path", "output_path"})
@@ -881,6 +881,9 @@ class ToolRegistry:
         'visual': {
             'visual_review', 'capture_network',
         },
+        'camera': {
+            'set_viewport_camera', 'capture_viewport', 'get_parameter_schema', 'set_node_parameter',
+        },
         'connection': {
             'get_node_connections', 'suggest_connection',
             'preview_node_operation', 'connect_nodes', 'disconnect_nodes',
@@ -946,7 +949,7 @@ class ToolRegistry:
         },
         'layout': {
             'layout_nodes', 'create_network_box', 'add_nodes_to_box',
-            'set_network_box_comment', 'preview_layout_nodes', 'capture_network',
+            'set_network_box_comment', 'preview_layout_nodes', 'capture_network', 'set_node_position',
         },
         'usd': {
             'get_usd_prim_info', 'get_usd_layer_stack',
@@ -978,6 +981,7 @@ class ToolRegistry:
         'visual': ['visual', 'viewport', 'screenshot', 'modeling', 'modelling',
                'material', 'lighting', 'camera', 'composition', 'lookdev', 'scatter', 'terrain',
                '视觉', '验收', '视口', '截图', '建模', '材质', '灯光', '相机', '构图', '散布', '地形'],
+        'camera': ['camera', 'lens', 'focal', '相机', '镜头', '焦距', '自由视图'],
         'connection': ['connect', 'disconnect', 'wire', 'input', 'output', 'link',
                        '连接', '接线', '断开', '输入', '输出', '端口', '插到'],
         'parameter': ['parameter', 'parm', 'param', 'value', 'menu', 'tuple',
@@ -1008,7 +1012,7 @@ class ToolRegistry:
                    '记忆', '回忆', '偏好', '历史'],
         'memory_write': ['记住', '记下来', '保存为长期记忆', 'remember this', 'save this'],
         'layout': ['layout', 'organize', 'arrange', 'position', 'move',
-                   '排列', '布局', '整理', '位置', '分组'],
+                   '排列', '布局', '整理', '位置', '分组', '移动节点', '节点图', '网络图'],
         'usd': ['usd', 'lop', 'solaris', 'stage', 'prim', 'layer stack',
                 'usd 场景', '图层'],
         'pdg': ['pdg', 'tops', 'topnet', 'work item', 'workitem', '工作项'],

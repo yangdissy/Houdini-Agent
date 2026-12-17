@@ -10,6 +10,7 @@ from houdini_agent.qt_compat import QtWidgets, QtCore, QtGui
 from .i18n import tr, get_language, set_language, language_changed
 from ..utils.dev_feature_toggles import is_dev_reload_enabled
 from ..utils.team_memory_settings import is_team_export_enabled, set_team_export_enabled
+from ..utils.visual_review_settings import is_auto_visual_review_enabled, set_auto_visual_review_enabled
 from ..utils.model_catalog import ModelCatalog, PROVIDER_SOURCES
 
 
@@ -315,6 +316,7 @@ class HeaderMixin:
         tools_menu = menu.addMenu(tr('header.menu.tools'))
         self.web_check.setText(tr('header.menu.allow_web'))
         tools_menu.addAction(self.web_check)
+        self._add_auto_visual_review_action(tools_menu)
         menu.addAction(tr('header.menu.cache'), self.btn_cache.click)
         menu.addAction(tr('header.menu.optimize'), self.btn_optimize.click)
         menu.addAction(tr('correction.menu_label'), self._slash_diagnostics)
@@ -351,6 +353,23 @@ class HeaderMixin:
     def _show_reply_feedback(self, developer):
         from .feedback_inbox import show_inbox
         show_inbox(self, developer and is_dev_reload_enabled(), self._username)
+
+    def _add_auto_visual_review_action(self, menu):
+        paths = self._user_paths  # Bound to the AITab created at login/user switch.
+        action = menu.addAction(tr('header.menu.auto_visual_review'))
+        action.setCheckable(True)
+        action.setChecked(is_auto_visual_review_enabled(paths))
+        action.setToolTip(tr('header.menu.auto_visual_review.tooltip'))
+        menu.setToolTipsVisible(True)
+
+        def save(checked):
+            try:
+                set_auto_visual_review_enabled(paths, checked)
+            except (OSError, ValueError) as exc:
+                action.setChecked(is_auto_visual_review_enabled(paths))
+                QtWidgets.QMessageBox.warning(self, action.text(), tr('header.menu.auto_visual_review.save_error', exc))
+
+        action.triggered.connect(save)
 
     def _add_team_memory_sharing_action(self, menu):
         """常驻开关：是否把本用户的技术类长期记忆同步给团队共享库（默认开启，可随时关闭）。"""

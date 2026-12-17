@@ -122,6 +122,115 @@ class ExternalMCPMutationVerificationTest(unittest.TestCase):
         self.assertEqual(result["verification"]["status"], "verified")
         self.assertEqual(result["verification"]["created_paths"], ["/stage/node0", "/stage/node1"])
 
+    def test_batch_preview_apply_and_undo_only_touch_returned_node(self):
+        import sys
+        from tests.test_import_smoke import _install_qt_stubs
+        _install_qt_stubs()
+        from houdini_agent.ui.tool_result_mixin import ToolResultMixin
+
+        client = object.__new__(HoudiniMCP)
+        parent, existing, created = Mock(), Mock(), Mock()
+        parent.path.return_value = '/obj/geo1'
+        existing.path.return_value = '/obj/geo1/original'
+        created.path.return_value = '/obj/geo1/box1'
+        created.sessionId.return_value = 17
+        created.children.return_value = ()
+        parent.children.return_value = [existing]
+        parent.createNode.return_value = created
+        category = parent.childTypeCategory.return_value
+        category.name.return_value = 'Sop'
+        category.nodeTypes.return_value = {'box': object()}
+        client._desired_category_from_hint = lambda *_: category
+        client._manual_mode_hint = lambda: ''
+        nodes = {n.path(): n for n in (parent, existing, created)}
+        host = Mock()
+        host.node.side_effect = nodes.get
+        panel = ToolResultMixin()
+        panel._auto_optimize = False
+        panel._agent_response = Mock()
+        panel._pending_ops = []
+        panel._batch_bar = Mock()
+        panel._batch_count_label = Mock()
+        for method in ('_navigate_to_node', '_refresh_node_context', '_collect_node_paths_from_tool',
+                       '_show_toast', '_scroll_agent_to_bottom'):
+            setattr(panel, method, Mock())
+        panel._emit_node_operation = Mock(side_effect=panel._on_add_node_operation)
+        card = Mock(_decided=False)
+        card.mark_undone.side_effect = lambda: setattr(card, '_decided', True)
+        args = {'nodes': [{'type': 'box'}], 'parent_path': parent.path()}
+        with patch.dict(sys.modules, hou=host), patch('houdini_agent.utils.mcp.client.hou', host), \
+                patch('houdini_agent.utils.mcp.hou_core.layout_nodes'), \
+                patch('houdini_agent.ui.tool_result_mixin.invoke_on_main') as display, \
+                patch('houdini_agent.ui.tool_result_mixin.NodeOperationLabel', return_value=card) as label:
+            dry = client._tool_create_nodes_batch(dict(args, dry_run=True))
+            self.assertTrue(dry['success'], dry)
+            self.assertIn(parent.path(), dry['result'])
+            self.assertNotIn('_undo_snapshot', dry)
+            dry['_node_changes'] = {'created': [{'path': parent.path()}]}
+            panel._add_tool_result('create_nodes_batch', dry)
+            panel._on_add_node_operation('create_nodes_batch', dry)
+            panel._undo_all_ops()
+            panel._emit_node_operation.assert_not_called()
+            label.assert_not_called()
+            display.assert_called_once()
+            parent.createNode.assert_not_called()
+
+            applied = client._tool_create_nodes_batch(dict(args, expected_plan=dry['plan_hash']))
+            self.assertTrue(applied['success'], applied)
+            self.assertEqual(applied['_undo_snapshot']['created_nodes'],
+                             [{'path': created.path(), 'session_id': 17}])
+            panel._add_tool_result('create_nodes_batch', applied)
+            label.assert_called_once_with('create', 1, [created.path()])
+            # 同路径出现新节点：本次不能碰它，也不能把卡片显示为已撤销。
+            other = Mock()
+            other.sessionId.return_value = 24
+            nodes[created.path()] = other
+            panel._undo_all_ops()
+            other.destroy.assert_not_called()
+            card.mark_undone.assert_not_called()
+            self.assertEqual(len(panel._pending_ops), 1)
+            nodes[created.path()] = created
+            created.children.return_value = (existing,)
+            panel._undo_all_ops()
+            created.destroy.assert_not_called()
+            card.mark_undone.assert_not_called()
+            created.children.return_value = ()
+            panel._undo_all_ops()
+            created.destroy.assert_called_once_with()
+            card.mark_undone.assert_called_once_with()
+            self.assertEqual(panel._pending_ops, [])
+            existing.destroy.assert_not_called()
+            parent.destroy.assert_not_called()
+
+    def test_batch_undo_retries_only_remaining_nodes_after_a_locked_node(self):
+        import sys
+        from tests.test_import_smoke import _install_qt_stubs
+        _install_qt_stubs()
+        from houdini_agent.ui.tool_result_mixin import ToolResultMixin
+        panel = ToolResultMixin()
+        panel._refresh_node_context = panel._show_toast = Mock()
+        card = Mock(_decided=False)
+        paths = ['/obj/geo1/a', '/obj/geo1/b']
+        nodes = {path: Mock() for path in paths}
+        host = Mock()
+        host.node.side_effect = nodes.get
+        for index, path in enumerate(paths):
+            nodes[path].sessionId.return_value = index
+            nodes[path].children.return_value = ()
+        a, b = [nodes[path] for path in paths]
+        a.destroy.side_effect = RuntimeError('locked')
+        b.destroy.side_effect = lambda: nodes.pop(paths[1])
+        snapshot = {'created_nodes': [{'path': path, 'session_id': i} for i, path in enumerate(paths)]}
+        with patch.dict(sys.modules, hou=host):
+            self.assertFalse(panel._undo_operation_card(card, 'create', paths, snapshot))
+            self.assertEqual(snapshot['created_nodes'], [{'path': paths[0], 'session_id': 0}])
+            card.mark_undone.assert_not_called()
+            a.destroy.side_effect = lambda: nodes.pop(paths[0])
+            self.assertTrue(panel._undo_operation_card(card, 'create', paths, snapshot))
+            card.mark_undone.assert_called_once_with()
+            b.destroy.assert_called_once_with()
+            self.assertEqual(nodes, {})
+
     def test_create_nodes_batch_plan_hash_guard(self):
         client = object.__new__(HoudiniMCP)
         client.create_network = lambda plan: (True, "ok")

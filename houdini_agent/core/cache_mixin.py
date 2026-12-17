@@ -177,6 +177,8 @@ class CacheMixin:
         try:
             # ★ agent 仍在运行时，先把最新 history 刷回对应 session（防止关窗口时丢最后一轮）
             agent_sid = getattr(self, '_agent_session_id', None)
+            if getattr(self, '_discard_run_output', False) is True:
+                agent_sid = None
             if agent_sid and agent_sid in self._sessions:
                 if self._agent_history is not None:
                     self._sessions[agent_sid]['conversation_history'] = self._agent_history

@@ -1354,12 +1354,16 @@ class HoudiniMCP:
             parent_path: 父网络路径（如 '/obj/geo1'）
             cook_display: 是否强制 cook display 节点（False 时只读已有 errors，不重新 cook）
         """
+        result = self._verify_network_report(parent_path, cook_display)
+        return result['success'], result['result'] if result['success'] else result['error']
+
+    def _verify_network_report(self, parent_path: str, cook_display: bool) -> Dict[str, Any]:
         if hou is None:
-            return False, "未检测到 Houdini API"
+            return {'success': False, 'result': '', 'error': '未检测到 Houdini API'}
 
         parent = hou.node(parent_path)
         if parent is None:
-            return False, f"未找到网络: {parent_path}"
+            return {'success': False, 'result': '', 'error': f'未找到网络: {parent_path}'}
 
         # 强制 cook display node，让上游错误浮现
         display = None
@@ -1373,9 +1377,11 @@ class HoudiniMCP:
         #   导致几何 evidence 读到旧的 0 值（改了源/连线也不反映）。
         manual_mode = False
         try:
-            manual_mode = (hou.updateModeSetting() == hou.updateMode.Manual)
+            mode = hou.updateModeSetting()
+            manual_mode = (mode == hou.updateMode.Manual)
+            mode_name = mode.name() if hasattr(mode, 'name') else str(mode)
         except Exception:
-            manual_mode = False
+            mode_name = 'unknown'
         if cook_display and display is not None:
             try:
                 # Manual 模式下用 force=True 强制重算，绕过 stale 缓存；
@@ -1507,7 +1513,16 @@ class HoudiniMCP:
             lines.append("### 标志:")
             lines.append(", ".join(notable_flags))
 
-        return True, "\n".join(lines)
+        signal = {
+            'update_mode': mode_name,
+            'manual_mode_detected': manual_mode,
+            'display_geometry_empty': None,
+            'recommended_next_action': 'temporary_auto_validate' if stale_evidence else 'inspect_wiring_or_parameters',
+        }
+        if geom_summary is not None:
+            signal['display_geometry'] = geom_summary
+            signal['display_geometry_empty'] = geom_summary['points'] == 0 and geom_summary['prims'] == 0
+        return {'success': True, 'result': '\n'.join(lines), 'error': '', 'validation_signal': signal}
 
     # ========================================
     # 选中节点操作
@@ -3502,7 +3517,14 @@ class HoudiniMCP:
                     msg += "\n备注: " + "; ".join(messages)
                 return False, msg
 
-            # 全部成功
+            # 只记录本次 createNode 实际返回的节点；路径被复用时 sessionId 可阻止误删。
+            undo_nodes = plan.get('_undo_nodes')
+            if undo_nodes is not None:
+                try:
+                    undo_nodes.extend([{'path': created[nid].path(), 'session_id': created[nid].sessionId()}
+                                       for nid in creation_order])
+                except Exception:
+                    pass  # 无法取得完整身份时不提供撤销，不改变建图结果
             msg = f"已创建 {len(created)} 个节点: {summary}"
             if messages:
                 msg += f"\n备注: {'; '.join(messages)}"
@@ -5556,6 +5578,11 @@ class HoudiniMCP:
             new_v = snapshot.get("new_value")
             if old_v != new_v:
                 result["_undo_snapshot"] = snapshot  # 供 UI 撤销使用，不会发给 AI
+                try:
+                    if node is not None and node.type().name() == 'cam' and node.type().category() == hou.objNodeTypeCategory():
+                        result['camera_path'] = node.path()
+                except Exception:
+                    pass  # 参数已成功写入，附加镜头信息失败不能让宿主重放写操作。
         return result
 
     def _tool_set_parameter_expression(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -5681,9 +5708,16 @@ class HoudiniMCP:
                 before_paths = {child.path() for child in parent.children()}
         except Exception:
             parent = None
+        # 仅在这个内部计划上收集撤销凭据；旧版覆写仍用 create_network(plan)。
+        undo_nodes = []
+        if not plan['dry_run']:
+            plan['_undo_nodes'] = undo_nodes
         with _SuspendHoudiniUIRedraw():
             ok, msg = self.create_network(plan)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg,
+                  "dry_run": plan["dry_run"]}
+        if ok and not plan["dry_run"] and undo_nodes:
+            result["_undo_snapshot"] = {"created_nodes": undo_nodes}
         if not ok:
             # 失败时把 msg 按行解析出结构化 failed_items，方便 agent 定位失败 item
             # 而不用解析一大段文本。msg 格式由 create_network 保证：
@@ -6420,10 +6454,19 @@ class HoudiniMCP:
         if data["failed"]:
             result_lines.append("失败清单:")
             result_lines.extend(f"  - {item['path']}: {item['error']}" for item in data["failed"])
+        cameras = []
+        for item in data['set']:
+            try:
+                node = hou.node(item['path'])
+                if node is not None and node.type().name() == 'cam' and node.type().category() == hou.objNodeTypeCategory():
+                    cameras.append(node.path())
+            except Exception:
+                pass  # 附加信息读取失败，不重放已经执行的批量写入。
         return {
             "success": True,
             "result": "\n".join(result_lines),
             "data": data,
+            "camera_paths": cameras,
         }
 
     def _tool_find_nodes_by_param(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -7015,8 +7058,7 @@ class HoudiniMCP:
                 parent_path, name, comment, color_preset, node_paths
             )
         if ok:
-            result_data = {"box_name": box.name() if box else name, "message": msg}
-            return {"success": True, "result": msg}
+            return {"success": True, "result": msg, "network_path": parent_path}
         return {"success": False, "error": msg}
 
     def _tool_add_nodes_to_box(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -7329,47 +7371,7 @@ class HoudiniMCP:
         if not parent_path:
             return {"success": False, "error": "缺少 parent_path 参数（要核查的网络路径，如 '/obj/geo1'）"}
         cook = bool(args.get("cook_display", True))
-        ok, text = self.verify_network(parent_path, cook_display=cook)
-        result = {"success": ok, "result": text if ok else "", "error": "" if ok else text}
-        if ok:
-            result["validation_signal"] = self._verify_network_validation_signal(parent_path)
-        return result
-
-    def _verify_network_validation_signal(self, parent_path: str) -> Dict[str, Any]:
-        signal = {
-            "manual_mode_detected": False,
-            "display_geometry_empty": None,
-            "recommended_next_action": "inspect_wiring_or_parameters",
-        }
-        if hou is None:
-            return signal
-        try:
-            mode = hou.updateModeSetting()
-            signal["update_mode"] = mode.name() if hasattr(mode, "name") else str(mode)
-            signal["manual_mode_detected"] = (mode == hou.updateMode.Manual)
-        except Exception:
-            signal["update_mode"] = "unknown"
-        try:
-            parent = hou.node(parent_path)
-            display = parent.displayNode() if parent is not None and hasattr(parent, "displayNode") else None
-            if display is None:
-                return signal
-            geo = display.geometry()
-            if geo is None:
-                return signal
-            points = int(geo.intrinsicValue("pointcount"))
-            prims = int(geo.intrinsicValue("primitivecount"))
-            signal["display_geometry"] = {
-                "points": points,
-                "prims": prims,
-                "vertices": int(geo.intrinsicValue("vertexcount")),
-            }
-            signal["display_geometry_empty"] = (points == 0 and prims == 0)
-            if signal["manual_mode_detected"] and signal["display_geometry_empty"]:
-                signal["recommended_next_action"] = "temporary_auto_validate"
-        except Exception:
-            pass
-        return signal
+        return self._verify_network_report(parent_path, cook_display=cook)
 
     def _tool_search_local_doc(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if not HAS_DOC_RAG:
@@ -7675,7 +7677,9 @@ class HoudiniMCP:
         # 长期记忆主动搜索
         "search_memory": "_tool_search_memory",
         "remember_memory": "_tool_remember_memory",
-        # 视口截图
+        # 视口与网络编辑器交互
+        "set_viewport_camera": "_tool_set_viewport_camera",
+        "set_node_position": "_tool_set_node_position",
         "capture_viewport": "_tool_capture_viewport",
         "visual_review": "_tool_visual_review",
         "capture_network": "_tool_capture_network",
@@ -8080,6 +8084,64 @@ class HoudiniMCP:
     # 视口截图
     # ========================================
 
+    def _tool_set_viewport_camera(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        action = args.get('action')
+        path = args.get('camera_path')
+        if action not in ('look_through', 'free') or (action == 'free' and path is not None):
+            return {'success': False, 'error': '请使用 look_through + camera_path，或不带路径的 free'}
+        if hou is None:
+            return {'success': False, 'error': 'Houdini 环境不可用'}
+        try:
+            camera = None
+            if action == 'look_through':
+                if not isinstance(path, str) or not path.startswith('/obj/'):
+                    return {'success': False, 'error': '请指定 OBJ 相机的绝对路径'}
+                camera = hou.node(path)
+                if (camera is None or camera.path() != path or camera.type().name() != 'cam'
+                        or camera.type().category() != hou.objNodeTypeCategory()):
+                    return {'success': False, 'error': f'不是可用的 OBJ cam 节点: {path}'}
+            viewer = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.SceneViewer)
+            if viewer is None:
+                return {'success': False, 'error': '没有 Scene Viewer，无法切换镜头'}
+            viewport = viewer.curViewport()
+            previous_path = viewport.cameraPath() or None
+            if camera is None:
+                viewport.useDefaultCamera()
+            else:
+                viewport.setCamera(camera)
+            actual_path = viewport.cameraPath() or None
+            if actual_path != path:
+                return {'success': False, 'error': f'切换后相机回读不匹配：{actual_path}'}
+            return {'success': True, 'result': f'{viewport.name()}: {actual_path or "自由视图"}',
+                    'verification': {'viewport': viewport.name(), 'camera_path': actual_path,
+                                     'previous_camera_path': previous_path}}
+        except Exception as exc:
+            return {'success': False, 'error': f'视口相机操作失败: {exc}'}
+
+    def _tool_set_node_position(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import math
+        path = args.get('node_path')
+        coords = (args.get('x'), args.get('y'))
+        if not isinstance(path, str) or not path.startswith('/') or path == '/':
+            return {'success': False, 'error': '需要节点绝对路径'}
+        if hou is None:
+            return {'success': False, 'error': 'Houdini 环境不可用'}
+        try:
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in coords):
+                return {'success': False, 'error': 'x、y 必须是有限数值（网络坐标）'}
+            node = hou.node(path)
+            if node is None or node.path() != path:
+                return {'success': False, 'error': f'找不到指定节点: {path}'}
+            previous = list(node.position())
+            node.setPosition(hou.Vector2(coords))
+            actual = list(node.position())
+            if not all(math.isclose(actual[i], coords[i], rel_tol=1e-7, abs_tol=1e-5) for i in range(2)):
+                return {'success': False, 'error': f'节点位置回读不匹配: {actual}'}
+            return {'success': True, 'result': f'{path}: {previous} → {actual}',
+                    'verification': {'node_path': path, 'previous_position': previous, 'position': actual}}
+        except Exception as exc:
+            return {'success': False, 'error': f'移动网络节点失败: {exc}'}
+
     def _capture_viewport(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Capture one viewport frame as bytes with comparison metadata."""
         if hou is None:
@@ -8112,6 +8174,13 @@ class HoudiniMCP:
 
             current_frame = float(hou.frame())
             viewport = viewer.curViewport()
+            expected_camera = args.get('expected_camera_path')
+            expected_view = args.get('expected_viewport')
+            if expected_view is not None and viewport.name() != expected_view:
+                return {'success': False, 'error': f'当前子视口不是 {expected_view}', 'failure_stage': 'viewport_mismatch'}
+            if expected_camera is not None and viewport.cameraPath() != expected_camera:
+                return {'success': False, 'error': f'当前视口未使用指定镜头: {expected_camera}',
+                        'failure_stage': 'camera_mismatch'}
             with tempfile.TemporaryDirectory(prefix="houdini_viewport_") as tmp_dir:
                 tmp_file = os.path.join(tmp_dir, "capture.jpg")
                 try:
@@ -8120,6 +8189,7 @@ class HoudiniMCP:
                     flip_settings.frameRange((current_frame, current_frame))
                     flip_settings.resolution((width, height))
                     flip_settings.useResolution(True)
+                    flip_settings.renderAllViewports(False)
                     flip_settings.outputToMPlay(False)
                     viewer.flipbook(viewport, flip_settings)
                 except Exception as e:
@@ -8157,13 +8227,12 @@ class HoudiniMCP:
             except Exception:
                 pass
 
-            camera_path = ""
-            try:
-                cam = viewport.camera()
-                if cam:
-                    camera_path = cam.path()
-            except Exception:
-                pass
+            if expected_view is not None and viewport_name != expected_view:
+                return {'success': False, 'error': '截图期间子视口已改变，已丢弃画面', 'failure_stage': 'viewport_mismatch'}
+            camera_path = viewport.cameraPath() or ''
+            if expected_camera is not None and camera_path != expected_camera:
+                return {'success': False, 'error': '截图期间镜头已切换，已丢弃画面',
+                        'failure_stage': 'camera_mismatch'}
 
             return {
                 "success": True,
@@ -8353,6 +8422,27 @@ class HoudiniMCP:
             if editor is None:
                 return {"success": False, "error": "找不到可见的网络编辑器面板"}
 
+            framing = args.get('framing', 'fit')
+            if framing not in ('fit', 'current') or (framing == 'current' and (node_paths or network_path)):
+                return {'success': False, 'error': 'current 只截当前面板；指定目标路径时请使用 fit'}
+            if not callable(getattr(editor, 'qtScreenGeometry', None)):
+                return {'success': False, 'failure_stage': 'unsupported_host',
+                        'error': '当前 Houdini 缺少面板截图接口。请使用 get_network_structure 查看节点和连线；'
+                                 '要查看网络画面，请在支持 qtScreenGeometry 的版本中打开（如 20.5）。'}
+            window = hou.qt.mainWindow()
+            rect = editor.qtScreenGeometry()
+            origin = window.mapFromGlobal(rect.topLeft())
+            if not all(window.rect().contains(window.mapFromGlobal(point))
+                       for point in (rect.topLeft(), rect.bottomRight())):
+                return {'success': False, 'error': '网络编辑器不完全在 Houdini 主窗口内，无法截图'}
+
+            def grab():
+                return window.screen().grabWindow(
+                    window.winId(), origin.x(), origin.y(), rect.width(), rect.height(),
+                )
+
+            if framing == 'current':
+                return self._network_capture_result(grab(), editor.pwd(), '当前视图', output_path)
             if node_paths:
                 nodes = [hou.node(path) for path in node_paths]
                 missing = [path for path, node in zip(node_paths, nodes) if node is None]
@@ -8380,20 +8470,6 @@ class HoudiniMCP:
                 ) + 1.0,
                 max(pos[1] for pos in positions) + 1.5,
             )
-
-            window = hou.qt.mainWindow()
-            rect = editor.qtScreenGeometry()
-            origin = window.mapFromGlobal(rect.topLeft())
-            if not window.rect().contains(origin):
-                return {
-                    "success": False,
-                    "error": "网络编辑器不在 Houdini 主窗口内（浮动面板），无法截图",
-                }
-
-            def grab():
-                return window.screen().grabWindow(
-                    window.winId(), origin.x(), origin.y(), rect.width(), rect.height(),
-                )
 
             state = {
                 "editor": editor, "grab": grab, "before": grab().toImage(),
@@ -8428,9 +8504,6 @@ class HoudiniMCP:
             pass
 
     def _grab_framed_network(self) -> Dict[str, Any]:
-        import base64
-        import tempfile
-
         state = getattr(self, "_network_capture", None)
         self._network_capture = None
         if state is None:
@@ -8454,6 +8527,15 @@ class HoudiniMCP:
                     "failure_stage": "refresh",
                 }
 
+            return self._network_capture_result(pixmap, network, f"框选 {state['node_count']} 个节点", state['output_path'])
+        except Exception as e:
+            return {'success': False, 'error': f'网络截图失败: {e}'}
+
+    @staticmethod
+    def _network_capture_result(pixmap, network, framing_label, output_path):
+        import base64
+        import tempfile
+        try:
             if pixmap.width() > 1920:
                 from houdini_agent.qt_compat import QtCore
                 pixmap = pixmap.scaledToWidth(1920, QtCore.Qt.SmoothTransformation)
@@ -8465,11 +8547,11 @@ class HoudiniMCP:
                     img_bytes = f.read()
 
             message = (
-                f"已截取网络编辑器: {network.path()}, 框选 {state['node_count']} 个节点, "
+                f"已截取网络编辑器: {network.path()}, {framing_label}, "
                 f"{pixmap.width()}x{pixmap.height()}, size={len(img_bytes) / 1024:.1f}KB"
             )
-            if state["output_path"]:
-                saved_path = hou.text.expandString(state["output_path"])
+            if output_path:
+                saved_path = hou.text.expandString(output_path)
                 os.makedirs(os.path.dirname(saved_path) or ".", exist_ok=True)
                 with open(saved_path, "wb") as f:
                     f.write(img_bytes)
@@ -8477,11 +8559,12 @@ class HoudiniMCP:
             return {
                 "success": True,
                 "result": message,
+                "network_path": network.path(),
                 "_viewport_image": base64.b64encode(img_bytes).decode("utf-8"),
                 "_image_media_type": "image/png",
                 "_image_prompt": (
                     "[network editor screenshot attached]\n"
-                    f"Network: {network.path()} ({state['node_count']} nodes framed)\n"
+                    f"Network: {network.path()} ({framing_label})\n"
                     "Judge the node layout from the image: overlapping nodes or labels, wires that "
                     "cross or pass behind nodes, nodes placed far from what they connect to, and "
                     "network boxes or sticky notes covering nodes. Report only what is visible."

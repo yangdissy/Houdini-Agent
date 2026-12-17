@@ -84,6 +84,7 @@ class ActionCommandsMixin:
     def _on_clear(self):
         # ── 如果当前 session 正在运行 agent，先停止 ──
         if self._agent_session_id == self._session_id and self._agent_session_id is not None:
+            self._discard_run_output = True
             # 1) 请求后端线程停止
             self.client.request_stop()
             # 2) 断开 agent 对已删除 widget 的引用（防止回调访问已销毁控件）
@@ -91,12 +92,12 @@ class ActionCommandsMixin:
             self._agent_todo_list = None
             self._agent_chat_layout = None
             self._agent_scroll_area = None
-            # 3) 重置运行状态和按钮
-            self._set_running(False)
+            self._update_run_buttons()
         
-        self._conversation_history.clear()
+        self._conversation_history = []
         self._context_summary = ""
         self._ctx_anchor = None
+        self._ctx_ratio = 1.0
         self._last_auto_read_context = None
         self._current_response = None
         self._token_stats = {
