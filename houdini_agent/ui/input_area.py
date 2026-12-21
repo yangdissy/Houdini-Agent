@@ -69,6 +69,9 @@ class InputAreaMixin:
         batch_layout.addWidget(self._btn_keep_all)
         
         layout.addWidget(self._batch_bar)
+        from .iteration_panel import IterationPanel
+        self._iteration_panel = IterationPanel(self)
+        layout.addWidget(self._iteration_panel)
         
         # -------- 统一状态栏（合并 ThinkingBar + ToolStatusBar）--------
         self.thinking_bar = UnifiedStatusBar()
@@ -84,6 +87,7 @@ class InputAreaMixin:
         self.image_preview_layout.setSpacing(4)
         self.image_preview_layout.addStretch()
         layout.addWidget(self.image_preview_container)
+        layout.addWidget(self._build_image_warning())
         
         # -------- 工具栏第一行：+ | Mode | Cfm | Read | plugins --------
         toolbar_top = QtWidgets.QHBoxLayout()
@@ -309,6 +313,8 @@ class InputAreaMixin:
         mode = _MODE_MAP.get(index, "agent")
         self._agent_mode = (mode == "agent")
         self._plan_mode = (mode == "plan")
+        if hasattr(self, '_iteration_panel'):
+            self._iteration_panel.refresh()
         self.chk_confirm_mode.setVisible(mode != "ask")
         self.mode_guard_label.setVisible(mode == "ask")
         self.mode_combo.setProperty("mode", mode)
@@ -429,6 +435,8 @@ class InputAreaMixin:
 
     def _retranslate_input_area(self):
         """语言切换后更新输入区域所有翻译文本"""
+        if hasattr(self, '_iteration_panel'):
+            self._update_batch_bar()
         self.btn_attach_menu.setToolTip(tr('context.add.tooltip'))
         self.mode_combo.setToolTip(tr('mode.tooltip'))
         self.chk_confirm_mode.setToolTip(tr('confirm.tooltip'))
@@ -436,6 +444,7 @@ class InputAreaMixin:
             tr('confirm.enabled') if self._confirm_mode else tr('confirm.disabled')
         )
         self.input_edit.setPlaceholderText(tr('placeholder'))
+        self._refresh_image_warning()
         self.btn_attach_image.setToolTip(tr('attach_image.tooltip'))
         self.btn_export_train.setToolTip(tr('train.tooltip'))
         self.token_stats_btn.setToolTip(tr('header.token_stats.tooltip'))

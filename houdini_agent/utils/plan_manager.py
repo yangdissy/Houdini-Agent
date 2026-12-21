@@ -87,6 +87,10 @@ class PlanQualityError(ValueError):
         super().__init__(f"Plan failed quality gate: {messages}")
 
 
+class StalePlanTarget(ValueError):
+    pass
+
+
 class PlanManager:
     """Plan 文件管理器
 
@@ -147,7 +151,7 @@ class PlanManager:
     # CRUD
     # ------------------------------------------------------------------
 
-    def create_plan(self, session_id: str, plan_data: dict) -> dict:
+    def create_plan(self, session_id: str, plan_data: dict, *, selection_binding=None) -> dict:
         """创建新 Plan 并持久化
 
         如果该 session 已有 active plan，旧 plan 自动归档。
@@ -196,6 +200,9 @@ class PlanManager:
             "architecture": plan_data.get("architecture", {}),
         }
 
+        if selection_binding is not None:
+            # Only the host can bind a shortcut plan. Never accept this from tool arguments.
+            plan['selection_binding'] = selection_binding
         quality_score, diagnostics = self._quality_gate().evaluate(plan)
         plan["quality"] = {
             "score": quality_score,
@@ -283,10 +290,14 @@ class PlanManager:
         self._save(session_id, plan)
         return plan
 
-    def confirm_plan(self, session_id: str) -> Optional[dict]:
+    def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None) -> Optional[dict]:
         """将 plan 状态设为 confirmed"""
         plan = self.load_plan(session_id)
         if plan:
+            if expected_id is not None and plan.get('plan_id') != expected_id:
+                raise StalePlanTarget()
+            if 'selection_binding' in plan and (not selection_check or not selection_check(plan['selection_binding'])):
+                raise StalePlanTarget()
             if plan.get("status", "draft") != "draft":
                 raise ValueError(f"Plan cannot be confirmed from status '{plan.get('status')}'.")
             quality_score, diagnostics = self._quality_gate().evaluate(plan)

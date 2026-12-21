@@ -13,6 +13,9 @@ from houdini_agent.utils.tool_registry import ToolRegistry
 class PluginLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        config = mock.patch.object(hooks, "_CONFIG_FILE", Path(self.tmp.name) / "plugins.json")
+        config.start()
+        self.addCleanup(config.stop)
         self.manager = hooks.HookManager()
         self.manager.reset()
         hooks._loaded_plugins.clear()

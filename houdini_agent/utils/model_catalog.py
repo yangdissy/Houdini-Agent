@@ -32,12 +32,12 @@ class ProviderSource:
 PROVIDER_SOURCES: Dict[str, ProviderSource] = {
     "deepseek": ProviderSource(
         "deepseek", "DeepSeek",
-        ("deepseek-v4-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"),
+        ("deepseek-flash", "deepseek-v4-pro"),
         "https://api.deepseek.com/v1/models", True,
     ),
     "kimi_coding": ProviderSource(
         "kimi_coding", "Kimi Coding",
-        ("k3", "k3-256k", "kimi-for-coding", "kimi-for-coding-highspeed"),
+        ("k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding"),
     ),
     "siliconflow": ProviderSource(
         "siliconflow", "SiliconFlow",

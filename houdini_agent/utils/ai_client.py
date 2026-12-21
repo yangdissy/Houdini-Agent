@@ -17,6 +17,7 @@ from urllib.parse import quote_plus
 from shared.common_utils import load_config, save_config, load_user_config, save_user_config
 from ..core.harness_engine import sanitize_tool_result
 from .security_guard import screen_external_result
+from .of3d_usage import Attempt as OF3DAttempt
 from ..core.streaming_tool_executor import StreamingToolExecutor
 from ..utils.token_optimizer import (
     TokenOptimizer,
@@ -2380,7 +2381,7 @@ class AIClient:
     DUOJIE_API_URL = "https://api.duojie.games/v1/chat/completions"  # 拼好饭中转站（OpenAI 协议）
     DUOJIE_ANTHROPIC_API_URL = "https://api.duojie.games/v1/messages"  # 拼好饭中转站（Anthropic 协议）
     OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"  # OpenRouter（OpenAI 兼容）
-    KIMI_CODING_API_URL = "https://api.kimi.com/coding/v1/messages"  # Kimi Code（K3 / K2.7 Code，Anthropic 协议）
+    KIMI_CODING_API_URL = "https://api.kimi.com/coding/v1/messages"  # Kimi Code（K3.1 Pro / K2.8 Code，Anthropic 协议）
     SILICONFLOW_API_URL = "https://api.siliconflow.cn/v1/chat/completions"  # SiliconFlow（OpenAI 化）
     OF3D_API_URL = "https://oneapi.of3d.com/v1/responses"
     of3d_reasoning_effort = 'medium'
@@ -3440,7 +3441,7 @@ class AIClient:
         summary_provider = (provider or '').strip().lower()
         if not summary_model or not summary_provider:
             if hasattr(self, '_get_api_key') and self._get_api_key('deepseek'):
-                summary_model, summary_provider = 'deepseek-v4-flash', 'deepseek'
+                summary_model, summary_provider = 'deepseek-flash', 'deepseek'
             else:
                 summary_model = summary_model or 'gpt-5.2'
                 summary_provider = summary_provider or 'openai'
@@ -3584,8 +3585,8 @@ class AIClient:
             to_summarize = rounds[:-3]
             to_keep = rounds[-3:]
 
-            # 确定摘要模型（优先用 deepseek-v4-flash，否则用当前模型）
-            summary_model = 'deepseek-v4-flash'
+            # 确定摘要模型（优先用 deepseek-flash，否则用当前模型）
+            summary_model = 'deepseek-flash'
             summary_provider = 'deepseek'
             # 检查是否有 deepseek key
             if not self._get_api_key('deepseek'):
@@ -3883,7 +3884,7 @@ class AIClient:
     def _get_default_model(self, provider: str) -> str:
         defaults = {
             'openai': 'gpt-5.2', 
-            'deepseek': 'deepseek-v4-flash', 
+            'deepseek': 'deepseek-flash',
             'glm': 'glm-4.7',
             'ollama': 'qwen2.5:14b',
             'openrouter': 'anthropic/claude-sonnet-4.6',
@@ -4404,12 +4405,14 @@ class AIClient:
         for attempt in range(self._max_retries):
             if attempt:
                 yield {'type': 'attempt_reset'}
+            meter = OF3DAttempt(self, model, attempt)
             try:
                 with self._http_session.post(
                     self.OF3D_API_URL, json=payload, headers=headers, stream=True,
                     timeout=(10, self._chunk_timeout), proxies={'http': None, 'https': None}
                 ) as response:
                     if response.status_code != 200:
+                        meter.status = 'http_error'
                         if response.status_code >= 500 and attempt < self._max_retries - 1:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
@@ -4456,6 +4459,7 @@ class AIClient:
                         elif kind == 'response.reasoning_summary_text.delta' and (enable_thinking or request_reasoning_summary):
                             yield {'type': 'thinking', 'content': event.get('delta', '')}
                         elif kind == 'response.completed':
+                            meter.response(event.get('response') or {}, self._parse_usage)
                             if open_calls:
                                 yield {'type': 'error', 'error': 'OF3D 工具调用未完成'}
                                 return
@@ -4465,11 +4469,14 @@ class AIClient:
                             break
                         elif kind in ('response.failed', 'response.incomplete', 'error'):
                             failed = event.get('response') or {}
+                            meter.response(failed, self._parse_usage)
+                            meter.status = 'incomplete' if kind == 'response.incomplete' else 'failed'
                             detail = (failed.get('error') or failed.get('incomplete_details')
                                       or event.get('error') or kind)
                             yield {'type': 'error', 'error': str(detail)}
                             return
                     if self._stop_event.is_set():
+                        meter.status = 'stopped'
                         yield {'type': 'stopped', 'message': '用户停止了请求'}
                         return
                     if not done:
@@ -4481,6 +4488,7 @@ class AIClient:
                 yield from self._finish_tool_stream(calls, done)
                 return
             except requests.exceptions.Timeout:
+                meter.status = 'timeout'
                 if attempt < self._max_retries - 1:
                     time.sleep(self._retry_delay * (attempt + 1))
                     continue
@@ -4492,6 +4500,8 @@ class AIClient:
                     continue
                 yield {'type': 'error', 'error': f'连接错误: {exc}'}
                 return
+            finally:
+                meter.finish()
 
     def chat_stream(self,
                     messages: List[Dict[str, str]],
@@ -4879,12 +4889,14 @@ class AIClient:
         if provider == 'of3d':
             payload = self._of3d_response_payload(
                 messages, model, max_tokens, tools, tool_choice, True, response_format)
+            meter = OF3DAttempt(self, model)
             try:
                 response = self._http_session.post(
                     self.OF3D_API_URL, json=payload, headers=headers, timeout=timeout,
                     proxies={'http': None, 'https': None})
                 response.raise_for_status()
                 obj = response.json()
+                meter.response(obj, self._parse_usage)
                 if obj.get('status') in ('failed', 'incomplete'):
                     return {'ok': False, 'error': str(obj.get('error') or obj.get('incomplete_details'))}
                 content = ''.join(part.get('text', '') for item in obj.get('output', [])
@@ -4900,7 +4912,9 @@ class AIClient:
                         'raw': obj}
             except requests.exceptions.RequestException as exc:
                 return {'ok': False, 'error': str(exc)}
-        
+            finally:
+                meter.finish()
+
         for attempt in range(self._max_retries):
             try:
                 response = self._http_session.post(

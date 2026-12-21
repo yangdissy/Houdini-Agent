@@ -109,6 +109,7 @@ QFrame#headerFrame {
 }
 
 /* --- ComboBox (Provider / Model) --- */
+QComboBox#iterationTarget,
 QComboBox#providerCombo,
 QComboBox#modelCombo {
     background: rgba(45,40,32,200);
@@ -124,11 +125,13 @@ QComboBox#modelCombo::drop-down {
     border: none;
     width: 14px;
 }
+QComboBox#iterationTarget:hover,
 QComboBox#providerCombo:hover,
 QComboBox#modelCombo:hover {
     border-color: rgba(212,165,116,50);
     background: rgba(50,44,35,230);
 }
+QComboBox#iterationTarget QAbstractItemView,
 QComboBox#providerCombo QAbstractItemView,
 QComboBox#modelCombo QAbstractItemView {
     background: rgba(35,30,24,248);
@@ -443,13 +446,46 @@ QFrame#NodeContextBar {
     border-bottom: 1px solid rgba(180,160,130,5);
 }
 QLabel#ctxPathLabel {
-    color: #8a7e6e;
+    color: #b7bfcd;
     font-size: {FS_XS}px;
     font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
 }
 QLabel#ctxSelLabel {
     color: #d4a574;
     font-size: {FS_XS}px;
+}
+QPushButton#selectionAction, QPushButton#selectionSubmit {
+    color: #d6dce6;
+    background: rgba(255,255,255,9);
+    border: 1px solid rgba(255,255,255,18);
+    border-radius: 5px;
+    padding: 3px 4px;
+    font-size: {FS_SM}px;
+}
+QPushButton#selectionSubmit {
+    color: #f2ce9c;
+    background: rgba(212,165,116,24);
+    border-color: rgba(212,165,116,80);
+}
+QPushButton#selectionAction:hover, QPushButton#selectionSubmit:hover {
+    background: rgba(212,165,116,34);
+    border-color: #d4a574;
+}
+QPushButton#selectionAction:disabled, QPushButton#selectionSubmit:disabled {
+    color: #8993a4;
+    background: transparent;
+}
+QPlainTextEdit#selectionDetails, QLineEdit#selectionGoal {
+    color: #e2e8f0;
+    background: #121426;
+    border: 1px solid rgba(255,255,255,30);
+    border-radius: 5px;
+    padding: 4px;
+    font-size: {FS_SM}px;
+}
+QLabel#selectionHint {
+    font-size: {FS_XS}px;
+    color: #aeb9cd;
 }
 QPushButton#ctxRefreshBtn {
     border: none;

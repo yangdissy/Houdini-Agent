@@ -19,6 +19,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Optional, Dict, List, Tuple
 from pathlib import Path
+from houdini_agent.utils.undo_guard import capture_parameter, creation_state, deletion_guard, plain_values, record_created
 
 try:
     import hou  # type: ignore
@@ -2851,7 +2852,7 @@ class HoudiniMCP:
                             wrangle_type: str = "attribwrangle",
                             node_name: Optional[str] = None,
                             run_over: str = "Points",
-                            parent_path: Optional[str] = None) -> Tuple[bool, str]:
+                            parent_path: Optional[str] = None, _undo_nodes=None) -> Tuple[bool, str]:
         """创建 Wrangle 节点并设置 VEX 代码
         
         这是解决几何处理问题的首选方式。
@@ -2976,6 +2977,7 @@ class HoudiniMCP:
         
         # 主动 cook + 收集编译诊断（不 cook 的话 errors() 经常拿到空 list 错过 VEX 编译错误）
         report = self._cook_and_report(new_node, force=True)
+        record_created(new_node, _undo_nodes)
         if report["errors"]:
             return True, (f"已创建 Wrangle 节点: {new_node.path()}\n"
                           f"VEX 编译错误: {'; '.join(report['errors'])}")
@@ -3007,7 +3009,7 @@ class HoudiniMCP:
 
     def create_node(self, type_hint: str, node_name: Optional[str] = None, 
                     parameters: Optional[Dict[str, Any]] = None,
-                    parent_path: Optional[str] = None) -> Tuple[bool, str]:
+                    parent_path: Optional[str] = None, _undo_nodes=None) -> Tuple[bool, str]:
         """创建单个节点"""
         if hou is None:
             return False, "未检测到 Houdini API"
@@ -3156,6 +3158,7 @@ class HoudiniMCP:
         except Exception:
             pass
         
+        record_created(new_node, _undo_nodes)
         # 返回节点路径 + diff 信息（让 AI 了解变化）
         node_path = new_node.path()
         diff_parts = [f"✓{node_path}"]
@@ -4580,6 +4583,7 @@ class HoudiniMCP:
                     if len(value) != len(parm_tuple):
                         return False, f"参数 {param_name} 是 {len(parm_tuple)} 维 tuple，但收到 {len(value)} 个值", None
                     # 快照旧值（元组参数）
+                    old_raw = plain_values(parm_tuple)
                     old_value = list(parm_tuple.eval())
                     resolved_value = []
                     for index, component in enumerate(parm_tuple):
@@ -4593,6 +4597,7 @@ class HoudiniMCP:
                         "new_value": new_value,
                         "is_tuple": True,
                     }
+                    capture_parameter(node, parm_tuple, snapshot, old_raw)
                     return True, f"已设置 {node_path} {param_name}: {old_value} → {new_value}", snapshot
                 except Exception as exc:
                     return False, f"设置失败: {exc}", None
@@ -4600,6 +4605,7 @@ class HoudiniMCP:
                 return False, f"参数 {param_name} 需要列表或元组值", None
         
         try:
+            old_raw = plain_values([parm])
             # 快照旧值（标量参数）
             try:
                 old_expr = parm.expression()
@@ -4618,6 +4624,7 @@ class HoudiniMCP:
                 "new_value": actual_value,
                 "is_tuple": False,
             }
+            capture_parameter(node, [parm], snapshot, old_raw)
             return True, f"已设置 {node_path} {param_name}: {old_value} → {actual_value}", snapshot
         except Exception as exc:
             return False, f"设置失败: {exc}", None
@@ -4779,12 +4786,12 @@ class HoudiniMCP:
             # 输入连接
             input_connections = []
             try:
-                for i, conn in enumerate(node.inputs()):
-                    if conn is not None:
-                        input_connections.append({
-                            "input_index": i,
-                            "source_path": conn.path(),
-                        })
+                for conn in node.inputConnections():
+                    input_connections.append({
+                        "input_index": conn.inputIndex(),
+                        "source_path": conn.inputNode().path(),
+                        "output_index": conn.outputIndex(),
+                    })
             except Exception:
                 pass
             snapshot["input_connections"] = input_connections
@@ -4888,7 +4895,12 @@ class HoudiniMCP:
                 pass
             
             node.destroy()
-            
+            if snapshot:
+                try:
+                    snapshot["guard"] = deletion_guard(hou, parent, snapshot)
+                except Exception:
+                    snapshot["guard"] = None
+
             # 返回完整路径 + diff 信息
             diff_parts = [f"已删除节点: {full_path}"]
             if parent_path:
@@ -5182,11 +5194,15 @@ class HoudiniMCP:
         vex_code = args.get("vex_code", "")
         if not vex_code:
             return {"success": False, "error": "缺少 vex_code 参数"}
+        targets = []
         ok, msg = self.create_wrangle_node(
             vex_code, args.get("wrangle_type", "attribwrangle"),
             args.get("node_name"), args.get("run_over", "Points"),
-            args.get("parent_path"))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+            args.get("parent_path"), targets)
+        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        if ok and targets:
+            result["_undo_snapshot"] = {"created_nodes": targets}
+        return result
 
     def _tool_get_network_structure(self, args: Dict[str, Any]) -> Dict[str, Any]:
         network_path = args.get("network_path")
@@ -5576,7 +5592,7 @@ class HoudiniMCP:
             # ★ 参数前后值一致时不生成 checkpoint，避免显示无意义的"修改"
             old_v = snapshot.get("old_value")
             new_v = snapshot.get("new_value")
-            if old_v != new_v:
+            if old_v != new_v or snapshot.get("old_raw") != snapshot.get("new_raw"):
                 result["_undo_snapshot"] = snapshot  # 供 UI 撤销使用，不会发给 AI
                 try:
                     if node is not None and node.type().name() == 'cam' and node.type().category() == hou.objNodeTypeCategory():
@@ -5636,9 +5652,10 @@ class HoudiniMCP:
                 before_paths = {child.path() for child in parent.children()}
         except Exception:
             parent = None
+        targets = []
         ok, msg = self.create_node(
             node_type, args.get("node_name"),
-            args.get("parameters"), parent_path)
+            args.get("parameters"), parent_path, targets)
         if ok:
             verification = {
                 "status": "applied_unknown",
@@ -5656,7 +5673,10 @@ class HoudiniMCP:
                     })
             except Exception:
                 pass
-            return {"success": True, "result": msg, "error": "", "verification": verification}
+            result = {"success": True, "result": msg, "error": "", "verification": verification}
+            if targets:
+                result["_undo_snapshot"] = {"created_nodes": targets}
+            return result
         error_msg = msg if msg else f"创建节点失败: {node_type}"
         print(f"[MCP Client] create_node 失败: {error_msg[:200]}")
         return {"success": False, "result": "", "error": error_msg}
@@ -5717,7 +5737,16 @@ class HoudiniMCP:
         result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg,
                   "dry_run": plan["dry_run"]}
         if ok and not plan["dry_run"] and undo_nodes:
-            result["_undo_snapshot"] = {"created_nodes": undo_nodes}
+            snapshot = {"created_nodes": undo_nodes}
+            ids = [entry['session_id'] for entry in undo_nodes]
+            try:
+                states = {entry['path']: creation_state(hou.node(entry['path']), ids) for entry in undo_nodes}
+                snapshot.update(batch_states=states, batch_ids=ids)
+            except Exception:
+                # A partially captured batch cannot safely be undone.
+                snapshot = None
+            if snapshot:
+                result["_undo_snapshot"] = snapshot
         if not ok:
             # 失败时把 msg 按行解析出结构化 failed_items，方便 agent 定位失败 item
             # 而不用解析一大段文本。msg 格式由 create_network 保证：

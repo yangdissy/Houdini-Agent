@@ -189,6 +189,8 @@ class AITab(
         except TypeError:
             # Backward-compatible fallback for older AIClient versions
             self.client = AIClient()
+        from ..utils.of3d_usage import Observer
+        self.client._of3d_observer = Observer(user_paths.repo_root / 'cache' / 'of3d_observe', self._username)
         self.mcp = HoudiniMCP()
         if hasattr(self.mcp, "set_user"):
             self.mcp.set_user(self._username)
@@ -534,6 +536,7 @@ class AITab(
         self._retranslate_input_area()
         # 会话标签栏
         self._retranslate_session_tabs()
+        self.node_context_bar.refresh(force=True)
         print(f"[i18n] UI retranslated for language: {_lang or get_language()}")
 
     # ==========================================================
@@ -619,7 +622,7 @@ class AITab(
         layout.addWidget(session_tabs_bar)
         
         # 节点上下文栏
-        self.node_context_bar = NodeContextBar()
+        self.node_context_bar = NodeContextBar(self)
         self.node_context_bar.refreshRequested.connect(self._refresh_node_context)
         layout.addWidget(self.node_context_bar)
         

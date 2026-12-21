@@ -41,7 +41,7 @@ def protocol_for(provider: str, model: str) -> str:
 def model_capabilities(model: str) -> ModelCapabilities:
     model_id = normalize_model_id(model)
     lowered = model_id.lower()
-    deepseek_v4 = "deepseek-v4" in lowered
+    deepseek_v4 = "deepseek-v4" in lowered or lowered == "deepseek-flash"
     deepseek_v4_pro = deepseek_v4 and "v4-pro" in lowered
     omit_temperature = lowered.startswith(("o1", "o3", "o4"))
     temperature_one = (

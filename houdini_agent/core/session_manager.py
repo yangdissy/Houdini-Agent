@@ -153,6 +153,35 @@ class SessionManagerMixin:
         idx = layout.count() - 1  # -1 跳过末尾 stretch
         layout.insertWidget(idx, todo)
     
+    def _save_edit_state(self):
+        """Keep unsent content and Qt objects out of persisted cache records."""
+        state = self._sessions.get(self._session_id)
+        if state is not None:
+            state.update(draft=self.input_edit.toPlainText(), images=self._pending_images,
+                         pending_ops=self._pending_ops, node_map=self._session_node_map,
+                         created_paths=self._session_agent_created_paths)
+
+    def _load_edit_state(self, state):
+        self._pending_ops = state.setdefault('pending_ops', [])
+        self._session_node_map = state.setdefault('node_map', {})
+        self._session_agent_created_paths = state.setdefault('created_paths', set())
+        self._pending_images = state.pop('images', [])
+        self.input_edit.cancel_at_completion()
+        self.input_edit.cancel_slash_completion()
+        blocked = self.input_edit.blockSignals(True)
+        try:
+            self.input_edit.setPlainText(state.pop('draft', ''))
+            cursor = self.input_edit.textCursor()
+            cursor.setPosition(self.input_edit.document().characterCount() - 1)
+            self.input_edit.setTextCursor(cursor)
+        finally:
+            self.input_edit.blockSignals(blocked)
+        self.input_edit._schedule_adjust()
+        self._rebuild_image_preview()
+        self._update_batch_bar()
+        if hasattr(self, 'node_context_bar'):
+            self.node_context_bar.refresh()
+
     def _new_session(self):
         """新建对话会话"""
         # 保存当前会话状态（如果当前 session 正在被 agent 写入则跳过，避免覆盖）
@@ -164,6 +193,7 @@ class SessionManagerMixin:
             self._save_cache()
         
         # 创建新会话
+        self._save_edit_state()
         self._session_counter += 1
         new_id = str(uuid.uuid4())[:8]
         new_created_at = datetime.now().isoformat()
@@ -200,16 +230,14 @@ class SessionManagerMixin:
         # 切换到新会话
         self._session_id = new_id
         self._session_created_at = new_created_at
-        self._conversation_history = []
+        self._conversation_history = self._sessions[new_id]['conversation_history']
         self._context_summary = ''
         self._ctx_anchor = None
         self._ctx_ratio = 1.0
         self._last_auto_read_context = None
         self._current_response = None
         self._token_stats = new_token_stats
-        self._pending_ops.clear()
-        
-        self._update_batch_bar()
+        self._load_edit_state(self._sessions[new_id])
         self.scroll_area = scroll_area
         self.chat_container = chat_container
         self.chat_layout = chat_layout
@@ -220,6 +248,7 @@ class SessionManagerMixin:
         self.session_tabs.setCurrentIndex(tab_index)
         self.session_tabs.blockSignals(False)
         self.session_stack.setCurrentWidget(scroll_area)
+        self._update_run_buttons()
         
         self._sync_tabs_backup()
         try:
@@ -243,6 +272,7 @@ class SessionManagerMixin:
             self._save_current_session_state()
         
         # 加载目标会话
+        self._save_edit_state()
         if not self._load_session_state(new_session_id):
             return
         
@@ -286,6 +316,7 @@ class SessionManagerMixin:
             sdata['scroll_area'].deleteLater()
         
         # ★ 关闭 tab 后同步删除对应的磁盘 session 文件
+        self._update_run_buttons()
         try:
             session_file = self._cache_dir / f"session_{session_id}.json"
             if session_file.exists():
@@ -354,6 +385,7 @@ class SessionManagerMixin:
         self.chat_container = sdata['chat_container']
         self.chat_layout = sdata['chat_layout']
         self.todo_list = sdata.get('todo_list') or self._create_todo_list(self.chat_container)
+        self._load_edit_state(sdata)
         self._restore_plan_projection()
         return True
     

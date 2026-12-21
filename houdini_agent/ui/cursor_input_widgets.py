@@ -10,56 +10,7 @@ from .cursor_chat_widgets import ThinkingBar
 from .cursor_theme import CursorTheme
 from .i18n import tr
 
-
-# ============================================================
-# 节点上下文栏 (Houdini 专属)
-# ============================================================
-
-class NodeContextBar(QtWidgets.QFrame):
-    """显示当前 Houdini 网络路径 / 选中节点"""
-
-    refreshRequested = QtCore.Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(22)
-        self.setObjectName("NodeContextBar")
-
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(10, 0, 6, 0)
-        lay.setSpacing(6)
-
-        self.path_label = QtWidgets.QLabel("/obj")
-        self.path_label.setObjectName("ctxPathLabel")
-        lay.addWidget(self.path_label)
-
-        self.sel_label = QtWidgets.QLabel("")
-        self.sel_label.setObjectName("ctxSelLabel")
-        self.sel_label.setVisible(False)
-        lay.addWidget(self.sel_label)
-
-        lay.addStretch()
-
-        ref_btn = QtWidgets.QPushButton("R")
-        ref_btn.setFixedSize(22, 22)
-        ref_btn.setFlat(True)
-        ref_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        ref_btn.setObjectName("ctxRefreshBtn")
-        ref_btn.clicked.connect(self.refreshRequested.emit)
-        lay.addWidget(ref_btn)
-
-    def update_context(self, path: str = "", selected: list = None):
-        self.path_label.setText(path if path else "/obj")
-        if selected:
-            names = [n.rsplit('/', 1)[-1] for n in selected[:3]]
-            text = ', '.join(names)
-            if len(selected) > 3:
-                text += f" +{len(selected) - 3}"
-            self.sel_label.setText(text)
-            self.sel_label.setVisible(True)
-        else:
-            self.sel_label.setText("")
-            self.sel_label.setVisible(False)
+from .scene_bar import NodeContextBar
 
 
 # ============================================================

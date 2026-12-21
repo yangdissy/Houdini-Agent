@@ -37,6 +37,21 @@ class ModelFeaturesTest(unittest.TestCase):
             _model_features()['deepseek-ai/DeepSeek-V4.1-Flash']['supports_vision']
         )
 
+    def test_deepseek_flash_supports_image_input_and_prompt_caching(self):
+        self.assertEqual(_model_features()['deepseek-flash'], {
+            'supports_prompt_caching': True,
+            'supports_vision': True,
+        })
+
+    def test_kimi_k31_pro_supports_image_input_and_prompt_caching(self):
+        features = _model_features()
+        for model in ('k3.1-pro', 'k3.1-pro-highspeed'):
+            with self.subTest(model=model):
+                self.assertEqual(features[model], {
+                    'supports_prompt_caching': True,
+                    'supports_vision': True,
+                })
+
 
 if __name__ == '__main__':
     unittest.main()

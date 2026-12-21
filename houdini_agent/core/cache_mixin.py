@@ -463,7 +463,10 @@ class CacheMixin:
             # ★ 恢复 token 使用统计
             saved_token_stats = record.token_stats
             
-            if silent and not self._conversation_history:
+            if (silent and not self._conversation_history
+                    and not getattr(self, '_pending_images', None)
+                    and not getattr(self, '_pending_ops', None)
+                    and not (hasattr(self, 'input_edit') and self.input_edit.toPlainText())):
                 # 静默恢复：当前会话为空时直接加载到当前标签
                 self._conversation_history = history
                 self._context_summary = context_summary
@@ -509,6 +512,7 @@ class CacheMixin:
             
             # 非静默或当前会话非空：在新标签页中打开
             self._save_current_session_state()
+            self._save_edit_state()
             cached_session_id = uuid.uuid4().hex[:8]
             
             # 创建新标签
@@ -548,6 +552,7 @@ class CacheMixin:
             
             # 切换到新标签
             self._session_id = cached_session_id
+            self._load_edit_state(self._sessions[cached_session_id])
             self._session_created_at = created_at
             self._conversation_history = history
             self._context_summary = context_summary

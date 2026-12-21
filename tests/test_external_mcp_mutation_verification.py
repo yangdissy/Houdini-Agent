@@ -135,6 +135,10 @@ class ExternalMCPMutationVerificationTest(unittest.TestCase):
         created.path.return_value = '/obj/geo1/box1'
         created.sessionId.return_value = 17
         created.children.return_value = ()
+        created.parms.return_value = ()
+        created.position.return_value = (0, 0)
+        created.inputConnections.return_value = created.outputConnections.return_value = ()
+        created.comment.return_value = ''
         parent.children.return_value = [existing]
         parent.createNode.return_value = created
         category = parent.childTypeCategory.return_value
@@ -190,6 +194,11 @@ class ExternalMCPMutationVerificationTest(unittest.TestCase):
             card.mark_undone.assert_not_called()
             self.assertEqual(len(panel._pending_ops), 1)
             nodes[created.path()] = created
+            created.comment.return_value = 'manual edit'
+            panel._undo_all_ops()
+            created.destroy.assert_not_called()
+            card.mark_undone.assert_not_called()
+            created.comment.return_value = ''
             created.children.return_value = (existing,)
             panel._undo_all_ops()
             created.destroy.assert_not_called()
@@ -217,10 +226,15 @@ class ExternalMCPMutationVerificationTest(unittest.TestCase):
         for index, path in enumerate(paths):
             nodes[path].sessionId.return_value = index
             nodes[path].children.return_value = ()
+            nodes[path].parms.return_value = ()
+            nodes[path].position.return_value = (0, 0)
+            nodes[path].inputConnections.return_value = nodes[path].outputConnections.return_value = ()
         a, b = [nodes[path] for path in paths]
         a.destroy.side_effect = RuntimeError('locked')
         b.destroy.side_effect = lambda: nodes.pop(paths[1])
         snapshot = {'created_nodes': [{'path': path, 'session_id': i} for i, path in enumerate(paths)]}
+        from houdini_agent.utils.undo_guard import creation_state
+        snapshot.update(batch_ids=[0, 1], batch_states={p: creation_state(n) for p, n in nodes.items()})
         with patch.dict(sys.modules, hou=host):
             self.assertFalse(panel._undo_operation_card(card, 'create', paths, snapshot))
             self.assertEqual(snapshot['created_nodes'], [{'path': paths[0], 'session_id': 0}])

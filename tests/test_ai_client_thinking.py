@@ -1742,6 +1742,7 @@ class AIClientThinkingHintTest(unittest.TestCase):
 
     def test_deepseek_v4_detection_includes_siliconflow_names(self):
         cases = {
+            "deepseek-flash": (True, False),
             "deepseek-v4-pro": (True, True),
             "deepseek-v4-flash": (True, False),
             "deepseek-ai/DeepSeek-V4-Pro": (True, True),

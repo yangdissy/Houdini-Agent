@@ -514,7 +514,7 @@ class MemoryMixin:
                 retry_count=retry_count,
                 tool_calls=tool_calls,
                 ai_client=self.client,
-                model=agent_params.get('model', 'deepseek-v4-flash'),
+                model=agent_params.get('model', 'deepseek-flash'),
                 provider=agent_params.get('provider', 'deepseek'),
             )
             self._reinforce_pending_memories(

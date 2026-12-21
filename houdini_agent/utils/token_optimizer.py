@@ -107,6 +107,7 @@ def message_content_text(content: Any) -> str:
 # reasoning: 推理 token 的输出价格（若无则用 output）
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # ---- DeepSeek ----
+    'deepseek-flash':       {'input': 1.00,  'input_cache': 0.02,  'output': 2.00},           # DeepSeek-V4.1-Flash（非思考/思考模式均适用）
     'deepseek-v4-flash':    {'input': 1.00,  'input_cache': 0.02,  'output': 2.00},           # 非思考/思考模式均适用
     'deepseek-v4-pro':      {'input': 3.00,  'input_cache': 0.025, 'output': 6.00, 'reasoning': 6.00},  # 默认思考模式
     'deepseek-chat':        {'input': 0.27,  'input_cache': 0.07,  'output': 1.10},           # 将于 2026/07/24 弃用
@@ -138,7 +139,8 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
     'glm-4.7':              {'input': 0.50,  'input_cache': 0.50,  'output': 0.50},
     'glm-5-turbo':          {'input': 0.50,  'input_cache': 0.50,  'output': 0.50},
     'glm-5.1':              {'input': 0.50,  'input_cache': 0.50,  'output': 0.50},
-    # ---- Kimi Code（订阅套餐，非按 token 计费；此处仅作参考估算，前缀匹配 k3/kimi-for-coding*） ----
+    # ---- Kimi Code（订阅套餐，非按 token 计费；此处仅作参考估算，前缀匹配 k3*/kimi-for-coding*） ----
+    'k3.1-pro':             {'input': 0.0,   'input_cache': 0.0,   'output': 0.0},
     'k3':                   {'input': 0.0,   'input_cache': 0.0,   'output': 0.0},
     'k3-256k':              {'input': 0.0,   'input_cache': 0.0,   'output': 0.0},
     'kimi-for-coding':      {'input': 0.0,   'input_cache': 0.0,   'output': 0.0},

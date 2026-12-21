@@ -20,6 +20,7 @@ from ..utils.memory_activation import strip_memory_usage
 
 def run_admission_closed(tab):
     return (getattr(tab, '_agent_session_id', None) is not None
+            or getattr(tab, '_iteration_busy', False) is True
             or getattr(tab, '_host_recovery_required', False) is True)
 
 
@@ -46,6 +47,12 @@ class RuntimeStateMixin:
         if running:
             self._discard_run_output = False
             self._agent_session_id = self._session_id
+            self._run_progress = None
+            state = getattr(self, '_sessions', {}).get(self._session_id, {})
+            state.pop('recovery', None)
+            state.pop('dismissed_recovery', None)
+            self._agent_created_paths = getattr(self, '_session_agent_created_paths', None)
+            self._agent_node_map = getattr(self, '_session_node_map', None)
             self._harness_state = HarnessRuntimeState(session_id=self._session_id)
             self._pending_terminal_events = queue.Queue()
             self._agent_response = self._current_response
@@ -107,6 +114,7 @@ class RuntimeStateMixin:
                     session_state['todo_list'] = self._agent_todo_list
 
             self._agent_session_id = None
+            self._agent_created_paths = self._agent_node_map = None
             self._agent_response = None
             self._agent_scroll_area = None
             self._agent_history = None
@@ -215,6 +223,9 @@ class RuntimeStateMixin:
             self.client.request_stop()
         except (RuntimeError, AttributeError):
             pass
+        bar = getattr(self, 'node_context_bar', None)
+        if bar is not None:
+            bar.shutdown()
         executor = getattr(self, '_houdini_main_thread_executor', None)
         if executor is not None:
             executor.shutdown()
@@ -290,6 +301,10 @@ class RuntimeStateMixin:
         self.btn_stop.setVisible(current_is_running)
         self.btn_send.setVisible(not current_is_running)
         self.btn_send.setEnabled(not any_running)
+        if hasattr(self, '_iteration_panel'):
+            self._iteration_panel.refresh()
+        if hasattr(self, 'node_context_bar'):
+            self.node_context_bar.refresh()
 
         for i in range(self.session_tabs.count()):
             sid = self.session_tabs.tabData(i)
@@ -490,7 +505,7 @@ class RuntimeStateMixin:
         self._manage_context()
         if light_messages:
             self._maintain_sleep_memory(light_messages, session_id,
-                                        params.get('model', 'deepseek-v4-flash'),
+                                        params.get('model', 'deepseek-flash'),
                                         params.get('provider', 'deepseek'), deep=False)
 
         usage = result.get('usage', {})
@@ -685,6 +700,8 @@ class RuntimeStateMixin:
             pass
 
         self._ensure_history_ends_with_assistant(f"[Error] {error}")
+        from .run_recovery import remember
+        remember(self)
         self._set_running(False)
         self._hideToolStatus.emit()
 
@@ -716,6 +733,8 @@ class RuntimeStateMixin:
             "[因用户手动操作 Houdini 自动停止]" if stopped_by_selection
             else "[Stopped by user]"
         )
+        from .run_recovery import remember
+        remember(self)
         self._set_running(False)
         self._hideToolStatus.emit()
 

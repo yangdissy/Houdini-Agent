@@ -278,7 +278,7 @@ class ToolExecutionMixin:
             'user_message': str(getattr(self, '_current_user_message', '') or ''),
             'remember_memory_calls': int(getattr(self, '_remember_memory_calls', 0) or 0),
             'agent_created_paths': frozenset(
-                getattr(self, '_session_agent_created_paths', set()) or set()
+                self._active_created_paths() or set()
             ),
         }
         retry_counts = self._harness_state.policy_retry_counts if self._harness_state else {}
@@ -390,7 +390,7 @@ class ToolExecutionMixin:
                 }
         
         # ★ Ask 模式安全守卫：拦截任何不在白名单的工具
-        if not self._agent_mode and not self._plan_mode:
+        if mode == 'ask':
             try:
                 from ..utils.tool_registry import get_tool_registry
                 _ask_allowed = get_tool_registry().is_tool_allowed_in_mode(tool_name, "ask")
@@ -752,13 +752,17 @@ class ToolExecutionMixin:
         'copy_node', 'create_named_null',
     })
 
+    def _active_created_paths(self):
+        origin = getattr(self, '_agent_created_paths', None)
+        return origin if origin is not None else getattr(self, '_session_agent_created_paths', None)
+
     def _track_agent_created_paths(self, tool_name: str, result: dict, arguments: dict = None):
         """把本 session agent 创建成功的节点路径记入 _session_agent_created_paths。
 
         数据来源：创建类工具的 verification.created_paths，或通用 _node_changes.created。
         rename 时迁移旧路径到 verification.new_path。
         """
-        created = getattr(self, '_session_agent_created_paths', None)
+        created = self._active_created_paths()
         if created is None or not isinstance(result, dict) or not result.get('success'):
             return
         if tool_name == 'rename_node':
@@ -803,10 +807,13 @@ class ToolExecutionMixin:
                     paths.add(n['path'])
 
         # 写入 _session_node_map: name → set[path]
+        mapping = getattr(self, '_agent_node_map', None)
+        if mapping is None:
+            mapping = self._session_node_map
         for p in paths:
             name = p.rsplit('/', 1)[-1]
             if name:
-                self._session_node_map.setdefault(name, set()).add(p)
+                mapping.setdefault(name, set()).add(p)
 
     def _resolve_bare_node_names(self, text: str) -> str:
         """保留 AI 回复中的相对/短节点引用。

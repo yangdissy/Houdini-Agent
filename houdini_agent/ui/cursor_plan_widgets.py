@@ -927,7 +927,7 @@ class StreamingPlanCard(QtWidgets.QWidget):
     def _do_confirm(self):
         if self._confirmed or self._rejected:
             return
-        self.set_confirmed()
+        # Only the session owner marks the card confirmed after validation.
         self.planConfirmed.emit(dict(self._plan))
 
     def _do_reject(self):
@@ -1355,7 +1355,7 @@ class PlanViewer(QtWidgets.QWidget):
     def _do_confirm(self):
         if self._confirmed or self._rejected:
             return
-        self.set_confirmed()
+        # Only the session owner marks the card confirmed after validation.
         self.planConfirmed.emit(dict(self._plan))
 
     def _do_reject(self):

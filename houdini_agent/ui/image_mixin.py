@@ -20,6 +20,7 @@ from houdini_agent.utils.image_budget import (
     shared_image_budget,
 )
 from .cursor_chat_widgets import ClickableImageLabel
+from .i18n import tr
 
 
 class ImageMixin:
@@ -35,16 +36,30 @@ class ImageMixin:
         features = self._model_features.get(model, {})
         return features.get('supports_vision', False)
 
+    def _build_image_warning(self):
+        self._image_warning = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self._image_warning)
+        row.setContentsMargins(4, 2, 4, 2)
+        self._image_warning_text = QtWidgets.QLabel()
+        self._image_warning_text.setWordWrap(True)
+        self._image_warning_text.setTextFormat(QtCore.Qt.PlainText)
+        self._send_text_only = QtWidgets.QPushButton()
+        self._send_text_only.clicked.connect(lambda checked=False: self._on_send(text_only=True))
+        row.addWidget(self._image_warning_text, 1)
+        row.addWidget(self._send_text_only)
+        self._image_warning.hide()
+        self.model_combo.currentTextChanged.connect(self._refresh_image_warning)
+        return self._image_warning
+
+    def _refresh_image_warning(self):
+        blocked = bool(self._pending_images) and not self._current_model_supports_vision()
+        if blocked:
+            self._image_warning_text.setText(tr('image.keep_prompt', len(self._pending_images)))
+            self._send_text_only.setText(tr('image.text_only'))
+        self._image_warning.setVisible(blocked)
+
     def _on_attach_image(self):
         """打开文件对话框选择图片"""
-        if not self._current_model_supports_vision():
-            model = self.model_combo.currentText()
-            QtWidgets.QMessageBox.information(
-                self, "不支持图片",
-                f"当前模型 {model} 不支持图片输入。\n请切换到支持视觉的模型（如 Claude、GPT-5.2 等）。"
-            )
-            return
-
         file_paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, "选择图片", "",
             "Images (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;All Files (*)"
@@ -59,7 +74,7 @@ class ImageMixin:
             # ★ 通过 QImage 加载，统一走缩放逻辑
             qimg = QtGui.QImage(file_path)
             if qimg.isNull():
-                print(f"[AI Tab] 无法加载图片: {file_path}")
+                self._show_toast(tr('image.failed') + ' · ' + os.path.basename(file_path))
                 return
             qimg = self._resize_image_if_needed(qimg, self._MAX_IMAGE_DIMENSION)
 
@@ -82,7 +97,7 @@ class ImageMixin:
             b64 = base64.b64encode(raw_bytes).decode('utf-8')
             self._add_pending_image(b64, media_type)
         except Exception as e:
-            print(f"[AI Tab] 加载图片失败: {e}")
+            self._show_toast(tr('image.failed') + ' · ' + str(e))
 
     @staticmethod
     def _resize_image_if_needed(image: 'QtGui.QImage', max_dim: int = 2048) -> 'QtGui.QImage':
@@ -101,20 +116,19 @@ class ImageMixin:
 
     def _on_image_dropped(self, image: 'QtGui.QImage'):
         """ChatInput 拖拽或粘贴图片的回调"""
-        if not self._current_model_supports_vision():
-            return
         import base64
-        # ★ 自动缩放过大图片
-        image = self._resize_image_if_needed(image, self._MAX_IMAGE_DIMENSION)
-        fmt, media_type, quality = preferred_image_format(
-            image.width(), image.height(), image.hasAlphaChannel()
-        )
-        raw_bytes, media_type = self._encode_image_within_limit(
-            image, fmt, media_type, quality,
-            max_bytes=shared_image_budget(len(self._pending_images) + 1),
-        )
-        b64 = base64.b64encode(raw_bytes).decode('utf-8')
-        self._add_pending_image(b64, media_type)
+        try:
+            image = self._resize_image_if_needed(image, self._MAX_IMAGE_DIMENSION)
+            fmt, media_type, quality = preferred_image_format(
+                image.width(), image.height(), image.hasAlphaChannel()
+            )
+            raw_bytes, media_type = self._encode_image_within_limit(
+                image, fmt, media_type, quality,
+                max_bytes=shared_image_budget(len(self._pending_images) + 1),
+            )
+            self._add_pending_image(base64.b64encode(raw_bytes).decode('utf-8'), media_type)
+        except Exception as exc:
+            self._show_toast(tr('image.failed') + ' · ' + str(exc))
 
     @classmethod
     def _encode_image_within_limit(
@@ -154,13 +168,14 @@ class ImageMixin:
         # ★ 校验加载结果：损坏/不支持的数据会返回 False，空 pixmap 进入布局
         #   会在 sizeHint 阶段触发 Qt 告警甚至崩溃，这里直接跳过。
         if not full_pixmap.loadFromData(img_bytes) or full_pixmap.isNull():
-            print("[AI Tab] 图片数据无效，已跳过预览")
+            self._show_toast(tr('image.incomplete'))
             return
         thumb = full_pixmap.scaled(60, 60, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
 
         # 存储
         idx = len(self._pending_images)
         self._pending_images.append((b64_data, media_type, thumb))
+        self._refresh_image_warning()
 
         # 创建预览 widget
         img_widget = QtWidgets.QWidget()
@@ -224,11 +239,13 @@ class ImageMixin:
         new_images = [(b64, mt, th) for entry in self._pending_images
                       if entry is not None for b64, mt, th in [entry]]
         self._pending_images = list(new_images)
+        self._refresh_image_warning()
 
         if not self._pending_images:
             self.image_preview_container.setVisible(False)
             return
 
+        self.image_preview_container.setVisible(True)
         for i, (b64, mt, thumb) in enumerate(self._pending_images):
             img_widget = QtWidgets.QWidget()
             img_layout = QtWidgets.QVBoxLayout(img_widget)
@@ -257,6 +274,7 @@ class ImageMixin:
     def _clear_pending_images(self):
         """清空所有待发送图片"""
         self._pending_images.clear()
+        self._refresh_image_warning()
         while self.image_preview_layout.count() > 1:
             item = self.image_preview_layout.takeAt(0)
             if item.widget():

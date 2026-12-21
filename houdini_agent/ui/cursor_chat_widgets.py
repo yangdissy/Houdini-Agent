@@ -1667,6 +1667,14 @@ class NodeOperationLabel(QtWidgets.QWidget):
         )
         root.addWidget(self._diff_widget)
     
+    def update_param_diff(self, snap):
+        self.layout().removeWidget(self._diff_widget)
+        self._diff_widget.hide()
+        self._diff_widget.deleteLater()
+        self._diff_widget = ParamDiffWidget(
+            param_name=snap['param_name'], old_value=snap['old_value'], new_value=snap['new_value'])
+        self.layout().addWidget(self._diff_widget)
+
     def collapse_diff(self):
         """折叠 diff 展示区（Keep All 时调用）"""
         if hasattr(self, '_diff_widget') and self._diff_widget:
@@ -1678,6 +1686,7 @@ class NodeOperationLabel(QtWidgets.QWidget):
 
     def mark_undone(self):
         self._decided = True
+        self.__dict__.pop('_versions', None)
         self._undo_btn.setVisible(False)
         self._keep_btn.setVisible(False)
         self._status_label.setText(tr('status.undone'))
@@ -1693,6 +1702,7 @@ class NodeOperationLabel(QtWidgets.QWidget):
         self._decided = True
         self._undo_btn.setVisible(False)
         self._keep_btn.setVisible(False)
+        self.__dict__.pop('_versions', None)
         self._status_label.setText(tr('status.kept'))
         self._status_label.setVisible(True)
         self.decided.emit()

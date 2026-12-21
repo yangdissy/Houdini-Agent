@@ -289,7 +289,7 @@ class ContextManagerMixin:
                             enumerate(zip(original_rounds, rounds))
                             if index < removed_rounds or original != candidate]
                 self._maintain_sleep_memory(flatten_context_rounds(affected), session_id,
-                                            params.get('model', 'deepseek-v4-flash'),
+                                            params.get('model', 'deepseek-flash'),
                                             params.get('provider', 'deepseek'), deep=True)
             history[:] = messages
         

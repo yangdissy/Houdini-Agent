@@ -86,6 +86,7 @@ class HeaderMixin:
         self._load_custom_provider_config()
         self._model_context_limits = {
             'qwen2.5:14b': 32000, 'qwen2.5:7b': 32000, 'llama3:8b': 8000, 'mistral:7b': 32000,
+            'deepseek-flash': 1048576,
             'deepseek-v4-flash': 1048576, 'deepseek-v4-pro': 1048576,
             'deepseek-chat': 1048576, 'deepseek-reasoner': 1048576,
             'glm-4.7': 200000,
@@ -120,6 +121,8 @@ class HeaderMixin:
             'qwen/qwen3-235b-a22b': 131072,
             'mistralai/mistral-large-2512': 262144,
             # Kimi Coding
+            'k3.1-pro': 1048576,
+            'k3.1-pro-highspeed': 1048576,
             'k3': 1048576,
             'k3-256k': 262144,
             'kimi-for-coding': 1048576,
@@ -139,6 +142,7 @@ class HeaderMixin:
             'llama3:8b':                  {'supports_prompt_caching': True, 'supports_vision': False},
             'mistral:7b':                 {'supports_prompt_caching': True, 'supports_vision': False},
             # DeepSeek
+            'deepseek-flash':              {'supports_prompt_caching': True, 'supports_vision': True},
             'deepseek-v4-flash':           {'supports_prompt_caching': True, 'supports_vision': False},
             'deepseek-v4-pro':             {'supports_prompt_caching': True, 'supports_vision': False},
             'deepseek-chat':              {'supports_prompt_caching': True, 'supports_vision': False},
@@ -180,6 +184,8 @@ class HeaderMixin:
             'qwen/qwen3-235b-a22b':               {'supports_prompt_caching': True, 'supports_vision': False},
             'mistralai/mistral-large-2512':       {'supports_prompt_caching': True, 'supports_vision': True},
             # Kimi Coding
+            'k3.1-pro':                            {'supports_prompt_caching': True, 'supports_vision': True},
+            'k3.1-pro-highspeed':                  {'supports_prompt_caching': True, 'supports_vision': True},
             'k3':                                  {'supports_prompt_caching': True, 'supports_vision': False},
             'k3-256k':                             {'supports_prompt_caching': True, 'supports_vision': False},
             'kimi-for-coding':                    {'supports_prompt_caching': True, 'supports_vision': False},

@@ -56,6 +56,17 @@ class AnthropicRequestAdapterTest(unittest.TestCase):
         self.assertEqual(payload["tools"][0]["input_schema"], {"type": "object"})
 
     def test_kimi_coding_enables_thinking_for_all_models(self):
+        k31_pro_payload = _adapter().build_payload(
+            messages=[{"role": "user", "content": "hi"}],
+            model="k3.1-pro",
+            provider="kimi_coding",
+            temperature=0.2,
+            max_tokens=4096,
+            tools=None,
+            tool_choice="auto",
+            enable_thinking=True,
+            stream=True,
+        )
         k3_payload = _adapter().build_payload(
             messages=[{"role": "user", "content": "hi"}],
             model="k3",
@@ -90,6 +101,8 @@ class AnthropicRequestAdapterTest(unittest.TestCase):
             stream=True,
         )
 
+        self.assertEqual(k31_pro_payload["temperature"], 1)
+        self.assertEqual(k31_pro_payload["thinking"], {"type": "enabled", "budget_tokens": 4096})
         self.assertEqual(k3_payload["temperature"], 1)
         self.assertEqual(k3_payload["thinking"], {"type": "enabled", "budget_tokens": 4096})
         self.assertEqual(k3_256k_payload["thinking"], {"type": "enabled", "budget_tokens": 4096})

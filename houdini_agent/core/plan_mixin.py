@@ -37,7 +37,7 @@ import uuid
 from houdini_agent.qt_compat import QtCore, QtWidgets
 
 from ..ui.i18n import tr
-from ..utils.plan_manager import PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
+from ..utils.plan_manager import StalePlanTarget, PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
 from ..utils.plan_runtime import PlanRuntime
 from ..ui.cursor_plan_widgets import AskQuestionCard, PlanViewer, StreamingPlanCard
 
@@ -96,7 +96,9 @@ class PlanMixin:
             session_id = self._agent_session_id
             if not session_id:
                 return {"success": False, "error": "No active Plan session"}
-            plan_data = self._get_plan_manager().create_plan(session_id, kwargs)
+            binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
+            options = {'selection_binding': binding} if binding is not None else {}
+            plan_data = self._get_plan_manager().create_plan(session_id, kwargs, **options)
             self._planCreated.emit(session_id)
             return {
                 "success": True,
@@ -484,7 +486,16 @@ class PlanMixin:
         if run_admission_closed(self):
             return
         try:
-            plan_data = self._get_plan_manager().confirm_plan(self._session_id)
+            from .scene_actions import same_targets
+            options = {}
+            if plan_data.get('plan_id'):
+                if plan_data.get('session_id') != self._session_id:
+                    raise StalePlanTarget()
+                options = {'expected_id': plan_data['plan_id'], 'selection_check': same_targets}
+            plan_data = self._get_plan_manager().confirm_plan(self._session_id, **options)
+        except StalePlanTarget:
+            self._show_toast(tr('scene.changed'))
+            return
         except Exception as exc:
             print(f"[Plan] Confirm failed: {exc}")
             QtWidgets.QMessageBox.critical(

@@ -15,6 +15,7 @@ from houdini_agent.ui.cursor_rich_content import (
     SystemShellWidget,
 )
 from houdini_agent.ui.i18n import tr
+from houdini_agent.utils.undo_guard import creation_state, deletion_guard, input_source, restore_parameter
 
 
 class ToolResultMixin:
@@ -78,7 +79,8 @@ class ToolResultMixin:
                 return
         
         # ★ 通用节点变更检测：任何工具如果通过 before/after 快照检测到节点变更，生成 checkpoint
-        if name != 'create_nodes_batch' and result.get('_node_changes') and result.get('success'):
+        if (name not in ('create_node', 'create_nodes_batch', 'create_wrangle_node', 'delete_node', 'set_node_parameter')
+                and result.get('_node_changes') and result.get('success')):
             self._emit_node_operation(name, result)
         
         # 检查是否是节点操作，需要高亮显示
@@ -294,29 +296,39 @@ class ToolResultMixin:
     def _emit_node_operation(self, name: str, result: dict):
         """线程安全地将节点操作载荷入队并发射无参信号（规避 PySide6 跨线程 Signal(object/dict) 段错误）。"""
         import queue as _q
-        self.__dict__.setdefault('_pending_node_op_queue', _q.Queue()).put((name, result))
+        owner = getattr(self, '_agent_session_id', None) or self._session_id
+        self.__dict__.setdefault('_pending_node_op_queue', _q.Queue()).put(
+            (owner, response_for_output(self), name, result))
         self._addNodeOperation.emit()
 
     @QtCore.Slot()
     def _on_add_node_operation(self, name=None, result=None):
         """处理节点操作高亮显示"""
         try:
+            owner = getattr(self, '_agent_session_id', None) or getattr(self, '_session_id', None)
+            resp = response_for_output(self)
             if name is None and result is None:
                 pending_q = getattr(self, '_pending_node_op_queue', None)
                 if pending_q is None:
                     return
                 try:
-                    name, result = pending_q.get_nowait()
+                    owner, resp, name, result = pending_q.get_nowait()
+                    if (owner not in self._sessions or getattr(self, '_discard_run_output', False)
+                            or resp is None or (resp is not self._agent_response and
+                            resp is not self._sessions[owner].get('current_response') and
+                            not (owner == self._session_id and resp is self._current_response))):
+                        return
                 except Exception:
                     return
             # ★ 工具执行完毕 → 结束流式预览
             if name in self._VEX_TOOLS:
                 self._finalize_streaming_preview()
             
-            resp = response_for_output(self)
             if not resp:
                 return
-            
+            visible = owner == getattr(self, '_session_id', None)
+            pending = self._pending_ops if visible else self._sessions[owner].setdefault('pending_ops', [])
+
             if not isinstance(result, dict):
                 result = {}
             
@@ -328,12 +340,8 @@ class ToolResultMixin:
             op_type = 'create'
             paths: list = []
             
-            if name == 'create_node':
-                paths = self._extract_node_paths(result_text, 'create_node') or ([result_text] if result_text else [])
-                label = NodeOperationLabel('create', 1, paths) if paths else None
-            
-            elif name == 'create_nodes_batch':
-                if result.get('success') is not True or result.get('dry_run') is not False:
+            if name in ('create_node', 'create_wrangle_node', 'create_nodes_batch'):
+                if name == 'create_nodes_batch' and (result.get('success') is not True or result.get('dry_run') is not False):
                     return
                 targets = undo_snapshot.get('created_nodes') if isinstance(undo_snapshot, dict) else None
                 if not isinstance(targets, list) or not targets or not all(
@@ -342,14 +350,9 @@ class ToolResultMixin:
                 ):
                     return
                 paths = [t['path'] for t in targets]
-                # 卡片维护自己的撤销进度，不修改原始工具回执。
-                undo_snapshot = {'created_nodes': list(targets)}
+                undo_snapshot = dict(undo_snapshot, created_nodes=list(targets))
                 label = NodeOperationLabel('create', len(paths), paths)
 
-            elif name == 'create_wrangle_node':
-                paths = self._extract_node_paths(result_text, name) or ([result_text] if result_text else [])
-                label = NodeOperationLabel('create', len(paths) or 1, paths) if paths else None
-            
             elif name == 'delete_node':
                 op_type = 'delete'
                 paths = self._extract_node_paths(result_text, 'delete_node') or ([result_text] if result_text else [])
@@ -360,6 +363,7 @@ class ToolResultMixin:
                 # undo_snapshot 包含 node_path, param_name, old_value, new_value
                 # ★ 无 snapshot = 参数值未变化 → 不显示 checkpoint（避免用户困惑）
                 if undo_snapshot:
+                    undo_snapshot = dict(undo_snapshot)  # Local versions must not alter tool history.
                     node_path = undo_snapshot.get("node_path", "")
                     param_name = undo_snapshot.get("param_name", "")
                     old_val = undo_snapshot.get("old_value", "")
@@ -373,62 +377,41 @@ class ToolResultMixin:
                     }
                     label = NodeOperationLabel('modify', 1, paths, param_diff=param_diff) if paths else None
             
-            # ★ 通用变更检测（execute_python, run_skill, copy_node 等通过 before/after 快照检测到的变更）
-            node_changes = result.get('_node_changes')
-            if node_changes and label is None:
-                created = node_changes.get('created', [])
-                deleted = node_changes.get('deleted', [])
-                labels_to_add = []
-                
-                if created:
-                    c_paths = [n['path'] for n in created]
-                    op_type = 'create'
-                    paths = c_paths
-                    labels_to_add.append(
-                        ('create', len(created), c_paths, None)
-                    )
-                if deleted:
-                    d_paths = [n['path'] for n in deleted]
-                    if not created:
-                        op_type = 'delete'
-                        paths = d_paths
-                    labels_to_add.append(
-                        ('delete', len(deleted), d_paths, None)
-                    )
-                
-                # 为每种操作类型生成独立的 checkpoint label
-                for l_op, l_count, l_paths, _ in labels_to_add:
-                    l_label = NodeOperationLabel(l_op, l_count, l_paths)
-                    l_label.nodeClicked.connect(self._navigate_to_node)
-                    l_label.undoRequested.connect(
-                        lambda _label=l_label, _op=l_op, _paths=list(l_paths):
-                            self._undo_operation_card(_label, _op, _paths, None)
-                    )
-                    resp.details_layout.addWidget(l_label)
-                    entry = (l_label, l_op, list(l_paths), None)
-                    self._pending_ops.append(entry)
-                    l_label.decided.connect(self._update_batch_bar)
-                
-                if labels_to_add:
-                    self._update_batch_bar()
-                    self._scroll_agent_to_bottom()
-                    return  # 已处理，跳过下面的通用逻辑
-            
-            if label:
-                label.nodeClicked.connect(self._navigate_to_node)
-                # 用 lambda 捕获当前操作的上下文，使撤销精确到这一条操作
-                label.undoRequested.connect(
-                    lambda _label=label, _op=op_type, _paths=list(paths), _snap=undo_snapshot:
-                        self._undo_operation_card(_label, _op, _paths, _snap)
-                )
+            # Generic tool diffs have no undo credentials. Keep their path labels read-only.
+            if label is None:
+                changes = result.get('_node_changes') or {}
+                for kind, key in (('create', 'created'), ('delete', 'deleted')):
+                    changed = [entry['path'] for entry in changes.get(key, [])]
+                    if changed:
+                        info = NodeOperationLabel(kind, len(changed), changed)
+                        info.nodeClicked.connect(self._navigate_to_node)
+                        info._undo_btn.setVisible(False)
+                        info._keep_btn.setVisible(False)
+                        resp.details_layout.addWidget(info)
+                return
+
+            label.nodeClicked.connect(self._navigate_to_node)
+            if ((op_type == 'delete' and not (undo_snapshot or {}).get('guard'))
+                    or (op_type == 'modify' and not undo_snapshot.get('new_raw'))):
+                label._undo_btn.setEnabled(False)
+                label._undo_btn.setToolTip(tr('toast.undo_conflict', ', '.join(paths)))
                 resp.details_layout.addWidget(label)
-                
-                # ★ 追踪未决操作 → Undo All / Keep All 按钮可见
-                entry = (label, op_type, list(paths), undo_snapshot)
-                self._pending_ops.append(entry)
-                label.decided.connect(self._update_batch_bar)
+                return
+            label._undo_owner = owner
+            # 用 lambda 捕获当前操作的上下文，使撤销精确到这一条操作
+            label.undoRequested.connect(
+                lambda _label=label, _op=op_type, _paths=list(paths), _snap=undo_snapshot:
+                    self._undo_operation_card(_label, _op, _paths, _snap)
+            )
+            resp.details_layout.addWidget(label)
+
+            # ★ 追踪未决操作 → Undo All / Keep All 按钮可见
+            entry = (label, op_type, list(paths), undo_snapshot)
+            pending.append(entry)
+            label.decided.connect(self._update_batch_bar)
+            if visible:
                 self._update_batch_bar()
-            
+
             self._scroll_agent_to_bottom()
         except RuntimeError:
             pass  # widget 已被 clear 销毁
@@ -560,26 +543,24 @@ class ToolResultMixin:
             except Exception:
                 continue
         
-        # 7) 恢复外部输入连接（仅顶层节点 — 子节点的外部连接由父级调用处理）
+        # External ports can be edited by callbacks while the node is being created.
         if _parent_override is None:
-            for conn in snapshot.get("input_connections", []):
-                try:
-                    src = hou.node(conn["source_path"])
-                    if src:
-                        new_node.setInput(conn["input_index"], src)
-                except Exception:
-                    continue
-        
-        # 8) 恢复外部输出连接（仅顶层节点）
-        if _parent_override is None:
-            for conn in snapshot.get("output_connections", []):
-                try:
-                    dest = hou.node(conn["dest_path"])
-                    if dest:
-                        dest.setInput(conn["dest_input_index"], new_node, conn.get("output_index", 0))
-                except Exception:
-                    continue
-        
+            guard = snapshot['guard']
+            for conn in snapshot['input_connections']:
+                path = conn['source_path']
+                src = hou.node(path)
+                if src is None or src.sessionId() != guard['endpoints'][path]:
+                    raise RuntimeError(tr('toast.undo_conflict', path))
+                new_node.setInput(conn['input_index'], src, conn.get('output_index', 0))
+            for i, conn in enumerate(snapshot['output_connections']):
+                path = conn['dest_path']
+                dest = hou.node(path)
+                index = conn['dest_input_index']
+                if (dest is None or dest.sessionId() != guard['endpoints'][path]
+                        or input_source(dest, index) != guard['sources'][i]):
+                    raise RuntimeError(tr('toast.undo_conflict', path))
+                dest.setInput(index, new_node, conn.get('output_index', 0))
+
         # 9) 恢复标志位
         try:
             if snapshot.get("display_flag") and hasattr(new_node, 'setDisplayFlag'):
@@ -592,6 +573,11 @@ class ToolResultMixin:
         return new_node
 
     def _undo_operation_card(self, label, op_type, paths, snapshot):
+        if getattr(self, '_agent_session_id', None) is not None:
+            self._show_toast(tr('toast.undo_busy'))
+            return False
+        if '_undo_owner' in label.__dict__ and label._undo_owner != getattr(self, '_session_id', None):
+            return False
         if not label._decided and self._undo_node_operation(op_type, paths, snapshot):
             label.mark_undone()
             return True
@@ -612,88 +598,59 @@ class ToolResultMixin:
             self._show_toast(tr('toast.houdini_unavailable'))
             return
         
+        def conflict():
+            self._show_toast(tr('toast.undo_conflict', ', '.join(node_paths or [])))
+            return False
+
+        if not undo_snapshot or not node_paths:
+            return conflict()
         try:
-            if op_type == 'modify' and undo_snapshot:
-                # ---- 撤销参数修改 = 恢复旧值 ----
-                node_path = undo_snapshot.get("node_path", "")
-                param_name = undo_snapshot.get("param_name", "")
-                old_value = undo_snapshot.get("old_value")
-                is_tuple = undo_snapshot.get("is_tuple", False)
-                
-                node = hou.node(node_path)
-                if node is None:
-                    self._show_toast(tr('toast.node_not_found', node_path))
-                    return
-                
-                if is_tuple:
-                    parm_tuple = node.parmTuple(param_name)
-                    if parm_tuple is None:
-                        self._show_toast(tr('toast.param_not_found', param_name))
-                        return
-                    parm_tuple.set(old_value)
-                else:
-                    parm = node.parm(param_name)
-                    if parm is None:
-                        self._show_toast(tr('toast.param_not_found', param_name))
-                        return
-                    if isinstance(old_value, dict) and "expr" in old_value:
-                        lang_str = old_value.get("lang", "Hscript")
-                        lang = (hou.exprLanguage.Python
-                                if "python" in lang_str.lower()
-                                else hou.exprLanguage.Hscript)
-                        parm.setExpression(old_value["expr"], lang)
-                    else:
-                        parm.set(old_value)
-                
-                self._show_toast(tr('toast.param_restored', param_name))
-            
+            if op_type == 'modify':
+                path = undo_snapshot['node_path']
+                node = hou.node(path)
+                if node_paths != [path] or node is None or not restore_parameter(node, undo_snapshot):
+                    return conflict()
+                self._show_toast(tr('toast.param_restored', undo_snapshot['param_name']))
+
             elif op_type == 'create':
-                # ---- 撤销创建 = 删除节点 ----
-                if not node_paths:
-                    self._show_toast(tr('toast.missing_path'))
-                    return
-                if undo_snapshot and 'created_nodes' in undo_snapshot:
-                    remaining = undo_snapshot['created_nodes']
-                    nodes = []
-                    for target in remaining:
-                        node = hou.node(target['path'])
-                        if node is None or node.sessionId() != target['session_id']:
-                            self._show_toast(tr('toast.undo_changed_node', target['path']))
-                            return False
-                        if node.children():
-                            self._show_toast(tr('toast.undo_nonempty_node', target['path']))
-                            return False
-                        nodes.append(node)
-                    for node in reversed(nodes):
-                        # 前一节点的删除回调也可能改变下一个容器。
-                        if node.children():
-                            self._show_toast(tr('toast.undo_nonempty_node', node.path()))
-                            return False
-                        node.destroy()
-                        remaining.pop()
-                else:
-                    nodes = [node for node in (hou.node(p) for p in node_paths) if node is not None]
-                    if not nodes:
-                        self._show_toast(tr('toast.node_gone'))
+                remaining = undo_snapshot.get('created_nodes')
+                if not remaining or [t['path'] for t in remaining] != node_paths[:len(remaining)]:
+                    return conflict()
+
+                def matches(target):
+                    node = hou.node(target['path'])
+                    if node is None or node.sessionId() != target['session_id'] or node.children():
                         return False
-                    for node in reversed(nodes):
-                        node.destroy()
-                self._show_toast(tr('toast.undo_create', len(nodes)))
-            
-            elif op_type == 'delete' and undo_snapshot:
-                # ---- 撤销删除 = 从快照递归重建整棵节点树 ----
+                    if 'batch_states' in undo_snapshot:
+                        states = undo_snapshot['batch_states']
+                        return states[target['path']] == creation_state(node, undo_snapshot['batch_ids'])
+                    return bool(target.get('state')) and target['state'] == creation_state(node)
+
+                if not all(matches(t) for t in remaining):
+                    return conflict()
+                count = len(remaining)
+                while remaining:
+                    target = remaining[-1]
+                    if not matches(target):
+                        return conflict()
+                    hou.node(target['path']).destroy()
+                    remaining.pop()
+                self._show_toast(tr('toast.undo_create', count))
+
+            elif op_type == 'delete':
+                parent = hou.node(undo_snapshot['parent_path'])
+                path = undo_snapshot['parent_path'].rstrip('/') + '/' + undo_snapshot['node_name']
+                guard = undo_snapshot.get('guard')
+                if (not guard or parent is None or hou.node(path) is not None
+                        or deletion_guard(hou, parent, undo_snapshot) != guard):
+                    return conflict()
                 new_node = self._restore_node_from_snapshot(hou, undo_snapshot)
-                if new_node:
-                    self._show_toast(tr('toast.node_restored', new_node.path()))
-                else:
-                    self._show_toast(tr('toast.undo_failed', 'snapshot restore returned None'))
-                    return False
-            
+                if new_node is None or new_node.path() != path:
+                    return conflict()
+                self._show_toast(tr('toast.node_restored', path))
             else:
-                # 回退：使用 Houdini 原生 undo
-                hou.undos.performUndo()
-                self._show_toast(tr('toast.undone'))
-            
+                return conflict()
+
             self._refresh_node_context()
             return True
         except Exception as e:
@@ -705,21 +662,24 @@ class ToolResultMixin:
     def _update_batch_bar(self):
         """根据未决操作数量显示/隐藏批量操作栏"""
         # 清理已决的条目（label._decided == True）
-        self._pending_ops = [
+        self._pending_ops[:] = [
             entry for entry in self._pending_ops
             if entry[0] and not entry[0]._decided
         ]
         count = len(self._pending_ops)
         if count > 0:
-            self._batch_count_label.setText(f"{count} 个操作待确认")
+            self._batch_count_label.setText(tr('tune.count', count))
             self._batch_bar.setVisible(True)
         else:
             self._batch_bar.setVisible(False)
 
+        if hasattr(self, '_iteration_panel'):
+            self._iteration_panel.refresh()
+
     def _undo_all_ops(self):
         """撤销所有未决操作（倒序执行，后创建的先撤销）"""
         # 清理已决条目
-        self._pending_ops = [
+        self._pending_ops[:] = [
             entry for entry in self._pending_ops
             if entry[0] and not entry[0]._decided
         ]
@@ -735,11 +695,13 @@ class ToolResultMixin:
             count += 1
         self._update_batch_bar()
         if count == len(pending):
-            self._show_toast(f"已撤销全部 {count} 个操作")
+            self._show_toast(tr('toast.undo_all', count))
+        elif count:
+            self._show_toast(tr('toast.undo_partial', count, len(pending) - count))
 
     def _keep_all_ops(self):
         """保留所有未决操作"""
-        self._pending_ops = [
+        self._pending_ops[:] = [
             entry for entry in self._pending_ops
             if entry[0] and not entry[0]._decided
         ]
@@ -748,7 +710,7 @@ class ToolResultMixin:
             return
         
         count = 0
-        for label, op_type, paths, snapshot in self._pending_ops:
+        for label, op_type, paths, snapshot in list(self._pending_ops):
             if label._decided:
                 continue
             label._on_keep()
@@ -756,7 +718,7 @@ class ToolResultMixin:
             count += 1
         
         self._pending_ops.clear()
-        self._batch_bar.setVisible(False)
+        self._update_batch_bar()
         if count:
             self._show_toast(f"已保留全部 {count} 个操作")
 

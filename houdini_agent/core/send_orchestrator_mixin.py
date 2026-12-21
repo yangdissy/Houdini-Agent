@@ -105,6 +105,10 @@ class SendOrchestratorMixin:
         )
         self._current_user_message = current_user_message
         agent_params['user_message'] = current_user_message
+        from .run_recovery import RunProgress
+        self._run_progress = RunProgress(
+            not (agent_params['use_agent'] or agent_params['plan_mode'] or agent_params.get('execution_context')),
+            agent_params.get('quick_selection'))
 
         self._save_model_preference()
 
@@ -113,7 +117,7 @@ class SendOrchestratorMixin:
 
     # ===== 事件处理 =====
     
-    def _on_send(self):
+    def _on_send(self, *, text_only=False):
         text = self.input_edit.toPlainText().strip()
         # 任意 session 有 agent 在跑就阻止发送（AIClient 是共享的，不支持并行）
         if not text or run_admission_closed(self):
@@ -132,37 +136,34 @@ class SendOrchestratorMixin:
             self._on_set_key()
             return
 
-        # ★ Hook: on_session_start
-        self._fire_session_hook('on_session_start', self._session_id)
+        has_images = bool(self._pending_images) and not text_only
+        if has_images and not self._current_model_supports_vision():
+            self._refresh_image_warning()
+            return
 
-        # 收集待发送的图片（在 clear 之前）
-        has_images = bool(self._pending_images) and self._current_model_supports_vision()
-        if has_images and len(self._pending_images) > 1:
-            try:
-                self._rebudget_pending_images()
-            except Exception as e:
-                QtWidgets.QMessageBox.warning(self, "图片处理失败", str(e))
-                return
-        pending_imgs = [img for img in self._pending_images if img is not None] if has_images else []
-
-        # 显示用户消息（含图片缩略图）
-        self._add_user_message(text, images=pending_imgs)
-        self.input_edit.clear()
-        self._clear_pending_images()
-        
-        # 自动重命名标签（首条消息时）
-        self._auto_rename_tab(text)
-        
-        # 检测 URL 并添加提示
+        # Complete the payload before consuming the draft or firing session hooks.
         processed_text = self._process_urls_in_text(text)
+        msg_content, pending_imgs = processed_text, []
+        if has_images:
+            try:
+                if len(self._pending_images) > 1:
+                    self._rebudget_pending_images()
+                pending_imgs = list(self._pending_images)
+                msg_content = self._build_multimodal_content(processed_text, pending_imgs)
+                if sum(part.get('type') == 'image_url' for part in msg_content) != len(pending_imgs):
+                    raise ValueError(tr('image.incomplete'))
+            except Exception as exc:
+                self._show_toast(tr('image.failed') + ' · ' + str(exc))
+                return
 
-        # 构建消息内容（文字或多模态）
-        if pending_imgs:
-            msg_content = self._build_multimodal_content(processed_text, pending_imgs)
-            self._conversation_history.append({'role': 'user', 'content': msg_content})
-        else:
-            self._conversation_history.append({'role': 'user', 'content': processed_text})
-
+        getattr(self, '_sessions', {}).get(self._session_id, {}).pop('quick_turn', None)
+        self._fire_session_hook('on_session_start', self._session_id)
+        self._add_user_message(text, images=pending_imgs)
+        self._conversation_history.append({'role': 'user', 'content': msg_content})
+        self.input_edit.clear()
+        if has_images:
+            self._clear_pending_images()
+        self._auto_rename_tab(text)
         self._start_agent_run(user_message=text)
 
     def _latest_user_message(self) -> str:
@@ -190,12 +191,33 @@ class SendOrchestratorMixin:
         if run_admission_closed(self):
             return
         history = self._conversation_history
+        user_message = self._latest_user_message()
+        if not user_message:
+            return
+        state = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {})
+        if state.get('recovery'):
+            from .run_recovery import review
+            return review(self)
+        quick = state.get('quick_turn')
+        options = None
+        if quick and quick[0].get('content') == user_message:
+            from .scene_actions import same_targets
+            options = quick[1]
+            if options.get('quick_selection') and not same_targets(options['quick_selection']):
+                self._show_toast(tr('scene.changed'))
+                return
+            if options['plan_mode']:
+                plan = self._get_plan_manager().load_plan(self._session_id)
+                if plan and plan.get('status') not in ('completed', 'rejected'):
+                    self._show_toast(tr('scene.existing'))
+                    return
         if history and history[-1].get('role') == 'assistant':
             content = str(history[-1].get('content') or '')
             if content.startswith('[Error] '):
                 history.pop()
-        user_message = self._latest_user_message()
-        if user_message:
+        if options:
+            self._start_agent_run(options, inject_scene=False, user_message=user_message)
+        else:
             self._start_agent_run(user_message=user_message)
 
     def _select_agent_tools_for_message(
@@ -562,13 +584,19 @@ class SendOrchestratorMixin:
                     a_tok = int(meta.get('after_tokens') or 0)
                     self._addStatus.emit(f"🗜️ 上下文已自动压缩: ~{b_tok} → ~{a_tok} tokens")
 
+            progress = getattr(self, '_run_progress', None)
+
             def on_tool_call(name, arguments):
+                if progress is not None:
+                    progress.started(name)
                 if name in _silent or ((plan_mode or confirmed_plan_execution) and name == 'create_plan'):
                     return
                 self._addStatus.emit(f"[tool]{name}")
                 self._showToolStatus.emit(name)
 
             def on_tool_result(name, arguments, result):
+                if progress is not None:
+                    progress.finished(result)
                 if name not in _silent:
                     self._add_tool_result(name, result, arguments)
                     self._hideToolStatus.emit()
@@ -577,20 +605,22 @@ class SendOrchestratorMixin:
             if confirmed_plan_execution:
                 self._init_plan_resume_state()
                 plan_resume = self._check_plan_resume
-            result = execute_agent_request(
-                self.client, request, mode=execution_mode, model=model, provider=provider,
-                enable_thinking=use_think, supports_vision=supports_vision, context_limit=context_limit,
-                auto_visual_review=auto_visual_review, user_message=user_last_msg,
-                tool_exposure=self._tool_exposure, plan_resume=plan_resume,
-                run_limits=self._agent_run_limits() if execution_mode in ('agent', 'plan_executing') else {},
-                initial_actual_tokens=_initial_actual_tokens, state_context=_state_context,
-                events=ExecutionEvents(
-                    generating=lambda: self._showGenerating.emit(), content=lambda text: self._on_content_with_limit(text),
-                    thinking=lambda text: self._on_thinking_chunk(text), tool_call=on_tool_call,
-                    tool_result=on_tool_result, delta=lambda name, delta, acc: self._toolArgsDelta.emit(session_id, name, delta, acc),
-                    iteration=_on_iter, compacted=_on_compacted,
-                ),
-            )
+            from ..utils.of3d_usage import task
+            with task(execution_mode):
+                result = execute_agent_request(
+                    self.client, request, mode=execution_mode, model=model, provider=provider,
+                    enable_thinking=use_think, supports_vision=supports_vision, context_limit=context_limit,
+                    auto_visual_review=auto_visual_review, user_message=user_last_msg,
+                    tool_exposure=self._tool_exposure, plan_resume=plan_resume,
+                    run_limits=self._agent_run_limits() if execution_mode in ('agent', 'plan_executing') else {},
+                    initial_actual_tokens=_initial_actual_tokens, state_context=_state_context,
+                    events=ExecutionEvents(
+                        generating=lambda: self._showGenerating.emit(), content=lambda text: self._on_content_with_limit(text),
+                        thinking=lambda text: self._on_thinking_chunk(text), tool_call=on_tool_call,
+                        tool_result=on_tool_result, delta=lambda name, delta, acc: self._toolArgsDelta.emit(session_id, name, delta, acc),
+                        iteration=_on_iter, compacted=_on_compacted,
+                    ),
+                )
             
             if self.client.is_stop_requested() or result.get('stopped'):
                 run_outcome = 'stopped'

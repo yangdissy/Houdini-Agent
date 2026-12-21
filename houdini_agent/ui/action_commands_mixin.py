@@ -111,7 +111,12 @@ class ActionCommandsMixin:
         
         # ── 清理待确认操作列表和批量操作栏 ──
         self._pending_ops.clear()
+        state = getattr(self, '_sessions', {}).get(self._session_id, {})
+        state.pop('recovery', None)
+        state.pop('dismissed_recovery', None)
         self._batch_bar.setVisible(False)
+        if hasattr(self, '_iteration_panel'):
+            self._iteration_panel.refresh()
         self._session_node_map.clear()
         self._session_agent_created_paths.clear()
         
@@ -556,22 +561,7 @@ class ActionCommandsMixin:
             pass
 
     def _refresh_node_context(self):
-        """刷新节点上下文栏（显示当前网络路径和选中节点）"""
-        try:
-            import hou
-            # 获取当前网络编辑器的工作路径
-            path = "/obj"
-            editors = [p for p in hou.ui.paneTabs()
-                       if p.type() == hou.paneTabType.NetworkEditor]
-            if editors:
-                pwd = editors[0].pwd()
-                if pwd:
-                    path = pwd.path()
-            # 获取选中节点
-            selected = [n.path() for n in hou.selectedNodes()]
-            self.node_context_bar.update_context(path, selected)
-        except Exception:
-            self.node_context_bar.update_context("/obj")
+        self.node_context_bar.refresh(force=True)
 
     def _collect_scene_context(self) -> dict:
         """[主线程] 收集 Houdini 场景上下文用于自动 RAG 增强
@@ -587,17 +577,17 @@ class ActionCommandsMixin:
         }
         try:
             import hou  # type: ignore
-            # 当前网络路径
-            editors = [p for p in hou.ui.paneTabs()
-                       if p.type() == hou.paneTabType.NetworkEditor]
-            if editors:
-                pwd = editors[0].pwd()
-                if pwd:
-                    ctx['network_path'] = pwd.path()
-            # 选中节点的类型和名称
-            for n in hou.selectedNodes()[:5]:  # 最多 5 个，避免过多
-                ctx['selected_types'].append(n.type().name())
-                ctx['selected_names'].append(n.name())
+            from ..core.scene_actions import capture_selection
+            selection = capture_selection(hou)
+            if selection:
+                if selection.count:
+                    parents = {t.path.rsplit('/', 1)[0] for t in selection.targets}
+                    ctx['network_path'] = parents.pop() if len(parents) == 1 else ''
+                    for target in selection.targets[:5]:
+                        ctx['selected_types'].append(target.type_name)
+                        ctx['selected_names'].append(target.path.rsplit('/', 1)[-1])
+                else:
+                    ctx['network_path'] = selection.targets[0].path
             # 当前 Houdini 更新模式
             try:
                 ctx['update_mode'] = hou.updateModeSetting().name()
