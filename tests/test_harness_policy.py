@@ -141,23 +141,18 @@ class HarnessPolicyConfigTest(unittest.TestCase):
         self.assertEqual(registry.get_meta("create_node").risk_level, "high")
         self.assertNotEqual(policy.version, "unavailable")
 
-    def test_cook_sample_frames_requires_one_confirmation_before_running(self):
+    def test_cook_sample_frames_respects_step_confirmation(self):
         registry = _core_registry()
         engine = HarnessToolPolicyEngine(get_tool_meta=registry.get_meta)
         args = {"node_path": "/obj/geo1/OUT", "frames": [1.0, 2.0]}
 
-        pending = engine.decide(
-            "cook_sample_frames", args,
-            {"mode": "agent", "confirmed": False, "confirm_mode": False},
-        )
-        confirmed = engine.decide(
-            "cook_sample_frames", args,
-            {"mode": "agent", "confirmed": True, "confirm_mode": False},
-        )
-
-        self.assertEqual(pending.action, "ask")
-        self.assertIn("wait patiently", pending.reason)
-        self.assertEqual(confirmed.action, "allow")
+        for mode in ("agent", "plan", "plan_executing"):
+            context = {"mode": mode, "confirmed": False, "confirm_mode": True}
+            pending = engine.decide("cook_sample_frames", args, context)
+            self.assertEqual(pending.action, "ask")
+            self.assertIn("wait patiently", pending.reason)
+            for override in ({"confirmed": True}, {"confirm_mode": False}):
+                self.assertEqual(engine.decide("cook_sample_frames", args, dict(context, **override)).action, "allow")
 
     def test_declarative_argument_rule_controls_actual_decision(self):
         from houdini_agent.core.harness_policy_config import load_security_policy
@@ -281,7 +276,7 @@ class HarnessToolPolicyEngineTest(unittest.TestCase):
         self.assertEqual([name for name, _args, _confirmed in calls], sorted(HIGH_RISK_TOOLS))
         self.assertTrue(all(confirmed for _name, _args, confirmed in calls))
 
-    def test_all_high_risk_tools_execute_in_direct_execute_mode(self):
+    def test_direct_mode_keeps_destructive_confirmations(self):
         calls = []
         confirmations = []
         owner = GovernedToolExecutor(
@@ -299,9 +294,9 @@ class HarnessToolPolicyEngineTest(unittest.TestCase):
             )
             self.assertTrue(result["success"], tool_name)
 
-        self.assertEqual(confirmations, [])
+        self.assertEqual(confirmations, ["delete_node", "save_hip"])
         self.assertEqual([name for name, _args, _confirmed in calls], sorted(HIGH_RISK_TOOLS))
-        self.assertTrue(all(not confirmed for _name, _args, confirmed in calls))
+        self.assertTrue(all(confirmed == (name in confirmations) for name, _, confirmed in calls))
 
     def test_cancelled_high_risk_tool_does_not_execute(self):
         calls = []
@@ -344,6 +339,28 @@ class HarnessToolPolicyEngineTest(unittest.TestCase):
             {"node_path": "/obj/geo1/OUT", "force": True},
             True,
         )])
+
+    def test_direct_mode_review_boundaries(self):
+        ctx = {"mode": "agent", "confirm_mode": False}
+        with tempfile.TemporaryDirectory() as directory:
+            shot = Path(directory) / "shot.hip"
+            shot.touch()
+            for destination in (str(shot), str(shot.with_suffix("")), "$HIP/shot.hip", ""):
+                args = {"file_path": destination}
+                self.assertEqual(self.policy.decide("save_hip", args, ctx).action, "ask")
+                self.assertEqual(self.policy.decide("save_hip", args, dict(ctx, confirmed=True)).action, "allow")
+            args = {"file_path": str(Path(directory) / "new.hip")}
+            self.assertEqual(self.policy.decide("save_hip", args, ctx).action, "allow")
+        for code in ("rop.render()", "farm.submitJob(job)", "out.saveToFile(path)",
+                     "hou.hipFile.save()", "node.destroy()", "parm.pressButton()", "node.cook(force=True)"):
+            self.assertEqual(self.policy.decide("execute_python", {"code": code}, ctx).action, "ask", code)
+        for code in ("node.setInput(0, src)", "geo.createNode('null')", "node.parm('tx').set(3)"):
+            self.assertEqual(self.policy.decide("execute_python", {"code": code}, ctx).action, "allow")
+        self.assertEqual(self.policy.decide("execute_shell", {"command": "echo hello > frame.txt"}, ctx).action, "ask")
+        for low in (True, False):
+            decision = self.policy.decide("cook_node", {"node_path": "/obj/OUT"},
+                                          dict(ctx, cook_preflight=lambda path: low))
+            self.assertEqual(decision.action, "allow" if low else "ask")
 
     def test_cancelled_force_cook_does_not_execute(self):
         calls = []
@@ -510,14 +527,14 @@ class HarnessToolPolicyEngineTest(unittest.TestCase):
         self.assertEqual(decision.action, "allow")
         self.assertNotIn("foreign_node_mutation", decision.matched_rules)
 
-    def test_foreign_node_mutation_direct_execute_allows_with_factor(self):
+    def test_foreign_node_deletion_direct_execute_asks_with_factor(self):
         context = {
             "mode": "agent",
             "confirm_mode": False,
             "agent_created_paths": frozenset({"/obj/geo1/box1"}),
         }
         decision = self.policy.decide("delete_node", {"node_path": "/obj/geo1/user_node"}, context)
-        self.assertEqual(decision.action, "allow")
+        self.assertEqual(decision.action, "ask")
         self.assertIn("foreign_node_mutation", decision.matched_rules)
         self.assertIn("/obj/geo1/user_node", decision.reason)
         self.assertGreaterEqual(decision.risk_score, 0.4)
@@ -534,14 +551,13 @@ class HarnessToolPolicyEngineTest(unittest.TestCase):
         self.assertEqual(decision.required_control, "confirm")
         self.assertIn("/obj/geo1/user_node", decision.reason)
 
-    def test_foreign_check_skipped_without_created_paths(self):
-        # 集合为空（如 session 刚开始或未注入）时不做任何判断
+    def test_delete_requires_confirmation_without_created_paths(self):
         decision = self.policy.decide(
             "delete_node",
             {"node_path": "/obj/geo1/user_node"},
             {"mode": "agent", "confirm_mode": False},
         )
-        self.assertEqual(decision.action, "allow")
+        self.assertEqual(decision.action, "ask")
         self.assertNotIn("foreign_node_mutation", decision.matched_rules)
 
     def test_foreign_check_skips_creation_tools(self):

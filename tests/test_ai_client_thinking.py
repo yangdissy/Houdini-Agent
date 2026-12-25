@@ -258,8 +258,10 @@ class AIClientThinkingHintTest(unittest.TestCase):
                     answer, stop = self._wire_attempt(provider, text='Complete.')
                     client = self._wire_client([body + [EOFError('disconnect')], body + end, answer + stop])
                     run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                    resets = mock.Mock()
                     result = run(messages=[{'role': 'user', 'content': 'inspect'}], tools_override=schemas,
-                                 provider=provider, model='test-model')
+                                 provider=provider, model='test-model', on_attempt_reset=resets)
+                    resets.assert_called_once_with()
                     self.assertTrue(result['ok'], result)
                     dispatch = client._get_streaming_tool_executor.return_value.execute_round
                     dispatch.assert_called_once()
@@ -831,6 +833,54 @@ class AIClientThinkingHintTest(unittest.TestCase):
         client.chat_stream = mock.Mock(side_effect=[iter(stream) for stream in streams])
         return client
 
+    def test_yolo_continues_first_turn_approval_pause_but_cannot_spin(self):
+        from types import SimpleNamespace
+        for yolo, expected in ((True, 2), (False, 1)):
+            wait = [{"type": "content", "content": "请确认后我再继续执行。"}, {"type": "done", "usage": {}}]
+            client = self._loop_client([wait, wait])
+            exposure = SimpleNamespace(yolo_mode=yolo, mode="agent", snapshot=lambda: [
+                {"type": "function", "function": {"name": "inspect_node"}}])
+            result = client.agent_loop_stream(
+                messages=[{"role": "user", "content": "检查场景"}], model="gpt-6-sol",
+                provider="of3d", tool_exposure=exposure, max_iterations=5)
+            self.assertTrue(result["ok"])
+            self.assertEqual(client.chat_stream.call_count, expected)
+            if yolo:
+                messages = client.chat_stream.call_args.kwargs["messages"]
+                self.assertTrue(any("[YOLO]" in m.get("content", "") for m in messages))
+
+    def test_yolo_never_resubmits_an_accepted_plan_or_restarts_a_final_answer(self):
+        from types import SimpleNamespace
+        from houdini_agent.utils.ai_client import _yolo_continuation
+        exposure = SimpleNamespace(yolo_mode=True, mode="plan_planning")
+        self.assertIsNone(_yolo_continuation(exposure, "All done.", [], -1))
+        self.assertTrue(_yolo_continuation(exposure, "Should I proceed?", [], -1))
+        history = [{"tool_name": "create_plan", "result": {"success": True}}]
+        self.assertIsNone(_yolo_continuation(exposure, "Should I proceed?", history, -1))
+
+    def test_selected_effort_survives_tool_rounds(self):
+        for provider, model in (("deepseek", "deepseek-flash"), ("kimi_coding", "k3.2-flash")):
+            client = self._loop_client([
+                [{"type": "thinking", "content": "test"},
+                 {"type": "tool_call", "tool_call": {"id": "call_1", "type": "function",
+                  "function": {"name": "inspect_node", "arguments": "{}"}}},
+                 {"type": "done", "usage": {}}],
+                [{"type": "content", "content": "Complete."}, {"type": "done", "usage": {}}],
+            ])
+            result = client.agent_loop_stream(
+                messages=[{"role": "user", "content": "inspect"}], model=model,
+                provider=provider, reasoning_effort="max",
+                tools_override=[{"type": "function", "function": {"name": "inspect_node"}}],
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(client.chat_stream.call_count, 2)
+            for call in client.chat_stream.call_args_list:
+                self.assertEqual(call.kwargs["reasoning_effort"], "max")
+                self.assertTrue(call.kwargs["enable_thinking"])
+            if provider == "deepseek":
+                history = client.chat_stream.call_args.kwargs["messages"]
+                self.assertTrue(any(m.get("reasoning_content") == "test" for m in history))
+
     def test_agent_loop_preserves_of3d_reasoning_with_tool_call(self):
         reasoning = {"type": "reasoning", "id": "rs_1", "summary": [],
                      "encrypted_content": "encrypted"}
@@ -925,6 +975,33 @@ class AIClientThinkingHintTest(unittest.TestCase):
                        provider='test-provider', model='test-model')
         run = client.agent_loop_stream if native else client.agent_loop_json_mode
         return client, run, options
+
+    def test_visual_trial_pixels_then_selected_parameter_then_final_image(self):
+        from houdini_agent.core.visual_acceptance import VisualAcceptance
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        for native in (True, False):
+            with self.subTest(native=native):
+                client, run, options = self._visual_loop(native, [
+                    ('visual_trial', {'node_path': '/obj/g/s', 'frames': [1, 2], 'goal': 'shape'}),
+                    ('set_node_parameter', {'node_path': '/obj/g/s', 'param_name': 'tx', 'value': 1,
+                                            'visual_choice': {'trial_id': 'id', 'observation': 'row 2, F2'}}),
+                    'unchecked', 'reviewed'])
+                options['tools_override'] = [{'type': 'function', 'function': {'name': n,
+                    'description': n, 'parameters': {}}} for n in
+                    ('visual_trial', 'set_node_parameter', 'capture_viewport')]
+                handler = mock.Mock(side_effect=[
+                    {'success': True, '_viewport_image': 'sheet', '_image_prompt': 'Compare each column'},
+                    {'success': True, 'visual_choice': {'trial_id': 'id'}},
+                    {'success': True, 'fingerprint': {'frame': 1}, '_viewport_image': 'final'}])
+                client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                result = run(**options, visual_gate=VisualAcceptance(True, 'shape'))
+                self.assertEqual(result['content'].strip(), 'reviewed')
+                self.assertEqual([c.args[0] for c in handler.call_args_list],
+                                 ['visual_trial', 'set_node_parameter', 'capture_viewport'])
+                sent = client.chat_stream.call_args_list[-1].kwargs['messages']
+                urls = [p['image_url']['url'] for m in sent if isinstance(m.get('content'), list)
+                        for p in m['content'] if p.get('type') == 'image_url']
+                self.assertEqual(urls, ['data:image/jpeg;base64,sheet', 'data:image/jpeg;base64,final'])
 
     def test_visual_gate_runs_after_continuation_and_publishes_only_review(self):
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor

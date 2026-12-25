@@ -318,6 +318,7 @@ class CoreToolContractTest(unittest.TestCase):
         core_names = set(self.registry._tools)
         dispatch_names = set(HoudiniMCP._TOOL_DISPATCH)
         ai_internal_tools = {
+            "run_isolated_probe",
             "web_search", "fetch_webpage", "add_todo", "update_todo",
             "get_operation_status", "list_operation_receipts",
             "inspect_tool_contract", "search_tool_contracts", "read_tool_result",

@@ -150,7 +150,7 @@ class MemoryMixin:
         QtWidgets.QMessageBox.critical(self, "记忆向量升级失败", detail)
 
     def _maybe_notify_team_memory_export(self):
-        """首次初始化记忆系统时，告知一次「团队记忆共享」（默认开启，可关闭）。"""
+        """首次初始化记忆系统时，告知一次「团队记忆共享」（新用户默认开启）。"""
         try:
             from ..utils.team_memory_settings import (
                 has_shown_team_export_notice,
@@ -164,13 +164,14 @@ class MemoryMixin:
     def _on_team_memory_notice_required(self):
         """在主线程显示团队记忆告知，并在用户看到后记录。"""
         from ..qt_compat import QtWidgets
-        from ..utils.team_memory_settings import mark_team_export_notice_shown
+        from ..utils.team_memory_settings import is_team_export_enabled, mark_team_export_notice_shown
 
+        status = "已开启" if is_team_export_enabled(self._username) else "已关闭"
         QtWidgets.QMessageBox.information(
             self,
             "团队记忆共享",
-            "已默认开启团队记忆共享：睡眠维护时会把技术类经验（不含个人偏好或身份信息）"
-            "同步一份到共享盘，供团队记忆库使用。可在顶部溢出菜单 Team Memory Sharing 随时关闭。",
+            f"当前{status}。开启后，记忆维护会将筛选后的技术经验、策略和账号名写入共享盘。"
+            "在顶部菜单的「团队记忆共享」中可开启共享或关闭并撤回贡献。",
         )
         mark_team_export_notice_shown(self._username)
 

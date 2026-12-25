@@ -1182,6 +1182,30 @@ class AIResponse(QtWidgets.QWidget):
         if abs(target - current_h) > 1:
             self.content_label.setFixedHeight(target)
     
+    def stream_attempt(self, reset):
+        """Restore the start of this provider round without removing earlier tool cards."""
+        section = self.thinking_section
+        if not reset:
+            self._attempt_lengths = (len(self._content), len(section._thinking_text), self._has_thinking,
+                                     section._round_count, section._finalized)
+            return
+        if not hasattr(self, '_attempt_lengths'):
+            return
+        length, thought, visible, rounds, finalized = self._attempt_lengths
+        original = self._content[:length]
+        self._clear_rendered_content()
+        self._pending_text = self._content = ''
+        self._in_code_fence = False
+        self.content_label.setPlainText('')
+        if original:
+            self.append_content(original)
+        section._thinking_text = section._thinking_text[:thought]
+        section._round_count = rounds
+        section._is_finalized = finalized
+        section.thinking_label.setPlainText(section._thinking_text)
+        self._has_thinking = visible
+        section.setVisible(visible)
+
     def append_content(self, text: str):
         """追加内容（流式场景高频调用，需要高效）
         

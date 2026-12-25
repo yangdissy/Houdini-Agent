@@ -141,6 +141,7 @@ class AITab(
     
     # 信号（用于线程安全的 UI 更新；跨线程仅使用无参/标量信号，避免 PySide6 编组 dict/list 触发段错误）
     _appendContent = QtCore.Signal(str)
+    _streamAttempt = QtCore.Signal(str, bool)
     _addStatus = QtCore.Signal(str)
     _updateThinkingTime = QtCore.Signal()
     _agentFinished = QtCore.Signal()
@@ -306,6 +307,7 @@ class AITab(
         
         # 连接信号
         self._appendContent.connect(self._on_append_content)
+        self._streamAttempt.connect(self._on_stream_attempt)
         self._addStatus.connect(self._on_add_status)
         self._updateThinkingTime.connect(self._on_update_thinking)
         self._agentFinished.connect(self._on_agent_finished)

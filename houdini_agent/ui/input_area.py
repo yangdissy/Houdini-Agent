@@ -97,6 +97,7 @@ class InputAreaMixin:
         self._agent_mode = False
         self._plan_mode = False
         self._confirm_mode = True
+        self._yolo_mode = False  # Explicit panel choice, never restored from settings/history.
         self._auto_read_mode = 'sel'  # 'off' | 'sel' | 'net'
 
         # 添加图片或场景上下文
@@ -122,17 +123,7 @@ class InputAreaMixin:
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         toolbar_top.addWidget(self.mode_combo)
 
-        # 确认模式开关（toggle button，颜色直观区分状态）
-        self.chk_confirm_mode = QtWidgets.QPushButton(tr('confirm.enabled'))
-        self.chk_confirm_mode.setObjectName("chkConfirm")
-        self.chk_confirm_mode.setCheckable(True)
-        self.chk_confirm_mode.setChecked(True)
-        self.chk_confirm_mode.setProperty("confirm", "on")
-        self.chk_confirm_mode.setCursor(QtCore.Qt.PointingHandCursor)
-        self.chk_confirm_mode.setToolTip(tr('confirm.tooltip'))
-        self.chk_confirm_mode.setFixedHeight(24)
-        self.chk_confirm_mode.setMinimumWidth(92)
-        self.chk_confirm_mode.toggled.connect(self._on_confirm_mode_toggled)
+        self.chk_confirm_mode = self._build_confirmation_selector()
         toolbar_top.addWidget(self.chk_confirm_mode)
 
         # 自动读取节点模式：Off / Selection / Network
@@ -207,6 +198,7 @@ class InputAreaMixin:
         # 输入框（自适应高度）
         self.input_edit = ChatInput()
         self.input_edit.imageDropped.connect(self._on_image_dropped)
+        self.input_edit.videoDropped.connect(self._attach_fx_video)
         self.input_edit.atTriggered.connect(self._on_at_triggered)
         input_row.addWidget(self.input_edit, 1)
         
@@ -284,19 +276,30 @@ class InputAreaMixin:
 
     # ---------- 确认模式切换 ----------
     
-    def _on_confirm_mode_toggled(self, checked: bool):
-        self._confirm_mode = checked
-        btn = self.chk_confirm_mode
-        if checked:
-            btn.setText(tr('confirm.enabled'))
-            btn.setProperty("confirm", "on")
-        else:
-            btn.setText(tr('confirm.disabled'))
-            btn.setProperty("confirm", "off")
-        btn.style().unpolish(btn)
-        btn.style().polish(btn)
-        if hasattr(self, '_refresh_mode_guard_ui'):
-            self._refresh_mode_guard_ui()
+    def _build_confirmation_selector(self):
+        selector = QtWidgets.QComboBox()
+        selector.setObjectName("chkConfirm")
+        selector.setProperty("confirm", "on")
+        selector.setCursor(QtCore.Qt.PointingHandCursor)
+        selector.setFixedHeight(24)
+        selector.setMinimumWidth(108)
+        selector.setToolTip(tr("confirm.tooltip"))
+        for key, mode in (("confirm.enabled", "on"), ("confirm.disabled", "off"), ("confirm.yolo", "yolo")):
+            selector.addItem(tr(key), mode)
+        selector.setItemData(2, tr("confirm.yolo.tooltip"), QtCore.Qt.ToolTipRole)
+        selector.currentIndexChanged.connect(self._on_confirmation_changed)
+        return selector
+
+    def _on_confirmation_changed(self, index):
+        selector = self.chk_confirm_mode
+        mode = selector.itemData(index)
+        self._confirm_mode = mode not in ("off", "yolo")
+        self._yolo_mode = mode == "yolo"
+        selector.setProperty("confirm", mode)
+        selector.setToolTip(tr("confirm.yolo.tooltip" if self._yolo_mode else "confirm.tooltip"))
+        selector.style().unpolish(selector)
+        selector.style().polish(selector)
+        self._refresh_mode_guard_ui()
 
     # ---------- 自动读取节点模式切换 ----------
 
@@ -439,10 +442,10 @@ class InputAreaMixin:
             self._update_batch_bar()
         self.btn_attach_menu.setToolTip(tr('context.add.tooltip'))
         self.mode_combo.setToolTip(tr('mode.tooltip'))
-        self.chk_confirm_mode.setToolTip(tr('confirm.tooltip'))
-        self.chk_confirm_mode.setText(
-            tr('confirm.enabled') if self._confirm_mode else tr('confirm.disabled')
-        )
+        for index, key in enumerate(("confirm.enabled", "confirm.disabled", "confirm.yolo")):
+            self.chk_confirm_mode.setItemText(index, tr(key))
+        self.chk_confirm_mode.setItemData(2, tr("confirm.yolo.tooltip"), QtCore.Qt.ToolTipRole)
+        self.chk_confirm_mode.setToolTip(tr("confirm.yolo.tooltip" if self._yolo_mode else "confirm.tooltip"))
         self.input_edit.setPlaceholderText(tr('placeholder'))
         self._refresh_image_warning()
         self.btn_attach_image.setToolTip(tr('attach_image.tooltip'))

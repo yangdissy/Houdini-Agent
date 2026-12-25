@@ -3,6 +3,19 @@
 import hashlib
 
 
+def check_references(parms):
+    """Inspect every component before writing any of them. Preserve existing links."""
+    for parm in parms:
+        try:
+            source = parm.getReferencedParm()
+            if source == parm:
+                continue
+            source_path = source.path()
+        except Exception as exc:
+            raise ValueError("无法确认参数引用，已跳过写入") from exc
+        raise ValueError(f"{parm.path()} 引用了 {source_path}，已保留引用。请确认实际控制源后再修改。")
+
+
 def plain_values(parms):
     """Unexpanded text distinguishes paths and expressions with equal evaluated values."""
     try:
@@ -66,8 +79,50 @@ def creation_state(node, batch_ids=()):
                     c.outputNode().sessionId(), c.inputIndex())
                    for c in (*node.inputConnections(), *node.outputConnections())
                    if c.inputNode().sessionId() not in batch_ids or c.outputNode().sessionId() not in batch_ids)
-    state = (node.type().name(), values, wires, node.comment(), tuple(node.position()))
+    flags = tuple(getattr(node, name)() for name in
+                  ('isBypassed', 'isDisplayFlagSet', 'isRenderFlagSet', 'isTemplateFlagSet')
+                  if callable(getattr(node, name, None)))
+    state = (node.type().name(), values, wires, flags, node.comment(), tuple(node.position()))
     return hashlib.sha256(repr(state).encode('utf8')).hexdigest()
+
+
+def internal_wires(nodes):
+    """Store internal edges separately so an interrupted undo can check the surviving graph."""
+    ids = {node.sessionId() for node in nodes}
+    return sorted([c.inputNode().sessionId(), c.outputIndex(), node.sessionId(), c.inputIndex()]
+                  for node in nodes for c in node.inputConnections()
+                  if c.inputNode().sessionId() in ids)
+
+
+def undo_created(hou, node_paths, snapshot):
+    """Check the whole batch before touching it. Keep survivors on interruption."""
+    remaining = snapshot.get('created_nodes')
+    if not remaining or any(t['path'] not in node_paths for t in remaining):
+        return False
+    batch_states = snapshot.get('batch_states')
+    batch_ids = snapshot.get('batch_ids', ()) if batch_states is not None else ()
+    while remaining:
+        nodes = []
+        for target in remaining:
+            node = hou.node(target['path'])
+            if node is None or node.sessionId() != target['session_id'] or node.children():
+                return False
+            expected = batch_states.get(target['path']) if batch_states is not None else target.get('state')
+            if not expected or expected != creation_state(node, batch_ids):
+                return False
+            nodes.append(node)
+        ids = {t['session_id'] for t in remaining}
+        edges = [e for e in snapshot.get('batch_wires', []) if e[0] in ids and e[2] in ids]
+        if batch_states is not None and internal_wires(nodes) != edges:
+            return False
+        # Remove sources first; destroying a middle SOP can rewire its consumers.
+        downstream = {e[2] for e in edges}
+        index = next((i for i in reversed(range(len(nodes))) if nodes[i].sessionId() not in downstream), None)
+        if index is None:
+            return False
+        nodes[index].destroy()
+        remaining.pop(index)
+    return True
 
 
 def record_created(node, targets):

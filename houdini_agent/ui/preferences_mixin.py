@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Preferences, model selection, and token statistics helpers for AITab."""
 
-from houdini_agent.qt_compat import QtWidgets, QtGui, QSettings
+from houdini_agent.qt_compat import QtWidgets, QtGui, QtCore, QSettings
+from houdini_agent.utils.reasoning_effort import levels, preference_key
 from houdini_agent.core.agent_request_assembly import (
     has_prior_completed_turn,
     prepare_history_for_request,
@@ -127,28 +128,85 @@ class PreferencesMixin:
         model = self.model_combo.currentText()
         settings.setValue("last_provider", provider)
         settings.setValue("last_model", model)
-        settings.setValue("use_think", self.think_check.isChecked())
         settings.setValue("use_web", self.web_check.isChecked())
         settings.setValue("last_mode_index", self.mode_combo.currentIndex())
         settings.setValue("last_read_mode_index", self.read_combo.currentIndex())
 
-    def _set_of3d_reasoning_effort(self, level: str):
-        self.client.of3d_reasoning_effort = level
-        QSettings("HoudiniAI", "Assistant").setValue("of3d_reasoning_effort", level)
+    def _save_thinking_preference(self, checked):
+        model = self.model_combo.currentText()
+        if model:
+            key = preference_key(self._current_provider(), model)
+            QSettings("HoudiniAI", "Assistant").setValue(key + "/think", bool(checked))
+
+    def _save_effort(self, index):
+        if index < 0:
+            return
+        provider, model = self._current_provider(), self.model_combo.currentText()
+        value = self.effort_combo.currentData()
+        if value not in levels(provider, model):
+            return
+        QSettings("HoudiniAI", "Assistant").setValue(preference_key(provider, model) + "/level", value)
+        if provider != "of3d":
+            self.think_check.setChecked(value != "off")
+
+    def _refresh_effort(self, *_):
+        provider, model = self._current_provider(), self.model_combo.currentText()
+        options = levels(provider, model)
+        combo = self.effort_combo
+        settings = QSettings("HoudiniAI", "Assistant")
+        key = preference_key(provider, model)
+        legacy = settings.value("use_think", True, type=bool)
+        think = settings.value(key + "/think", legacy, type=bool)
+        fallback = "off" if not think and "off" in options else "auto"
+        if provider == "of3d":
+            fallback = settings.value("of3d_reasoning_effort", "auto")
+        selected = settings.value(key + "/level", fallback)
+        if selected not in options:
+            selected = "auto"
+        labels = {"default": tr("header.effort.default"), "off": tr("header.effort.off"),
+                  "xhigh": "XHigh"}
+        tips = {"default": tr("header.menu.server_default"), "off": tr("header.effort.off_tip"),
+                "auto": tr("header.effort.auto")}
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.setAccessibleName(tr("header.menu.reasoning_effort"))
+            combo.setToolTip(tr("header.effort.tip"))
+            for i, value in enumerate(options):
+                combo.addItem(labels.get(value, value.capitalize()), value)
+                if value in tips:
+                    combo.setItemData(i, tips[value], QtCore.Qt.ToolTipRole)
+            combo.setCurrentIndex(combo.findData(selected))
+            combo.setVisible(bool(options))
+        finally:
+            combo.blockSignals(blocked)
+        blocked = self.think_check.blockSignals(True)
+        try:
+            self.think_check.setChecked(think if not options or provider == "of3d" else selected != "off")
+        finally:
+            self.think_check.blockSignals(blocked)
+        self.think_check.setToolTip(tr("header.menu.reasoning_summary" if provider == "of3d" and options
+                                       else "header.think.tooltip"))
+        self._display_run_effort(getattr(self, "_active_effort", None))
+
+    def _display_run_effort(self, active):
+        self._active_effort = active
+        combo = self.effort_combo
+        index = combo.findData("auto")
+        if index >= 0:
+            label = "Auto"
+            if active and active[:2] == (self._current_provider(), self.model_combo.currentText()):
+                label += " · " + ("XHigh" if active[2] == "xhigh" else active[2].capitalize())
+            combo.setItemText(index, label)
+        combo.setEnabled(not self._is_running)
+        self.think_check.setEnabled(not self._is_running)
 
     def _load_model_preference(self, restore_provider: bool = False):
         """加载模型选择偏好"""
         settings = QSettings("HoudiniAI", "Assistant")
         last_provider = settings.value("last_provider", "")
         last_model = settings.value("last_model", "")
-        level = settings.value("of3d_reasoning_effort", "medium")
-        self.client.of3d_reasoning_effort = level if level in ('default', 'low', 'medium', 'high') else 'medium'
-
-        use_think = settings.value("use_think", True)
         use_web = settings.value("use_web", True, type=bool)
-        if isinstance(use_think, str):
-            use_think = use_think.lower() == 'true'
-        self.think_check.setChecked(bool(use_think))
         self.web_check.setChecked(use_web)
 
         mode_index = settings.value("last_mode_index", 1)
@@ -174,6 +232,7 @@ class PreferencesMixin:
         self._on_auto_read_changed(read_index)
 
         if not last_provider:
+            self._refresh_effort()
             return
 
         if restore_provider and last_provider != self._current_provider():
@@ -193,6 +252,7 @@ class PreferencesMixin:
                 index = self.model_combo.findText(last_model)
                 if index >= 0:
                     self.model_combo.setCurrentIndex(index)
+        self._refresh_effort()
 
     def _get_current_context_limit(self) -> int:
         """获取当前模型的上下文限制"""

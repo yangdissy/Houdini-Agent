@@ -96,16 +96,23 @@ def semantic_eligibility(entry) -> Tuple[bool, str]:
         return False, "semantic_confidence"
     if not entry.rule:
         return False, "semantic_rule_empty"
-    if find_memory_threat(entry.rule):
-        return False, "semantic_security"
-    if _PROJECT_CONTEXT_PATTERN.search(entry.rule):
-        return False, "semantic_project_context"
-    if _USER_CONTEXT_PATTERN.search(entry.rule):
-        return False, "semantic_user_context"
-    if _AGENT_INTERNAL_PATTERN.search(entry.rule):
-        return False, "semantic_agent_internal"
-    if _TRUNCATED_RULE_PATTERN.search(entry.rule):
-        return False, "semantic_truncated"
+    return shared_text_eligibility(entry.rule, "semantic")
+
+
+def shared_text_eligibility(text: str, kind: str) -> Tuple[bool, str]:
+    """One rule for export, rebuild and retrieval of previously published text."""
+    if find_memory_threat(text):
+        return False, kind + "_security"
+    if _PROJECT_CONTEXT_PATTERN.search(text) or re.search(
+            r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:obj|stage|mat|out|shop|ch|img|tasks|top|cop)/"
+            r"|\$(?:HIP|JOB)(?:NAME)?\b|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b)", text, re.I):
+        return False, kind + "_project_context"
+    if _USER_CONTEXT_PATTERN.search(text):
+        return False, kind + "_user_context"
+    if _AGENT_INTERNAL_PATTERN.search(text):
+        return False, kind + "_agent_internal"
+    if _TRUNCATED_RULE_PATTERN.search(text):
+        return False, kind + "_truncated"
     return True, "eligible"
 
 
@@ -116,9 +123,7 @@ def procedural_eligibility(entry) -> Tuple[bool, str]:
         return False, "procedural_success_rate"
     if not entry.strategy_name:
         return False, "procedural_name_empty"
-    if find_memory_threat(entry.strategy_name + "\n" + entry.description):
-        return False, "procedural_security"
-    return True, "eligible"
+    return shared_text_eligibility(entry.strategy_name + "\n" + entry.description, "procedural")
 
 
 def build_export_document(username: str, exported_at: float, semantic: List[dict], procedural: List[dict]) -> dict:

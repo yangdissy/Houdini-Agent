@@ -43,9 +43,9 @@ class ModelFeaturesTest(unittest.TestCase):
             'supports_vision': True,
         })
 
-    def test_kimi_k31_pro_supports_image_input_and_prompt_caching(self):
+    def test_kimi_k3_models_support_image_input_and_prompt_caching(self):
         features = _model_features()
-        for model in ('k3.1-pro', 'k3.1-pro-highspeed'):
+        for model in ('k3.2-flash', 'k3.1-pro', 'k3.1-pro-highspeed'):
             with self.subTest(model=model):
                 self.assertEqual(features[model], {
                     'supports_prompt_caching': True,

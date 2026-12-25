@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from .plan_runtime import PlanQualityGate, PlanRuntime
+from ..core.task_evidence import CHECK_SCHEMA, describe_checks, validate_checks
 
 
 def validate_plan_questions(questions: Any) -> None:
@@ -198,6 +199,8 @@ class PlanManager:
             "status": "draft",  # draft → confirmed → executing → completed
             "steps": steps,
             "architecture": plan_data.get("architecture", {}),
+            "acceptance_checks": validate_checks(plan_data.get("acceptance_checks", [])),
+            "task_acceptance": {"status": "unverified"},
         }
 
         if selection_binding is not None:
@@ -290,6 +293,21 @@ class PlanManager:
         self._save(session_id, plan)
         return plan
 
+    def record_acceptance(self, session_id, confirmed, evidence):
+        """Keep step completion separate from the outcome of the final measurements."""
+        plan = self.load_plan(session_id)
+        if (not plan or not confirmed.get('plan_id') or plan.get('plan_id') != confirmed['plan_id']
+                or confirmed.get('status') not in ('confirmed', 'executing')
+                or plan.get('session_id') != session_id or confirmed.get('session_id') != session_id
+                or plan.get('acceptance_checks', []) != evidence.checks
+                or confirmed.get('acceptance_checks', []) != evidence.checks):
+            raise StalePlanTarget()
+        report = evidence.report(complete=plan.get('status') == 'completed')
+        if plan.get('status') == 'completed':
+            plan['task_acceptance'] = report
+            self._save(session_id, plan)
+        return report
+
     def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None) -> Optional[dict]:
         """将 plan 状态设为 confirmed"""
         plan = self.load_plan(session_id)
@@ -353,6 +371,12 @@ class PlanManager:
 
         lines = [f"[Active Plan: {plan.get('title', 'Untitled')}]"]
         lines.append(f"Progress: {done_count}/{total} done")
+        if plan.get('acceptance_checks'):
+            lines.append("Final checks after the last write. Use get_geometry_summary or get_parameter_schema. "
+                         "Do not change frames or replay edits to force a pass.\n" +
+                         describe_checks(plan['acceptance_checks']))
+        if plan.get('status') == 'completed':
+            lines.append("Historical technical checks only: " + plan.get('task_acceptance', {}).get('status', 'unverified'))
         unverified = [step["id"] for step in steps if step.get("status") == "done"
                       and step.get("verification", {}).get("acceptance", "unverified") == "unverified"]
         if unverified:
@@ -478,6 +502,7 @@ PLAN_TOOL_CREATE = {
                     "type": "string",
                     "description": "Brief overview of the plan approach",
                 },
+                "acceptance_checks": CHECK_SCHEMA,
                 "complexity": {
                     "type": "string",
                     "enum": ["low", "medium", "high"],

@@ -317,18 +317,8 @@ class SessionManagerMixin:
         
         # ★ 关闭 tab 后同步删除对应的磁盘 session 文件
         self._update_run_buttons()
-        try:
-            session_file = self._cache_dir / f"session_{session_id}.json"
-            if session_file.exists():
-                session_file.unlink()
-        except Exception:
-            pass
-        
         self._sync_tabs_backup()
-        try:
-            self._update_manifest()
-        except Exception:
-            pass
+        self._update_manifest(removed=(session_id,))
         self._update_context_stats()
     
     def _save_current_session_state(self):

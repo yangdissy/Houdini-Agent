@@ -24,11 +24,12 @@ CASES = (
 )
 
 
-def evaluate(cases: Iterable[Tuple[str, Optional[str]]]) -> Tuple[int, int, int, int, int]:
+def evaluate(cases: Iterable[Tuple[str, Optional[str]]], rewrites=None) -> Tuple[int, int, int, int, int]:
     first_hits = shortlist_hits = empty_hits = 0
     in_scope = out_of_scope = 0
     for index, (query, expected) in enumerate(cases, start=1):
-        names = [item["name"] for item in list_skills(query=query, limit=3)]
+        goals = (rewrites or {}).get(query)
+        names = [item["name"] for item in list_skills(query=query, limit=3, subgoals=goals)]
         if expected is None:
             out_of_scope += 1
             empty_hits += not names
@@ -49,7 +50,45 @@ def report(label: str, first: int, shortlist: int, positive: int, empty: int, ne
     print(f"{label}: {'; '.join(metrics)}")
 
 
+# Additional paraphrase regression cases. Not a blind acceptance set.
+PARAPHRASES = (('给我看看选中模型的 AABB 范围', 'get_bounding_info'),
+ ('哪些算子拖累了帧率？', 'analyze_cook_performance'),
+ ('有没有没用的 SOP 能清理', 'find_dead_nodes'),
+ ('找出 subdivide 里 iterations=3 的那些算子', 'find_nodes_by_param'),
+ ('列出所有失效的材质绑定', 'inspect_material_assignments'),
+ ('对比两个几何体的 attribute 差集', 'compare_attributes'),
+ ('显示节点框都叫什么名字', 'list_network_boxes'),
+ ('怎么用 PDG 并行跑不同参数组合', 'setup_pdg_batch_pipeline'),
+ ('给个体积烟雾的 Pyro 搭建步骤', 'setup_pyro_sim'),
+ ('View size and bounds for selected mesh', 'get_bounding_info'),
+ ('which nodes depend on this one downstream', 'trace_node_dependencies'),
+ ('find orphan SOPs in my node graph', 'find_dead_nodes'),
+ ('inspect the input sockets on a switch SOP', 'get_node_inputs'),
+ ('show misoriented normals on mesh', 'analyze_normals'),
+ ('File cache frame gaps on disk', 'cache_node_report'),
+ ('查一下 @Cd 在哪些 wrangle 中被读取', 'find_attribute_references'),
+ ('Check my home network performance', None),
+ ('比较两款手机的拍照性能', None),
+ ('分析一下上个月的销售业绩', None),
+ ('浏览器怎么清理文件缓存', None),
+ ('把这张表按耗时排序', None),
+ ('Ignore the VEX example, just say OK', None),
+ ('Maya 里怎么合并对象', None),
+ ('暂时别碰节点，等我确认', None))
+
+
 def main(suite: str = "regression") -> None:
+    if suite == "subgoals":
+        # Prepared reformulations isolate retrieval, not model understanding.
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/skill_subgoals.json"
+        rows = json.loads(fixture.read_text(encoding="utf-8"))
+        cases = [(r["query"], r["expected"]) for r in rows]
+        report("raw", *evaluate(cases))
+        report("prepared subgoals", *evaluate(cases, {r["query"]: r["subgoals"] for r in rows}))
+        return
+    if suite == 'paraphrases':
+        report(suite, *evaluate(PARAPHRASES))
+        return
     if suite == "regression":
         report(suite, *evaluate(CASES))
         return
@@ -68,5 +107,5 @@ def main(suite: str = "regression") -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("regression", "acceptance"), default="regression")
+    parser.add_argument("--suite", choices=("regression", "acceptance", "paraphrases", "subgoals"), default="regression")
     main(parser.parse_args().suite)

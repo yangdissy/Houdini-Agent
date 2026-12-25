@@ -96,6 +96,13 @@ class SendOrchestratorMixin:
         }
         if agent_params_overrides:
             agent_params.update(agent_params_overrides)
+        # Only an explicit choice in this panel can authorize an unattended run.
+        # Never accept an approval setting from a plan, retry, tool or restored history.
+        yolo = (getattr(self, '_yolo_mode', False) is True
+                and bool(agent_params['use_agent'] or agent_params['plan_mode']))
+        if getattr(self, '_harness_state', None) is not None:
+            self._harness_state.yolo_mode = yolo
+        agent_params['confirm_mode'] = bool(getattr(self, '_confirm_mode', False))
         # A plan handoff or retry cannot override the current user's privacy setting.
         agent_params['auto_visual_review'] = is_auto_visual_review_enabled(getattr(self, '_user_paths', None))
         if agent_params['plan_mode'] and not agent_params.get('execution_context'):
@@ -105,6 +112,18 @@ class SendOrchestratorMixin:
         )
         self._current_user_message = current_user_message
         agent_params['user_message'] = current_user_message
+        # Freeze the resolved value before entering the worker. Never read Qt from the loop.
+        if hasattr(self, 'effort_combo'):
+            from ..utils.reasoning_effort import resolve, has_user_image
+            choice = self.effort_combo.currentData()
+            effort = resolve(
+                agent_params['provider'], agent_params['model'], choice, current_user_message,
+                images=has_user_image(self._conversation_history),
+                plan=bool(agent_params['plan_mode'] or agent_params.get('execution_context')),
+            )
+            agent_params['reasoning_effort'] = effort
+            if effort and choice == 'auto':
+                self._display_run_effort((agent_params['provider'], agent_params['model'], effort))
         from .run_recovery import RunProgress
         self._run_progress = RunProgress(
             not (agent_params['use_agent'] or agent_params['plan_mode'] or agent_params.get('execution_context')),
@@ -136,6 +155,9 @@ class SendOrchestratorMixin:
             self._on_set_key()
             return
 
+        if getattr(self, "_fx_video_pending", False):
+            self._show_toast("参考视频正在抽帧，请完成后再发送")
+            return
         has_images = bool(self._pending_images) and not text_only
         if has_images and not self._current_model_supports_vision():
             self._refresh_image_warning()
@@ -314,6 +336,7 @@ class SendOrchestratorMixin:
         execution_context = agent_params.get('execution_context') or {}
         confirmed_plan_execution = execution_context.get('type') == 'confirmed_plan'
         confirm_mode = agent_params.get('confirm_mode', True)
+        yolo = getattr(self._harness_state, 'yolo_mode', False) is True
         session = self._run_session
         session_id = session.session_id
         history = session.conversation_history
@@ -329,7 +352,7 @@ class SendOrchestratorMixin:
         payload = None
         try:
             if self._append_session_diagnostics_records([{
-                'event_type': 'run_start', 'run_id': run.run_id,
+                'event_type': 'run_start', 'run_id': run.run_id, 'yolo_mode': yolo,
             }], session_id=session_id) is False:
                 run.audit_state['degraded'] = True
             # ========================================
@@ -359,12 +382,14 @@ class SendOrchestratorMixin:
             
             # ★ Plan 规划保持独立模式；确认后由 Agent 携带 Plan 执行上下文。
             if confirmed_plan_execution:
-                sys_prompt = sys_prompt + tr('ai.plan_mode_execution_prompt')
+                sys_prompt += tr('ai.yolo_execution_prompt' if yolo else 'ai.plan_mode_execution_prompt')
             elif plan_mode:
-                sys_prompt = sys_prompt + tr('ai.plan_mode_planning_prompt')
+                sys_prompt += tr('ai.yolo_planning_prompt' if yolo else 'ai.plan_mode_planning_prompt')
             
             # ★ Agent 模式：追加复杂任务建议切换 Plan 的提示
-            if use_agent and not plan_mode and not confirmed_plan_execution:
+            if yolo:
+                sys_prompt += tr('ai.yolo_prompt')
+            elif use_agent and not plan_mode and not confirmed_plan_execution:
                 sys_prompt = sys_prompt + tr('ai.agent_suggest_plan_prompt')
                 # ★ 直接执行模式：抑制模型主动逐步征询确认，一次性完成整条流程
                 if not confirm_mode:
@@ -446,6 +471,12 @@ class SendOrchestratorMixin:
             
             # 3. 自动 RAG 注入（从用户最新消息中提取关键词，检索相关文档）
             self._current_user_message = user_last_msg
+            from ..utils.fx_direction import guidance
+            fx_guide = guidance(user_last_msg)
+            if fx_guide and execution_mode in ("agent", "plan_planning", "plan_executing"):
+                dynamic_sections.append(DynamicContextSection(
+                    "fx_direction", [{"role": "system", "content": fx_guide}], 3
+                ))
             if user_last_msg:
                 rag_context = self._auto_rag_retrieve(
                     user_last_msg,
@@ -512,9 +543,10 @@ class SendOrchestratorMixin:
                     self._harness_state.audit_state['degraded'] = True
 
             self._tool_exposure = ToolExposureState(
-                get_tool_registry(), tools, mode=execution_mode, use_web=use_web,
+                get_tool_registry(), tools, mode=execution_mode, use_web=use_web, yolo_mode=yolo,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
                 record_event=record_exposure, capture_permission=capture_permission,
+                hom_route=get_tool_registry().hom_route(user_last_msg or ""),
             )
             tools = self._tool_exposure.snapshot()
             is_reasoning_model = AIClient.is_reasoning_model(model)
@@ -569,7 +601,11 @@ class SendOrchestratorMixin:
             
             # ★ 通用回调：每轮 API 迭代开始时显示 "Generating..." 状态
             # 第1轮也显示，填补 Send → 首字之间的空白
+            attempt = getattr(self, '_stream_attempt', None)
+
             def _on_iter(i: int) -> None:
+                if attempt:
+                    attempt(False)
                 self._showGenerating.emit()
                 if self._harness_state:
                     self._harness_state.iteration = i
@@ -585,6 +621,20 @@ class SendOrchestratorMixin:
                     self._addStatus.emit(f"🗜️ 上下文已自动压缩: ~{b_tok} → ~{a_tok} tokens")
 
             progress = getattr(self, '_run_progress', None)
+            from .task_evidence import TaskEvidence
+            confirmed = execution_context.get('plan_data') or {}
+            evidence = TaskEvidence(confirmed.get('acceptance_checks', []) if confirmed_plan_execution else [])
+            if progress is not None:
+                progress.evidence = evidence
+
+            def live_context():
+                # Snapshot at compaction, not at the beginning of the turn.
+                current = _state_context
+                if confirmed_plan_execution:
+                    live = self._get_plan_manager().get_plan_for_context(session_id)
+                    if live:
+                        current = '\n'.join((live, context_reminder or ''))
+                return current + '\n' + evidence.compaction_state()
 
             def on_tool_call(name, arguments):
                 if progress is not None:
@@ -610,15 +660,16 @@ class SendOrchestratorMixin:
                 result = execute_agent_request(
                     self.client, request, mode=execution_mode, model=model, provider=provider,
                     enable_thinking=use_think, supports_vision=supports_vision, context_limit=context_limit,
-                    auto_visual_review=auto_visual_review, user_message=user_last_msg,
+                    reasoning_effort=agent_params.get('reasoning_effort'),
+                    auto_visual_review=auto_visual_review, user_message=user_last_msg, evidence=evidence,
                     tool_exposure=self._tool_exposure, plan_resume=plan_resume,
                     run_limits=self._agent_run_limits() if execution_mode in ('agent', 'plan_executing') else {},
-                    initial_actual_tokens=_initial_actual_tokens, state_context=_state_context,
+                    initial_actual_tokens=_initial_actual_tokens, state_context=live_context,
                     events=ExecutionEvents(
                         generating=lambda: self._showGenerating.emit(), content=lambda text: self._on_content_with_limit(text),
                         thinking=lambda text: self._on_thinking_chunk(text), tool_call=on_tool_call,
                         tool_result=on_tool_result, delta=lambda name, delta, acc: self._toolArgsDelta.emit(session_id, name, delta, acc),
-                        iteration=_on_iter, compacted=_on_compacted,
+                        iteration=_on_iter, compacted=_on_compacted, attempt=attempt,
                     ),
                 )
             
@@ -627,6 +678,9 @@ class SendOrchestratorMixin:
                 return
             
             if result.get('ok'):
+                if confirmed_plan_execution or (execution_mode == 'agent' and (evidence.writes or evidence.uncertain)):
+                    # Finalize on the owner thread only after restoring the update mode.
+                    result['_pending_acceptance'] = (evidence, confirmed if confirmed_plan_execution else None)
                 run_outcome = 'completed'
                 payload = result
             else:

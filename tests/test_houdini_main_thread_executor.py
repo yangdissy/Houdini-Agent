@@ -115,6 +115,18 @@ class _HouStub:
 
 
 class HoudiniMainThreadExecutorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Standalone runs need the same tool semantics as the panel startup.
+        from unittest.mock import patch
+        from houdini_agent.utils.ai_client import HOUDINI_TOOLS
+        from houdini_agent.utils.tool_registry import ToolRegistry
+        registry = ToolRegistry()
+        registry.register_core_tools(HOUDINI_TOOLS)
+        scoped = patch('houdini_agent.utils.tool_registry.get_tool_registry', return_value=registry)
+        scoped.start()
+        cls.addClassCleanup(scoped.stop)
+
     def test_success_result_includes_completed_operation_receipt(self):
         result_queue = queue.Queue()
         events = []

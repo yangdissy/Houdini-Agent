@@ -3,7 +3,7 @@
 团队记忆共享开关
 
 每个用户可随时关闭"自动把长期记忆里的技术类经验同步给团队共享库"这个行为。
-默认开启；首次初始化记忆系统时会告知一次。
+新用户默认开启；首次初始化记忆系统时会告知一次。
 
 设置持久化在用户自己的 memory 目录下
 （cache/users/<username>/memory/team_export_settings.json），
@@ -38,15 +38,15 @@ def _settings_path(username: str) -> Path:
 def load_team_export_settings(username: str) -> Dict:
     """读取共享设置；文件缺省使用默认值，存在但无效时关闭共享。"""
     path = _settings_path(username)
-    if not path.exists():
-        return dict(_DEFAULT_SETTINGS)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
             return {"enabled": False, "notice_shown": False}
         merged = dict(_DEFAULT_SETTINGS)
         merged.update(data)
         return merged
+    except FileNotFoundError:
+        return dict(_DEFAULT_SETTINGS)
     except Exception:
         return {"enabled": False, "notice_shown": False}
 
@@ -82,8 +82,8 @@ def _save_team_export_settings(username: str, settings: Dict) -> None:
 
 
 def is_team_export_enabled(username: str) -> bool:
-    """是否允许把当前用户的技术类长期记忆导出给团队共享库（默认 True）。"""
-    return bool(load_team_export_settings(username).get("enabled", True))
+    """是否允许把当前用户的技术类长期记忆导出给团队共享库（新用户默认 True）。"""
+    return load_team_export_settings(username).get("enabled") is True
 
 
 def set_team_export_enabled(username: str, enabled: bool) -> None:

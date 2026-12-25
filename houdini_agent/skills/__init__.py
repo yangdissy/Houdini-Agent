@@ -420,7 +420,7 @@ def _skill_access_error(skill_name: str) -> Optional[Dict[str, str]]:
 
 
 def list_skills(category: Optional[str] = None, query: Optional[str] = None,
-                limit: int = 5) -> List[Dict[str, Any]]:
+                limit: int = 5, subgoals=None) -> List[Dict[str, Any]]:
     """返回所有已注册 skill 的元数据
 
     Args:
@@ -448,6 +448,28 @@ def list_skills(category: Optional[str] = None, query: Optional[str] = None,
     if not query or not query.strip() or not result:
         return sorted(result, key=lambda info: (info.get("category", "other"), info.get("name", "")))
 
+    from ._intent import skip_discovery
+    if skip_discovery(query):
+        return []
+    if subgoals is not None and (not isinstance(subgoals, list) or len(subgoals) > 2 or any(
+            not isinstance(goal, str) or not goal.strip() or len(goal) > 160 for goal in subgoals)):
+        raise ValueError("Expected up to two short subgoals")
+    # Interleave rankings from one permission-filtered snapshot.
+    count = max(1, int(limit))
+    queries = list(dict.fromkeys([query] + (subgoals or [])))
+    rankings = [_rank_skills(result, q, count) for q in queries if not skip_discovery(q)]
+    selected = {}
+    for rank in range(max(map(len, rankings))):
+        for ranking in rankings:
+            if rank < len(ranking):
+                item = ranking[rank]
+                selected.setdefault(item["name"], item)
+                if len(selected) == count:
+                    return list(selected.values())
+    return list(selected.values())
+
+
+def _rank_skills(result, query, limit):
     texts = []
     for info in result:
         parameters = info.get("parameters", {})
@@ -465,20 +487,27 @@ def list_skills(category: Optional[str] = None, query: Optional[str] = None,
         embedder = _get_search_embedder()
         lexical_scores = None
         if not embedder.is_semantic:
+            from ._intent import intent_weights
+            custom = {info['name']: str(info.get('description', '')) for info in result
+                      if _registry_sources.get(info['name'], {}).get('source', '').startswith('user')}
+            weights = intent_weights(query, (info['name'] for info in result), custom)
+            if weights is None:
+                return []
             pattern = embedder.lexical_query_pattern(query)
             identifiers = set(re.findall(r"[a-z0-9][a-z0-9_-]*", query.lower()))
             candidates = []
             frequency = Counter()
             for text, info in zip(texts, result):
                 terms = set(pattern.findall(text.lower()))
-                if terms:
+                if info['name'] in weights or (not weights and terms):
                     exact = terms & identifiers
                     frequency.update(exact)
                     candidates.append((text, info, exact))
             if not candidates:
                 return []
-            lexical_scores = [max((1 / frequency[term] for term in exact), default=0.0)
-                              for _, _, exact in candidates]
+            lexical_scores = [weights.get(info['name'], 0) + max(
+                (1 / frequency[term] for term in exact), default=0.0)
+                for _, info, exact in candidates]
             texts = [text for text, _, _ in candidates]
             result = [info for _, info, _ in candidates]
         query_vector = embedder.encode(query)

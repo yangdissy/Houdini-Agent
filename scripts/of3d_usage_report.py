@@ -58,6 +58,7 @@ def figures(counter):
 
 def summarize(root, config, until):
     groups = {name: defaultdict(Counter) for name in ('daily', 'users', 'user_days', 'models', 'modes', 'tasks')}
+    groups['diagnostics'] = defaultdict(Counter)
     all_calls = Counter()
     seen = set()
     bad = 0
@@ -83,6 +84,19 @@ def summarize(root, config, until):
                     continue
                 seen.add(row['id'])
                 totals(all_calls, row)
+                # Legacy records have no transport, phase or HTTP status. Never infer one.
+                status = row['status']
+                if status not in {'completed', 'failed', 'incomplete', 'interrupted', 'stopped', 'http_error',
+                                  'timeout', 'connection_error', 'invalid_response', 'stream_eof'}:
+                    status = 'other'
+                code = row.get('http_status')
+                code = str(code) if type(code) is int and 100 <= code <= 599 else '未知'
+                transport = row.get('transport')
+                stage = row.get('stage')
+                key = (transport if transport in ('stream', 'nonstream') else '未知',
+                       stage if stage in ('connect', 'http', 'events', 'json', 'response') else '未知',
+                       code, status)
+                totals(groups['diagnostics'][key], row)
                 for group, key in (('daily', day), ('users', account), ('user_days', (day, account)),
                                    ('models', model), ('modes', mode)):
                     totals(groups[group][key], row)
@@ -119,6 +133,16 @@ def report(root, config, now, days, output=None):
     ]
     for day, counts in sorted(groups['daily'].items()):
         lines.append(f"| {day} | {counts['requests']} | {counts['missing']} | {counts['total_tokens']:,} |")
+    lines += ['', '## 请求诊断', '',
+              '| 方式 | 阶段 | HTTP | 状态 | 尝试 | 其中重试 | 用量缺失 |',
+              '|---|---|---|---|---:|---:|---:|']
+    for (transport, stage, code, status), counts in sorted(groups['diagnostics'].items()):
+        lines.append(f"| {transport} | {stage} | {code} | {status} | {counts['requests']} | "
+                     f"{counts['retries']} | {counts['missing']} |")
+    if stats['requests'] and stats['requests'] == stats['missing']:
+        lines += ['', '**所有尝试均缺少用量，无法估算实际消耗或制定额度。**']
+    lines += ['', '旧记录没有保存的字段显示为未知。请求数含重试，不能视为任务数。',
+              '遇到 401 或 403 时检查凭据和权限，429 检查限流或额度，5xx 结合网关日志排查。']
     lines += ['', '## 统计口径', '',
               '没有收到用量的请求不计为零，已知总量可能偏低。缓存和推理不重复累加。未计入其他客户端和连接探测。',
               '日分布排除首尾不完整日期、未归属和缺失用量的账号日。任务分布只含观察窗口内有任务编号且无缺失用量的调用，边界任务可能不完整。',
@@ -129,7 +153,7 @@ def report(root, config, now, days, output=None):
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
         for group, table in groups.items():
-            if group == 'tasks':
+            if group in ('tasks', 'diagnostics'):
                 continue
             labels = {'daily': ['日期'], 'users': ['账号代号'], 'models': ['模型'],
                       'modes': ['模式'], 'user_days': ['日期', '账号代号']}[group]

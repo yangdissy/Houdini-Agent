@@ -50,7 +50,10 @@ class AgentRequestAssemblyTest(unittest.TestCase):
                 result = execute_agent_request(client, request, mode=mode, model='m', provider='p',
                     enable_thinking=True, supports_vision=False, context_limit=4096, events=events,
                     tool_exposure=sink.exposure, run_limits={'max_iterations': 37, 'max_tool_calls': 17},
-                    plan_resume=sink.resume, initial_actual_tokens=100, state_context='keep')
+                    plan_resume=sink.resume, initial_actual_tokens=100, state_context='keep',
+                    reasoning_effort='high')
+                target = client.chat_stream if expected_limit is None else client.agent_loop_auto
+                self.assertEqual(target.call_args.kwargs['reasoning_effort'], 'high')
                 if expected_limit is None:
                     self.assertEqual(result['content'], 'answer')
                     self.assertEqual(result['usage'], {'total_tokens': 9})
@@ -67,7 +70,7 @@ class AgentRequestAssemblyTest(unittest.TestCase):
                 self.assertEqual(args.get('max_tool_calls'), 17 if expected_limit == 37 else None)
                 self.assertEqual('on_tool_args_delta' in args, mode != 'ask')
                 self.assertIs(args.get('on_plan_incomplete'), sink.resume if mode == 'plan_executing' else None)
-                if mode == 'agent' and native:
+                if mode == 'agent':
                     self.assertTrue(args['on_incomplete']())
                     self.assertIsNone(args['on_incomplete']())
                 else:

@@ -121,6 +121,7 @@ class HeaderMixin:
             'qwen/qwen3-235b-a22b': 131072,
             'mistralai/mistral-large-2512': 262144,
             # Kimi Coding
+            'k3.2-flash': 1048576,
             'k3.1-pro': 1048576,
             'k3.1-pro-highspeed': 1048576,
             'k3': 1048576,
@@ -184,6 +185,7 @@ class HeaderMixin:
             'qwen/qwen3-235b-a22b':               {'supports_prompt_caching': True, 'supports_vision': False},
             'mistralai/mistral-large-2512':       {'supports_prompt_caching': True, 'supports_vision': True},
             # Kimi Coding
+            'k3.2-flash':                          {'supports_prompt_caching': True, 'supports_vision': True},
             'k3.1-pro':                            {'supports_prompt_caching': True, 'supports_vision': True},
             'k3.1-pro-highspeed':                  {'supports_prompt_caching': True, 'supports_vision': True},
             'k3':                                  {'supports_prompt_caching': True, 'supports_vision': False},
@@ -209,6 +211,13 @@ class HeaderMixin:
         self.model_combo.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
         self.model_combo.setEditable(False)  # 默认不可编辑，Custom 时切换为可编辑
         row.addWidget(self.model_combo)
+
+        self.effort_combo = QtWidgets.QComboBox()
+        self.effort_combo.setObjectName("effortCombo")
+        self.effort_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.effort_combo.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+        self.effort_combo.currentIndexChanged.connect(self._save_effort)
+        row.addWidget(self.effort_combo)
 
         self.btn_refresh_models = QtWidgets.QPushButton("↻")
         self.btn_refresh_models.setObjectName("btnRefreshModels")
@@ -295,28 +304,21 @@ class HeaderMixin:
         self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
         self.lang_combo.setVisible(False)
         
+        self.model_combo.currentTextChanged.connect(self._refresh_effort)
+        self.think_check.toggled.connect(self._save_thinking_preference)
         return header
 
     def _show_overflow_menu(self):
         """显示溢出菜单：低频功能集中在此"""
         menu = QtWidgets.QMenu(self)
         
-        # OF3D 内置 key，不暴露 API Key 入口
+        # OF3D 部署配置，不暴露 API Key 入口
         if self._current_provider() != 'of3d':
             menu.addAction(tr('header.menu.api_key'), self.btn_key.click)
         if self._current_provider() == 'of3d' and self.model_combo.currentText().startswith('gpt-'):
-            effort_menu = menu.addMenu(tr('header.menu.reasoning_effort'))
-            effort_menu.setEnabled(not self._is_running)
-            for level in ('default', 'low', 'medium', 'high'):
-                label = tr('header.menu.server_default') if level == 'default' else level.capitalize()
-                action = effort_menu.addAction(label)
-                action.setCheckable(True)
-                action.setChecked(self.client.of3d_reasoning_effort == level)
-                action.triggered.connect(lambda checked=False, value=level: self._set_of3d_reasoning_effort(value))
-            effort_menu.addSeparator()
             self.think_check.setText(tr('header.menu.reasoning_summary'))
-            effort_menu.addAction(self.think_check)
-        else:
+            menu.addAction(self.think_check)
+        elif not self.effort_combo.count():
             self.think_check.setText(tr('header.menu.enable_think'))
             menu.addAction(self.think_check)
         tools_menu = menu.addMenu(tr('header.menu.tools'))
@@ -378,7 +380,7 @@ class HeaderMixin:
         action.triggered.connect(save)
 
     def _add_team_memory_sharing_action(self, menu):
-        """常驻开关：是否把本用户的技术类长期记忆同步给团队共享库（默认开启，可随时关闭）。"""
+        """常驻开关：是否把本用户的技术类长期记忆同步给团队共享库（新用户默认开启，可随时切换）。"""
         uname = getattr(self, "_username", "")
         if not uname:
             return
@@ -388,7 +390,8 @@ class HeaderMixin:
         try:
             action.setChecked(is_team_export_enabled(uname))
         except Exception:
-            action.setChecked(True)
+            action.setChecked(False)
+            action.setEnabled(False)
         action.setToolTip(tr('header.menu.team_memory_sharing.tooltip'))
         action.triggered.connect(
             lambda checked=False, u=uname: self._toggle_team_memory_sharing(u)
@@ -503,6 +506,7 @@ class HeaderMixin:
     def _retranslate_header(self):
         """语言切换后更新 Header 区域所有翻译文本"""
         self.think_check.setToolTip(tr('header.think.tooltip'))
+        self._refresh_effort()
         self.btn_cache.setToolTip(tr('header.cache.tooltip'))
         self.btn_optimize.setToolTip(tr('header.optimize.tooltip'))
         self.btn_update.setToolTip(tr('header.update.tooltip'))
@@ -653,6 +657,9 @@ class HeaderMixin:
             if index >= 0:
                 self.model_combo.setCurrentIndex(index)
             self.model_combo.blockSignals(False)
+            if hasattr(self, 'effort_combo'):
+                self._refresh_effort()
+                self._save_model_preference()
         self._on_provider_changed_custom_visibility()
 
     def _open_custom_provider_dialog(self):

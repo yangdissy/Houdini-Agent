@@ -118,10 +118,11 @@ class CacheMixin:
             print(f"[Cache] 自动保存失败: {e}")
             return False
     
-    def _update_manifest(self):
+    def _update_manifest(self, removed=()):
         """更新 sessions_manifest.json 以反映当前所有标签的状态"""
         try:
             manifest_tabs = []
+            empty = list(removed)
             for i in range(self.session_tabs.count()):
                 sid = self.session_tabs.tabData(i)
                 if not sid:
@@ -130,12 +131,7 @@ class CacheMixin:
                 sdata = self._sessions.get(sid, {})
                 history = sdata.get('conversation_history', [])
                 if not history:
-                    try:
-                        session_file = self._cache_dir / f"session_{sid}.json"
-                        if session_file.exists():
-                            session_file.unlink()
-                    except Exception:
-                        pass
+                    empty.append(sid)
                     continue
 
                 # 检查该 session 是否有对话文件存在
@@ -147,12 +143,13 @@ class CacheMixin:
                     'tab_label': tab_label,
                     'file': f"session_{sid}.json",
                 })
-            self._write_manifest(manifest_tabs)
+            self._write_manifest(manifest_tabs, removed=empty)
         except Exception as e:
             print(f"[Cache] 更新 manifest 失败: {e}")
 
-    def _write_manifest(self, manifest_tabs: list, indent: int = 2):
-        write_manifest(self._cache_dir, manifest_tabs, getattr(self, '_session_id', ''), indent)
+    def _write_manifest(self, manifest_tabs: list, indent: int = 2, removed=()):
+        write_manifest(self._cache_dir, manifest_tabs, getattr(self, '_session_id', ''), indent,
+                       versions=self.__dict__.get('_workspace_versions'), removed=removed)
 
     def _manifest_active_session_id(self, manifest_tabs: list) -> str:
         """Return an active session that is actually present in the saved manifest."""
@@ -199,6 +196,7 @@ class CacheMixin:
             ]
             if not tabs_info and use_backup:
                 tabs_info = [(sid, "Chat") for sid in self._sessions]
+            from .run_recovery import RunProgress
             states = {}
             for sid, sdata in self._sessions.items():
                 state = SessionState.from_legacy_dict(sid, sdata)
@@ -207,11 +205,20 @@ class CacheMixin:
                     state.todo_data = todo.get_todos_data() if todo else []
                 except (RuntimeError, AttributeError):
                     pass
+                progress = (getattr(self, '_run_progress', None) if sid == agent_sid
+                            else sdata.get('recovery'))
+                if (isinstance(progress, RunProgress) and not sdata.get('dismissed_recovery')
+                        and (progress.calls or progress.results or progress.evidence.writes)):
+                    state.interruption = progress.checkpoint()
                 states[sid] = state
-            return save_workspace(
-                self._cache_dir, states, tabs_info, self._session_id,
-                replace=self._replace_file,
+            conflicts = []
+            saved = save_workspace(
+                self._cache_dir, states, tabs_info, self._session_id, replace=self._replace_file,
+                versions=self.__dict__.setdefault('_workspace_versions', {}), conflicts=conflicts,
             )
+            if conflicts and not quiet and not use_backup:
+                self._show_toast(tr('cache.conflict_saved', len(conflicts)))
+            return saved
         except Exception as e:
             if not quiet:
                 print(f"[Cache] 保存所有会话失败: {e}")
@@ -238,6 +245,7 @@ class CacheMixin:
             plan = load_restore_plan(
                 self._cache_dir,
                 orphan_scan=getattr(self, '_orphan_scan_on_restore', None),
+                versions=self.__dict__.setdefault('_workspace_versions', {}),
             )
             if plan.cleared:
                 self._write_manifest([])
@@ -378,6 +386,13 @@ class CacheMixin:
 
                     if sid == active_sid:
                         active_tab_index = tab_index
+
+                # Restoring a checkpoint never restores a selection binding or write authority.
+                if state.interruption:
+                    from .run_recovery import RunProgress
+                    progress = RunProgress.from_checkpoint(state.interruption)
+                    if progress is not None:
+                        self._sessions[sid]['recovery'] = progress
 
             # 切换到之前活跃的标签
             if self.session_tabs.count() > 0:

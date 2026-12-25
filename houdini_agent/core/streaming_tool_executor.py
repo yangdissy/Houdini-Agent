@@ -71,6 +71,7 @@ class StreamingToolExecutor:
     })
 
     _LEGACY_NETWORK_MUTATING_TOOLS = frozenset({
+        "set_node_parameter", "batch_set_parameters", "execute_python",
         "create_node",
         "create_nodes_batch",
         "create_named_null",
@@ -84,6 +85,8 @@ class StreamingToolExecutor:
     })
 
     _LEGACY_CACHE_INVALIDATE_TOOLS = frozenset({
+        "get_node_parameters", "get_parameter_schema", "inspect_node",
+        "get_node_connections", "find_nodes", "read_selection",
         "get_network_structure",
         "get_geometry_summary",
         "get_scene_snapshot",
@@ -302,11 +305,13 @@ class StreamingToolExecutor:
         flush_readonly_segment()
 
     def _invalidates_query_cache(self, tool_name: str, result: Optional[Dict[str, Any]]) -> bool:
-        if not result or tool_name not in self._runtime_execution_barrier_tools:
+        # A failed write may have created a node before its parameter/cook failed.
+        # Apply this rule both during the round and when repopulating the cache.
+        if result and (result.get("partial") or result.get("scene_consistency") == "unknown"):
+            return True
+        if tool_name not in self._runtime_execution_barrier_tools and tool_name not in self._runtime_network_mutating_tools:
             return False
-        return bool(result.get("success")) or (
-            tool_name == "execute_python" and result.get("execution_stage") in ("execution", "result")
-        )
+        return not result or (result.get("dry_run") is not True and result.get("execution_stage") != "not_started")
 
     def _invalidate_query_cache(self):
         keys_to_remove = [

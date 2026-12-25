@@ -20,6 +20,9 @@ class DiagnosticsMixin:
         if mode == 'ASK':
             hint = tr('guard.readonly')
             risk = 'readonly'
+        elif getattr(self, '_yolo_mode', False) is True:
+            hint = tr('confirm.yolo')
+            risk = 'high'
         elif self._confirm_mode:
             hint = tr('guard.confirm')
             risk = 'confirm'
@@ -42,6 +45,8 @@ class DiagnosticsMixin:
 
             if mode == 'ASK':
                 lines = [tr('guard.readonly.tooltip')]
+            elif getattr(self, '_yolo_mode', False) is True:
+                lines = [tr('confirm.yolo.tooltip')]
             elif self._confirm_mode:
                 lines = [tr('guard.confirm.tooltip')]
             else:
@@ -98,6 +103,7 @@ class DiagnosticsMixin:
                     'mode': mode,
                     'plan_phase': getattr(self, '_plan_phase', 'idle'),
                     'confirm_mode': bool(getattr(self, '_confirm_mode', False)),
+                    'yolo_mode': getattr(self, '_yolo_mode', False) is True,
                     'failure_count': int(getattr(self, '_policy_failure_count', 0) or 0),
                 }
             ])
@@ -247,7 +253,7 @@ class DiagnosticsMixin:
                     receipt = self._operation_receipt_from_row(json.loads(line))
                 except Exception:
                     continue
-                if receipt is None:
+                if receipt is None or receipt.get('session_id') != session_id:
                     continue
                 operation_id = receipt['operation_id']
                 records[operation_id] = receipt
@@ -271,6 +277,9 @@ class DiagnosticsMixin:
         session_audit_records = 0
         session_audit_last_recorded_at = None
         session_audit_stale = None
+        from collections import Counter, deque
+        fx_records = deque(maxlen=100)
+        fx_counts = Counter()
         external_job_records = []
         operation_records = {}
         operation_order = {}
@@ -290,6 +299,14 @@ class DiagnosticsMixin:
                             if not isinstance(row, dict):
                                 continue
                             last_recorded_at = row.get('recorded_at') or last_recorded_at
+                            if row.get("event_type") == "fx_review":
+                                action = row.get("action")
+                                if action in ("direction", "image", "geometry", "checkpoint", "redirect", "stage", "reference", "efficiency"):
+                                    fx_counts[action] += 1
+                                    fx_records.append({k: row[k] for k in (
+                                        "action", "run_id", "recorded_at", "index", "method", "solver",
+                                        "preserve", "particles", "shield", "excluded", "mode", "status",
+                                        "flags", "measured", "admitted", "stage", "elapsed", "calls", "tokens") if k in row})
                             receipt = self._operation_receipt_from_row(row)
                             if receipt is not None:
                                 operation_id = receipt['operation_id']
@@ -430,6 +447,7 @@ class DiagnosticsMixin:
                 'mode': mode,
                 'plan_phase': getattr(self, '_plan_phase', 'idle'),
                 'confirm_mode': bool(getattr(self, '_confirm_mode', False)),
+                'yolo_mode': getattr(self, '_yolo_mode', False) is True,
                 'auto_read_mode': getattr(self, '_auto_read_mode', ''),
                 'conversation_messages': len(getattr(self, '_conversation_history', []) or []),
                 'session_audit_jsonl': session_audit_jsonl,
@@ -450,6 +468,7 @@ class DiagnosticsMixin:
                     getattr(self, '_last_selected_tool_names', []) or []
                 ),
             },
+            'fx_review': {'event_counts': dict(fx_counts), 'events': list(fx_records)},
             'external_jobs': {
                 'module_available': external_jobs_available,
                 'runtime_configured': getattr(self, '_external_job_adapter', None) is not None,
@@ -495,6 +514,7 @@ class DiagnosticsMixin:
 
         response = self._add_ai_response()
         response.add_status("Diagnostics exported")
+        fx_counts = payload.get("fx_review", {}).get("event_counts", {})
         response.set_content(
             "诊断信息已导出。\n\n"
             f"Diagnostics: {path.resolve()}\n"
@@ -502,6 +522,8 @@ class DiagnosticsMixin:
             f"Policy 记录: {len(payload['policy']['timeline'])}\n"
             f"Harness trace: {len(payload['harness']['executor_trace'])}\n"
             f"Call records: {len(payload['calls'])}\n"
+            f"FX 制作复核记录 {sum(fx_counts.values())} 条，"
+            f"纠偏 {fx_counts.get('redirect', 0)} 次\n"
             f"External jobs: {len(payload['external_jobs']['events'])} events, "
             f"runtime configured={payload['external_jobs']['runtime_configured']}"
         )

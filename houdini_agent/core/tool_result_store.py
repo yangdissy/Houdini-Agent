@@ -19,8 +19,11 @@ class ToolResultStore:
     def archive_if_large(self, tool_name: str, result: dict) -> dict:
         # 截图是本轮视觉消息的附件，不是需要归档、分页或塞入工具正文的文本。
         attachment = {}
-        if tool_name in {'capture_network', 'capture_viewport', 'visual_review'} and result.get('_viewport_image'):
+        if tool_name in {'capture_network', 'capture_viewport', 'visual_review', 'visual_trial', 'preview_fx_motion', 'preview_fx_versions'} and result.get('_viewport_image'):
             attachment = {key: result[key] for key in ('_viewport_image', '_image_media_type', '_image_prompt') if key in result}
+        # Undo credentials belong to the local card, never to a pageable model result.
+        if '_undo_snapshot' in result:
+            attachment['_undo_snapshot'] = result['_undo_snapshot']
         record = {key: value for key, value in result.items() if key not in attachment} if attachment else result
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
         size = len(payload.encode("utf-8"))
@@ -54,8 +57,8 @@ class ToolResultStore:
             **({"operation_receipt": result["operation_receipt"]} if "operation_receipt" in result else {}),
             **{key: result[key] for key in (
                 "audit_status", "audit_warning", "audit_call_id", "replay_safe", "operation_id", "request_ref",
-                "scene_consistency", "thread_still_running", "verification", "error_code",
-                "execution_stage", "recommended_next_action", "camera_path", "camera_paths", "network_path", "fingerprint",
+                "scene_consistency", "thread_still_running", "verification", "error_code", "partial",
+                "execution_stage", "diagnostic", "recommended_next_action", "camera_path", "camera_paths", "network_path", "fingerprint",
             ) if key in result},
         }
 

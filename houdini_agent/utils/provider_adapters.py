@@ -186,6 +186,7 @@ class AnthropicRequestAdapter:
         tool_choice: str,
         enable_thinking: bool,
         stream: bool,
+        reasoning_effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         system_text, anth_messages = self.convert_messages(messages)
         resolved_max_tokens = max_tokens or 16384
@@ -210,7 +211,15 @@ class AnthropicRequestAdapter:
         if system_text:
             payload["system"] = system_text
 
-        if enable_thinking:
+        from .reasoning_effort import level_for_request
+        effort = level_for_request(provider, model, reasoning_effort)
+        if provider == "kimi_coding" and effort:
+            if effort == "off":
+                payload["thinking"] = {"type": "disabled"}
+            elif effort != "default":
+                payload["thinking"] = {"type": "adaptive"}
+                payload["output_config"] = {"effort": effort}
+        elif enable_thinking:
             if (provider or "").lower() == "kimi_coding":
                 budget_tokens = min(resolved_max_tokens, 10000)
             else:

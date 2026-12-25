@@ -1,0 +1,78 @@
+[
+  {
+    "query": "有几个互相不沾边的壳？每块多大",
+    "expected": "analyze_connectivity",
+    "subgoals": [
+      "几何体连通性分析"
+    ]
+  },
+  {
+    "query": "SOP 回放突然只剩三帧每秒，谁在拖后腿",
+    "expected": "analyze_cook_performance",
+    "subgoals": [
+      "SOP 性能瓶颈"
+    ]
+  },
+  {
+    "query": "实际装箱需要给模型留多少空间",
+    "expected": "get_bounding_info",
+    "subgoals": [
+      "模型包围盒尺寸"
+    ]
+  },
+  {
+    "query": "找一下场景里 seed 超过 20 的节点",
+    "expected": "find_nodes_by_param",
+    "subgoals": [
+      "查找参数 seed > 20 的节点"
+    ]
+  },
+  {
+    "query": "Which wrangle is reading my custom mask attribute?",
+    "expected": "find_attribute_references",
+    "subgoals": [
+      "哪些 wrangle 在读 mask 属性"
+    ]
+  },
+  {
+    "query": "Scan the stage for dangling references",
+    "expected": "find_fragile_references",
+    "subgoals": [
+      "失效的引用"
+    ]
+  },
+  {
+    "query": "这个烟雾模拟能教我从头搭一遍吗",
+    "expected": "setup_pyro_sim",
+    "subgoals": [
+      "Pyro 烟雾搭建"
+    ]
+  },
+  {
+    "query": "geo 里面哪些 SOP 是断头路，没人在用",
+    "expected": "find_dead_nodes",
+    "subgoals": [
+      "查找闲置 SOP"
+    ]
+  },
+  {
+    "query": "How many pixels wide is my browser window?",
+    "expected": null,
+    "subgoals": []
+  },
+  {
+    "query": "把这句改成小标题：烟雾模拟完成",
+    "expected": null,
+    "subgoals": []
+  },
+  {
+    "query": "先别动，我还没传完",
+    "expected": null,
+    "subgoals": []
+  },
+  {
+    "query": "帮忙润色一下年终总结",
+    "expected": null,
+    "subgoals": []
+  }
+]

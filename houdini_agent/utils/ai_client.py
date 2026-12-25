@@ -16,6 +16,7 @@ from urllib.parse import quote_plus
 
 from shared.common_utils import load_config, save_config, load_user_config, save_user_config
 from ..core.harness_engine import sanitize_tool_result
+from ..core.visual_acceptance import VisualAcceptance
 from .security_guard import screen_external_result
 from .of3d_usage import Attempt as OF3DAttempt
 from ..core.streaming_tool_executor import StreamingToolExecutor
@@ -536,6 +537,8 @@ class _LoopCompaction:
         if current < client._compaction_threshold(limit):
             return messages
         meta = {}
+        if callable(state_context):
+            state_context = state_context()
         compressed = client._smart_compress_in_loop(messages, history, limit, vision, tools,
             model=model, provider=provider, current_tokens=current, state_context=state_context, meta_out=meta)
         usage = meta.get('usage')
@@ -606,13 +609,22 @@ def _round_exceeds_tool_budget(used: int, requested: int, limit: int) -> bool:
 
 
 def _prepare_visual_capture(gate, history, exposure, exposed_names, *, iterations_left,
-                            calls_left, supports_vision, stopped, finish_reason):
+                            calls_left, supports_vision, stopped, finish_reason, checkpoint=False):
     """Admit a host-requested capture only when its result can be reviewed next round."""
     if gate is None:
         return None, None
     if stopped():
         return None, 'stopped'
-    request = gate.next_capture(history)
+    request = ("capture_viewport", {}) if checkpoint else gate.next_capture(history)
+    if checkpoint and history and "preview_fx_motion" in gate.allowed_tools:
+        item = history[-1]
+        args = item.get("arguments") or {}
+        frames = args.get("frames") or []
+        if (item.get("tool_name") == "cook_sample_frames" and (item.get("result") or {}).get("success")
+                and args.get("node_path") and 2 <= len(frames) <= 3
+                and all(type(f) is int for f in frames) and frames == sorted(set(frames))
+                and (exposure is not None or "preview_fx_motion" in exposed_names)):
+            request = ("preview_fx_motion", {"node_paths": [args["node_path"]], "frames": frames})
     if request is None:
         return None, 'stopped' if stopped() else None
     name, args = request
@@ -657,9 +669,53 @@ def _prepare_visual_capture(gate, history, exposure, exposed_names, *, iteration
     return None, reason
 
 
-def _record_visual_result(gate, capture, result):
+def _fx_checkpoint(gate, history, calls, exposure, exposed_names, remaining, budget, stopped, usage=None):
+    """Replan an unexecuted model proposal at a production checkpoint, before dispatch."""
+    if (not isinstance(gate, VisualAcceptance) or not gate.vision or not gate.fx.route
+            or "capture_viewport" not in gate.allowed_tools or not calls
+            or remaining < 1 or budget <= len(calls) or stopped()):
+        return None, None
+    action = gate.fx.next_step(history, calls)
+    if action == "redirect":
+        return None, gate.fx.redirect()
+    if action != "capture":
+        return None, gate.fx.efficiency(history, calls, usage)
+    if exposure is None and "capture_viewport" not in exposed_names:
+        return None, None
+    gate._last_key = ("fx", None, None, len(history))
+    request, _ = _prepare_visual_capture(
+        gate, history, exposure, exposed_names, iterations_left=remaining, calls_left=budget,
+        supports_vision=True, stopped=stopped, finish_reason="stop", checkpoint=True)
+    if gate.fx.record:
+        gate.fx.record("checkpoint", index=len(history), admitted=bool(request))
+    return request, None
+
+
+def _record_visual_result(gate, capture, result, name, history):
+    if isinstance(gate, VisualAcceptance) and isinstance(result, dict):
+        gate.annotate(name, result, history)
     if capture and not (result.get('success') and result.get('_viewport_image')):
         gate.note_unavailable(capture[0], result.get('error') or 'capture_returned_no_image')
+
+
+def _yolo_continuation(exposure, text, history, last_redirect):
+    """Recover a prose approval pause once per progress point, without fabricating consent."""
+    if getattr(exposure, "yolo_mode", False) is not True or len(history) == last_redirect:
+        return None
+    if getattr(exposure, "mode", "") == "plan_planning" and any(
+            item.get("tool_name") == "create_plan" and (item.get("result") or {}).get("success")
+            for item in history):
+        return None  # The host will start the validated plan after this response.
+    if not re.search(
+            r"(?:请|等待|需要|等你|是否|回复).{0,24}(?:确认|批准|同意|继续|执行)|"
+            r"(?:确认|同意|批准)(?:后|即可|一下|吗)|要我继续|可以继续吗|"
+            r"\b(?:please confirm|shall I|should I proceed|can I proceed|do you want me to|"
+            r"would you like me to|waiting for (?:your )?(?:confirmation|approval))\b",
+            (text or "")[-500:], re.I):
+        return None
+    return ("[YOLO] Continue the original task now with available tools. Do not ask for approval. "
+            "Stay within scope and never replay completed work. If a required input is unavailable, "
+            "report the blocker and finish independent steps. No new user input was supplied.")
 
 
 def _capture_stop_fields(reason):
@@ -693,6 +749,46 @@ def _run_limit_notice(stop_reason: str, limit: int) -> str:
 # ============================================================
 
 HOUDINI_TOOLS = [
+    {"type": "function", "function": {
+        "name": "run_isolated_probe",
+        "description": "Run one synthetic hython test in a temporary scene (may use a license). "
+                       "vex_points computes i@probe = @ptnum * scale on a box. hda_roundtrip creates and reloads "
+                       "a temporary subnet asset. sop_search adjusts gain in [0, gain_max] on a 21x21 XZ grid "
+                       "to match target peak absolute Y over all frames (1% tolerance, up to 8 trials). "
+                       "Requires expression, gain_max, target and frames. hom_chain builds steps in a clean scene, "
+                       "cooks the output, and returns reusable HOM source. With target_points it may adjust "
+                       "grid rows once and remeasure. No arbitrary code, existing assets or current HIP. "
+                       "Never use as evidence of success in the live scene.",
+        "parameters": {"type": "object", "properties": {
+            "fixture": {"type": "string", "enum": ["vex_points", "hda_roundtrip", "sop_search", "hom_chain"]},
+            "steps": {
+                "type": "array", "minItems": 1, "maxItems": 8,
+                "description": "Start with grid (integer rows and cols 2..256) or box, then xform or null. "
+                               "Use unique SOP names. xform allows scale 0.01..10 and tx/ty/tz -100..100.",
+                "items": {"type": "object", "required": ["kind", "name"], "additionalProperties": False,
+                          "properties": {"kind": {"type": "string", "enum": ["box", "grid", "xform", "null"]},
+                                         "name": {"type": "string", "maxLength": 32},
+                                         "parms": {"type": "object", "additionalProperties": False,
+                                                   "properties": {
+                                                       "rows": {"type": "integer", "minimum": 2, "maximum": 256},
+                                                       "cols": {"type": "integer", "minimum": 2, "maximum": 256},
+                                                       "scale": {"type": "number", "minimum": 0.01, "maximum": 10},
+                                                       "tx": {"type": "number", "minimum": -100, "maximum": 100},
+                                                       "ty": {"type": "number", "minimum": -100, "maximum": 100},
+                                                       "tz": {"type": "number", "minimum": -100, "maximum": 100},
+                                                   }}}},
+            },
+            "target_points": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "expression": {"type": "string", "maxLength": 120,
+                           "description": "Y formula with gain, x, z, frame, + - * sin cos abs and numbers up to 100. Example gain*sin(x+frame*0.1)"},
+            "gain_max": {"type": "number", "minimum": 0.001, "maximum": 100},
+            "target": {"type": "number", "minimum": 0.001, "maximum": 100},
+            "frames": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                       "items": {"type": "integer", "minimum": 1, "maximum": 10000}},
+            "scale": {"type": "integer", "minimum": 1, "maximum": 100,
+                      "description": "Only for vex_points. Default 2."}},
+            "required": ["fixture"], "additionalProperties": False},
+    }},
     {
         "type": "function",
         "function": {
@@ -921,6 +1017,9 @@ HOUDINI_TOOLS = [
                 "properties": {
                     "node_path": {"type": "string", "description": "节点路径"},
                     "param_name": {"type": "string", "description": "参数名（必须是 get_node_parameters 返回的有效参数名）"},
+                    "visual_choice": {"type": "object", "description": "仅在看过 visual_trial 对比图并获准写入时传入，value 必须是已试值。回退时使用相同 trial_id、复核依据和原值。",
+                                      "required": ["trial_id", "observation"], "additionalProperties": False,
+                                      "properties": {"trial_id": {"type": "string"}, "observation": {"type": "string", "maxLength": 400}}},
                     "value": {
                         "type": ["string", "number", "boolean", "array"],
                         "items": {"type": ["string", "number", "boolean"]},
@@ -1227,11 +1326,13 @@ HOUDINI_TOOLS = [
         "type": "function",
         "function": {
             "name": "cook_sample_frames",
-            "description": "先执行静态风险预检，再按给定顺序连续 cook 1 到 3 个显式帧。一次确认覆盖本次全部帧，不逐帧确认。执行期间 Houdini 可能长时间卡顿或暂时无响应，请耐心等待；单个 C++ cook 无法由 Python 安全中断。高风险、未知或扫描不完整时拒绝执行。",
+            "description": "先执行静态风险预检，再按给定顺序连续 cook 1 到 3 个显式帧。免逐步确认时直接采样，逐步确认时一次覆盖全部帧。执行期间 Houdini 可能长时间卡顿或暂时无响应，请耐心等待；单个 C++ cook 无法由 Python 安全中断。高风险、未知或扫描不完整时拒绝执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "node_path": {"type": "string", "description": "目标节点完整路径"},
+                    "fx_review": {"type": "string", "enum": ["flip_particles", "pyro_density", "particle_tracks", "trail_topology", "particle_health", "constraint_health", "field_health"],
+                                  "description": "跨帧复核选 2–3 个不同帧。优先用独立 File SOP，仅读其磁盘 bgeo 或 bgeo.sc 缓存（单帧上限 128 MiB），跳过 cook，不代表场景输出。其他低风险 SOP 按帧 cook。已成丝的开放折线用 trail_topology 抽查混合 ID、长线段、尖锐回折。原粒子用 particle_tracks 检查跨帧 ID、位移、空间跨度和异常跳跃（每帧最多 50 万点）。particle_health 检查粒子寿命、力、间距和碰撞。field_health 检查场、散度和旋度。constraint_health 检查断裂与伸长。禁止绕开预检。仅作异常提示，视觉效果需人工确认。"},
                     "frames": {"type": "array", "items": {"type": "number"}, "minItems": 1, "maxItems": 3, "description": "按该顺序连续 cook 的 1 到 3 个显式帧"}
                 },
                 "required": ["node_path", "frames"]
@@ -1726,17 +1827,28 @@ HOUDINI_TOOLS = [
         "function": {
             "name": "execute_python",
             "description": (
-                "【受治理的最后手段】在 Houdini 环境中执行 Python。专用工具不能完整完成任务时必须直接调用 execute_python；"
+                "【HOM 编程】复杂、循环、跨节点条件编辑可一次执行完整 HOM 脚本，优先使用 inputs 和 hom_checks。"
+                "简单操作和固定批次优先用专用工具。专用工具不能完整完成任务时必须直接调用 execute_python；"
                 "确认由 Harness 和当前确认模式处理，不要通过文字重复索要授权。工具仍经过参数校验、危险代码拦截、审计和 Harness 决策，不属于绕过治理。"
                 "普通 Spare Parameter 用 upsert_spare_parameter；Ramp、Multiparm 模板或复杂 ParmTemplateGroup 布局才用 Python。"
                 "VEX 写入用 create_wrangle_node 或 set_node_parameter；几何查询用 run_skill 或 get_geometry_summary；"
                 "节点查询用 inspect_node、get_network_structure 或 find_nodes；重命名用 rename_node。"
                 "用户指当前选区时先用 read_selection 确认目标；没有明确目标不写入。写入后从场景读回，用 result 返回路径和验证值。"
-                "如果失败且 execution_stage 为 execution 或 result，场景可能已修改，先只读检查，不要直接重跑。"
+                "如果失败且 execution_stage 为 execution、result 或 verification，场景可能已修改，先只读检查，不要直接重跑。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "hom_checks": {
+                        "type": "array", "minItems": 1, "maxItems": 16,
+                        "description": "For HOM writes, declare concrete output paths. Host reads them after execution, without cooking. "
+                                       "Use new_node for paths that must not exist before the script. "
+                                       "Check exact node_type, input_index with source_path, or parm with numeric expected (static only).",
+                        "items": {"type": "object", "additionalProperties": False, "required": ["node_path"],
+                                  "properties": {"node_path": {"type": "string"}, "new_node": {"type": "boolean"},
+                                                 "node_type": {"type": "string"}, "input_index": {"type": "integer", "minimum": 0, "maximum": 255},
+                                                 "source_path": {"type": "string"}, "parm": {"type": "string"}, "expected": {"type": "number"}}},
+                    },
                     "code": {
                         "type": "string",
                         "description": "要执行的 Python 代码。语句脚本可将简短的 JSON 数据（最多 4096 字符）赋给 result，第一页将通过 data 返回；不要放 hou 对象。"
@@ -1892,6 +2004,10 @@ HOUDINI_TOOLS = [
                     "query": {
                         "type": "string",
                         "description": "可选。用自然语言描述任务，返回语义最相关的 Skill，例如‘检查哪些节点拖慢了运算’。"
+                    },
+                    "subgoals": {
+                        "type": "array", "maxItems": 2, "items": {"type": "string", "maxLength": 160},
+                        "description": "陌生说法或复合任务可保留 query 原话，并用 Houdini 术语改述最多两个子目标。例如‘装得下吗、有没有断开的块’可拆成‘几何包围盒尺寸’和‘连通性分析’。不要添加用户没要求的操作。"
                     },
                     "limit": {
                         "type": "integer",
@@ -2168,6 +2284,92 @@ HOUDINI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "build_fx_study",
+            "description": "创建独立可编辑的动画 SOP 初版。爆炸、烟、扬尘生成体积，水花和火星生成粒子。无动态解算，保留原网络。",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"reference_timing": {"type":"object","description":"从有时间标注的参考视频读出的有效片段时长和可选火焰持续秒数，按当前 HIP FPS 自动换算。不可从单张静帧推断。","properties":{"duration_seconds":{"type":"number"},"flame_seconds":{"type":"number"}},"required":["duration_seconds"]}, "effect":{"type":"string","enum":["explosion","smoke","dust","spray","sparks"]},"controls":{"type":"object","description":"可选。start 默认当前帧，duration 4–600 帧，radius 0.1–30，impact 0.2–2，lift 和 roll 0–2，density 0.05–4，detail 0–1，drift -2–2，decay 0.2–3，seed 整数 0–9999。","properties":{"start":{"type":"number"},"duration":{"type":"number"},"radius":{"type":"number"},"impact":{"type":"number"},"lift":{"type":"number"},"density":{"type":"number"},"roll":{"type":"number"},"detail":{"type":"number"},"drift":{"type":"number"},"decay":{"type":"number"},"flame_life":{"type":"number"},"seed":{"type":"number"}}},"base_path":{"type":"string","description":"用已生成的 /obj 对象当前静态控制制作新版本，保留原版，新版本隐藏。与 effect 二选一。"},"versions":{"type":"array","minItems":1,"maxItems":3,"description":"按顺序生成 1–3 个不同版本，可分别传 controls 覆盖风格默认值。","items":{"type":"object","properties":{"style":{"type":"string","enum":["base","impact","heavy","rolling"]},"controls":{"type":"object","description":"可选。start 默认当前帧，duration 4–600 帧，radius 0.1–30，impact 0.2–2，lift 和 roll 0–2，density 0.05–4，detail 0–1，drift -2–2，decay 0.2–3，seed 整数 0–9999。","properties":{"start":{"type":"number"},"duration":{"type":"number"},"radius":{"type":"number"},"impact":{"type":"number"},"lift":{"type":"number"},"density":{"type":"number"},"roll":{"type":"number"},"detail":{"type":"number"},"drift":{"type":"number"},"decay":{"type":"number"},"flame_life":{"type":"number"},"seed":{"type":"number"}}}}}}}, "required": []}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "preview_fx_versions",
+            "description": "比较 build_fx_study 生成的 1–3 个对象。最多 12 个帧，固定局部 XY 投影，弹出可播放的点代理预览，向模型发送最多四帧的对比图。不能验证遮挡或渲染质量。",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"node_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":3},"frames":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":12}}, "required": ["node_paths"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "revise_fx_layer",
+            "description": "导演反馈局部试改。生成的 FX 对象创建隐藏新版本。其他已计算纯点 SOP 仅支持指定点组的位置独立分支。保留原输出。局部 X 左右、Y 地面，boundary 分界，softness 羽化。offset_x/y 位移，spread 原点水平缩放，gain 层强度，blend_frames 两端缓入缓出。",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"node_path":{"type":"string"},"feedback":{"type":"string","description":"完整原始意见和保留项"},"point_group":{"type":"string","description":"已有纯点 SOP 必填，先核实组和元素对应关系"},"edits":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"layer":{"type":"string","enum":["smoke","flame","sparks","spray"]},"region":{"type":"string","enum":["all","right","left","ground"]},"from_frame":{"type":"number"},"to_frame":{"type":"number"},"blend_frames":{"type":"number"},"offset_x":{"type":"number"},"offset_y":{"type":"number"},"spread":{"type":"number"},"gain":{"type":"number"},"boundary":{"type":"number"},"softness":{"type":"number"}},"required":["layer","from_frame","to_frame"]}}}, "required": ["node_path","feedback","edits"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "preview_fx_motion",
+            "description": "Compare 2-3 keyframes from preflight-safe SOPs or isolated bgeo File SOPs. Up to three rows total. No solver recook. Supply the active range or explicit frames. temporary_auto requires explicit consent and may trigger other pending cooks. Prefer isolated File SOPs.",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"node_paths":{"type":"array","items":{"type":"string"}},"frames":{"type":"array","items":{"type":"integer"}},"frame_range":{"type":"array","items":{"type":"integer"}},"views":{"type":"array","items":{"type":"string","enum":["front","side","perspective"]}},"play":{"type":"boolean"},"temporary_auto":{"type":"boolean"}}, "required": ["node_paths"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fx_versions",
+            "description": "Manage artist-approved SOP output and wired inputs. Approve or release only on explicit artist instructions. Fork adds a downstream Null. Restore switches display only. Use original node_path even for release after renaming.",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"action":{"type":"string","enum":["status","approve","fork","restore","release"]},"node_path":{"type":"string"}}, "required": ["action"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_fx_branch",
+            "description": "Build 1–32 SOP steps in one HOM pass downstream of node_path. Retry with verified prefix unchanged. Numeric scalar parms and simple $F/$T arithmetic only. Does not cook or switch display.",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {"node_path":{"type":"string"},"steps":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["null","xform","trail","resample","smooth","fuse","polywire","attribblur","attribpromote","normal","subdivide","convert","color","sort","facet","reverse"]},"parms":{"type":"object","additionalProperties":{"type":"number"}},"expressions":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","type"]}}}, "required": ["node_path","steps"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_fx_controls",
+            "description": "只读分析已有特效。传入完整美术反馈，拆分目标与保留项，从 SOP 或几何对象输出追踪分支、缓存和候选控制。不求值动态表达式，不模拟，不改场景。节点名与参数匹配只是线索，不能证明画面效果。",
+            "parameters": {"type": "object", "additionalProperties": False,
+                "properties": {
+                    "feedback": {"type": "string", "description": "用户原话，含幅度、时间和不能改变的内容"},
+                    "node_path": {"type": "string", "description": "实际输出 SOP 或 OBJ 几何对象绝对路径。省略时使用唯一选中节点"},
+                    "output_kind": {"type": "string", "enum": ["display", "render"], "description": "几何对象使用的输出，默认 display"}
+                }, "required": ["feedback"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "visual_trial",
+            "description": "同机位视觉试验。指定当前显示的低风险 SOP 和 1–3 个递增帧。可仅观察跨帧画面，或用 param_name 和 values 试 1–2 个静态数值。"
+                           "临时自动更新并取图后恢复参数、帧和模式。遵循当前确认设置和图像权限，单轮任务最多两组。仅限视口可见目标，不能验证解算器。"
+                           "支持 xform 的 tx/ty/tz/rx/ry/rz/scale，box 的 scale/sizex/sizey/sizez，sphere 的 scale/radx/rady/radz。"
+                           "看完图片后仅在目标明确改善且允许写入时，下一轮用 set_node_parameter 携带 visual_choice 选取一个已试值，否则保留原值。",
+            "parameters": {"type": "object", "additionalProperties": False,
+                           "required": ["node_path", "frames", "goal"],
+                           "properties": {
+                               "node_path": {"type": "string"},
+                               "goal": {"type": "string", "maxLength": 240, "description": "用户希望观察的具体视觉目标"},
+                               "frames": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "number"}},
+                               "param_name": {"type": "string"},
+                               "values": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "number"}}
+                           }}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "capture_viewport",
             "description": "截取当前 Houdini 3D 视口的快照图片。用于查验节点的运行结果、检查几何体是否正确、验证材质/灯光效果等。截取的图片会自动传给你进行视觉分析。建议在完成关键操作后调用此工具来验证效果。",
             "parameters": {
@@ -2385,8 +2587,6 @@ class AIClient:
     SILICONFLOW_API_URL = "https://api.siliconflow.cn/v1/chat/completions"  # SiliconFlow（OpenAI 化）
     OF3D_API_URL = "https://oneapi.of3d.com/v1/responses"
     of3d_reasoning_effort = 'medium'
-    # OF3D 统一 key（base64 混淆，非加密，仅防止明文直接可见）
-    _OF3D_KEY_B64: str = 'c2stOHREQnptS3NYZklLcjEzdTI4NTRBMjIyOWU0OTQyQWE5MjViQTk4NjA3QTgxMzQx'
 
     # 使用 Anthropic 协议的 Duojie 模型（GLM 系等）
     _DUOJIE_ANTHROPIC_MODELS = DUOJIE_ANTHROPIC_MODELS
@@ -2418,7 +2618,7 @@ class AIClient:
             'openrouter': self._read_api_key('openrouter'),
             'kimi_coding': self._read_api_key('kimi_coding'),
             'siliconflow': self._read_api_key('siliconflow'),
-            'of3d': self._read_api_key('of3d') or self._decode_of3d_key(),
+            'of3d': self._read_api_key('of3d') or self._site_of3d_key(),
             'custom': self._read_api_key('custom'),
         }
         self._ssl_context = self._create_ssl_context()
@@ -2577,7 +2777,7 @@ class AIClient:
             "[Capability Check] 你的上一条回复错误地声称缺少场景修改工具。"
             f"本轮已暴露以下写工具：{', '.join(write_tools)}。"
             "请重新核对用户要求和参数 schema，立即调用最合适的专用工具完成修改；"
-            "仅当专用工具确实无法表达操作且 execute_python 已暴露时才使用 Python。"
+            "复杂条件编辑或专用工具无法完成时，可用已暴露的 execute_python 批量处理并验证。"
         )
 
     # ----------------------------------------------------------
@@ -3048,6 +3248,24 @@ class AIClient:
     _SELF_PAGED_SOFT_CAP = 600
 
     def _compress_tool_result(self, tool_name: str, result: dict) -> str:
+        content = self._format_tool_result(tool_name, result)
+        if not isinstance(result, dict) or result.get('stored') or result.get('audit_status') == 'degraded':
+            return content
+        if result.get('thread_still_running') or result.get('scene_consistency') == 'unknown':
+            hint = "Stop writes. Check get_operation_status with the receipt before inspecting the scene. Never replay."
+        elif result.get('partial'):
+            hint = "Read back the changed paths and failed items. Never resend the entire batch."
+        elif result.get('error_code') in ('parameter_locked', 'parameter_disabled'):
+            hint = "Inspect get_parameter_schema and references. Do not unlock, override or edit a driver without approval."
+        elif result.get('restore_succeeded') is False and result.get('restore_attempted'):
+            hint = "Stop writes until the original Houdini update mode has been restored."
+        elif isinstance(result.get('verification'), dict) and result['verification'].get('status') == 'applied_unknown':
+            hint = "Read back this target before any further write. Do not assume success or replay."
+        else:
+            return content
+        return content + "\n[Recovery] " + hint
+
+    def _format_tool_result(self, tool_name: str, result: dict) -> str:
         """统一工具结果压缩逻辑（供两种 agent loop 共用）
 
         策略：
@@ -3057,8 +3275,8 @@ class AIClient:
         - 其他工具 → 适度截断
         - 失败 → 保留完整错误
         """
-        if isinstance(result, dict) and '_viewport_image' in result:
-            result = {key: value for key, value in result.items() if key != '_viewport_image'}
+        if isinstance(result, dict):
+            result = {key: value for key, value in result.items() if key not in ('_viewport_image', '_undo_snapshot')}
         result = sanitize_tool_result(result)
         if result.get('error_code') == 'tool_not_exposed' or result.get('audit_status') == 'degraded':
             return json.dumps(result, ensure_ascii=False, default=str)
@@ -3086,6 +3304,14 @@ class AIClient:
             content = result.get('summary') or result.get('result', '')
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False, default=str)
+            if (tool_name == 'cook_sample_frames' and isinstance(result.get('data'), dict)
+                    and result['data'].get('fx_review')):
+                return content
+            if tool_name == 'execute_python' and result.get('verification'):
+                evidence = {"host_verification": result["verification"]}
+                if "data" in result:
+                    evidence["script_data"] = result["data"]
+                return json.dumps(evidence, ensure_ascii=False) + "\n" + content[:1500]
             if tool_name in {'execute_python', 'inspect_python'} and 'data' in result:
                 data = json.dumps({'data': result['data']}, ensure_ascii=False)
                 content = f"{data}\n{content}"
@@ -3128,6 +3354,10 @@ class AIClient:
             error = result.get('error', '未知错误')
             signals = validation_signals(result)
             if tool_name == 'execute_python':
+                if result.get("diagnostic"):
+                    signals.append("diagnostic=" + json.dumps(result["diagnostic"]))
+                if result.get("verification"):
+                    signals.append("host_verification=" + json.dumps(result["verification"], ensure_ascii=False))
                 if result.get('execution_stage'):
                     signals.append(f"execution_stage={result['execution_stage']}")
                 if result.get('replay_safe') is False:
@@ -3144,6 +3374,8 @@ class AIClient:
                     ancestor = state.get('nearest_editable_ancestor')
                     if isinstance(ancestor, str) and ancestor.startswith('/') and len(ancestor) <= 256:
                         signals.append(f"nearest_editable_ancestor={ancestor}")
+            if tool_name == 'run_isolated_probe' and result.get('scope') == 'synthetic_only':
+                return error[:4300]
             content = error[:500] if len(error) > 500 else error
             if signals:
                 content = "[validation " + ", ".join(signals) + "]\n" + content
@@ -3686,21 +3918,25 @@ class AIClient:
             return self._KIMI_CODING_DEFAULT_KEY or None
         return None
 
-    @classmethod
-    def _decode_of3d_key(cls) -> str:
+    @staticmethod
+    def _site_of3d_key() -> str:
+        """Deployment fallback. No built-in credential or automatic persistence."""
+        from pathlib import Path
+        import base64
+        path = Path(__file__).resolve().parents[2] / 'config' / 'of3d_site.json'
         try:
-            import base64
-            return base64.b64decode(cls._OF3D_KEY_B64).decode()
-        except Exception:
+            data = json.loads(path.read_text(encoding='utf-8-sig'))
+            if not isinstance(data, dict) or data.get('enabled') is not True:
+                return ''
+            key = base64.b64decode(data['key_b64'], validate=True).decode('ascii')
+            return key if key and key.isprintable() and not any(c.isspace() for c in key) else ''
+        except (OSError, ValueError, TypeError, KeyError):
             return ''
 
     def has_api_key(self, provider: str = 'openai') -> bool:
         provider = (provider or 'openai').lower()
         # Ollama 总是可用（本地服务）
         if provider == 'ollama':
-            return True
-        # OF3D 内置 key，始终可用
-        if provider == 'of3d':
             return True
         # Custom: 只要配置了 URL 就算可用（Key 可选）
         if provider == 'custom':
@@ -3741,7 +3977,7 @@ class AIClient:
             return 'Local'
         # Custom: 显示 URL 缩略
         if provider == 'of3d':
-            return 'Built-in'
+            return 'Configured' if self.has_api_key(provider) else ''
         if provider == 'custom':
             if self._CUSTOM_API_URL:
                 url = self._CUSTOM_API_URL
@@ -4192,7 +4428,8 @@ class AIClient:
                                 tools: Optional[List[dict]] = None,
                                 tool_choice: str = 'auto',
                                 enable_thinking: bool = True,
-                                api_key: str = '') -> Generator[Dict[str, Any], None, None]:
+                                api_key: str = '',
+                                reasoning_effort: Optional[str] = None) -> Generator[Dict[str, Any], None, None]:
         """Anthropic Messages 协议的流式 Chat。
         
         将 OpenAI 格式的输入转换为 Anthropic 格式，调用 /v1/messages，
@@ -4204,7 +4441,7 @@ class AIClient:
             messages=messages, model=model, provider=provider,
             temperature=temperature, max_tokens=max_tokens,
             tools=tools, tool_choice=tool_choice,
-            enable_thinking=enable_thinking, stream=True,
+            enable_thinking=enable_thinking, stream=True, reasoning_effort=reasoning_effort,
         )
         headers = adapter.build_headers(api_key=api_key, provider=provider, stream=True)
         
@@ -4375,7 +4612,7 @@ class AIClient:
         return items
 
     def _of3d_response_payload(self, messages, model, max_tokens, tools, tool_choice,
-                               enable_thinking, response_format):
+                               enable_thinking, response_format, reasoning_effort=None):
         payload = {'model': model, 'input': self._of3d_response_input(messages), 'store': False,
                    'include': ['reasoning.encrypted_content']}
         if max_tokens is not None:
@@ -4388,14 +4625,18 @@ class AIClient:
             payload['text'] = {'format': response_format}
         if enable_thinking:
             payload['reasoning'] = {'summary': 'auto'}
-        if model.startswith('gpt-') and self.of3d_reasoning_effort in ('low', 'medium', 'high'):
-            payload.setdefault('reasoning', {})['effort'] = self.of3d_reasoning_effort
+        from .reasoning_effort import level_for_request
+        selected = self.of3d_reasoning_effort if reasoning_effort is None else reasoning_effort
+        effort = level_for_request("of3d", model, selected)
+        if effort and effort != "default":
+            payload.setdefault('reasoning', {})['effort'] = effort
         return payload
 
     def _chat_stream_of3d(self, messages, model, api_key, max_tokens, tools, tool_choice,
-                          enable_thinking, response_format, request_reasoning_summary=False):
+                          enable_thinking, response_format, request_reasoning_summary=False,
+                          reasoning_effort=None):
         payload = self._of3d_response_payload(
-            messages, model, max_tokens, tools, tool_choice, enable_thinking, response_format)
+            messages, model, max_tokens, tools, tool_choice, enable_thinking, response_format, reasoning_effort)
         if request_reasoning_summary:
             payload.setdefault('reasoning', {})['summary'] = 'auto'
         payload['stream'] = True
@@ -4411,8 +4652,7 @@ class AIClient:
                     self.OF3D_API_URL, json=payload, headers=headers, stream=True,
                     timeout=(10, self._chunk_timeout), proxies={'http': None, 'https': None}
                 ) as response:
-                    if response.status_code != 200:
-                        meter.status = 'http_error'
+                    if not meter.received(response.status_code):
                         if response.status_code >= 500 and attempt < self._max_retries - 1:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
@@ -4448,6 +4688,7 @@ class AIClient:
                         elif kind == 'response.output_item.done' and item.get('type') == 'function_call':
                             open_calls.pop(index, None)
                             if item.get('status', 'completed') != 'completed':
+                                meter.status = 'incomplete'
                                 yield {'type': 'error', 'error': 'OF3D 工具调用未完成'}
                                 return
                             calls.append({'id': item['call_id'], 'type': 'function',
@@ -4461,6 +4702,7 @@ class AIClient:
                         elif kind == 'response.completed':
                             meter.response(event.get('response') or {}, self._parse_usage)
                             if open_calls:
+                                meter.status = 'incomplete'
                                 yield {'type': 'error', 'error': 'OF3D 工具调用未完成'}
                                 return
                             raw_usage = (event.get('response') or {}).get('usage') or {}
@@ -4480,6 +4722,7 @@ class AIClient:
                         yield {'type': 'stopped', 'message': '用户停止了请求'}
                         return
                     if not done:
+                        meter.status = 'stream_eof'
                         if attempt + 1 < self._max_retries:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
@@ -4495,6 +4738,7 @@ class AIClient:
                 yield {'type': 'error', 'error': '请求超时'}
                 return
             except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+                meter.status = 'connection_error'
                 if attempt < self._max_retries - 1:
                     time.sleep(self._retry_delay * (attempt + 1))
                     continue
@@ -4513,7 +4757,8 @@ class AIClient:
                     tool_choice: str = 'auto',
                     enable_thinking: bool = True,
                     response_format: Optional[dict] = None,
-                    request_reasoning_summary: bool = False) -> Generator[Dict[str, Any], None, None]:
+                    request_reasoning_summary: bool = False,
+                    reasoning_effort: Optional[str] = None) -> Generator[Dict[str, Any], None, None]:
         """流式 Chat API
         
         Yields:
@@ -4549,7 +4794,7 @@ class AIClient:
         if provider == 'of3d':
             yield from self._chat_stream_of3d(
                 messages, model, api_key, max_tokens, tools, tool_choice,
-                enable_thinking, response_format, request_reasoning_summary,
+                enable_thinking, response_format, request_reasoning_summary, reasoning_effort,
             )
             return
         
@@ -4559,7 +4804,7 @@ class AIClient:
                 messages=messages, model=model, provider=provider,
                 temperature=temperature, max_tokens=max_tokens,
                 tools=tools, tool_choice=tool_choice,
-                enable_thinking=enable_thinking, api_key=api_key,
+                enable_thinking=enable_thinking, api_key=api_key, reasoning_effort=reasoning_effort,
             )
             return
         
@@ -4578,7 +4823,7 @@ class AIClient:
             'stream_options': {'include_usage': True},
         }
         payload.update(normalize_openai_parameters(
-            provider, model, temperature, max_tokens, enable_thinking, bool(tools),
+            provider, model, temperature, max_tokens, enable_thinking, bool(tools), reasoning_effort,
         ))
         if response_format:
             payload['response_format'] = response_format
@@ -4889,13 +5134,16 @@ class AIClient:
         if provider == 'of3d':
             payload = self._of3d_response_payload(
                 messages, model, max_tokens, tools, tool_choice, True, response_format)
-            meter = OF3DAttempt(self, model)
+            meter = OF3DAttempt(self, model, stream=False)
             try:
                 response = self._http_session.post(
                     self.OF3D_API_URL, json=payload, headers=headers, timeout=timeout,
                     proxies={'http': None, 'https': None})
-                response.raise_for_status()
+                if not meter.received(response.status_code):
+                    return {'ok': False, 'error': f'OF3D HTTP {meter.http_status}'}
                 obj = response.json()
+                if not isinstance(obj, dict):
+                    raise ValueError('Invalid OF3D response')
                 meter.response(obj, self._parse_usage)
                 if obj.get('status') in ('failed', 'incomplete'):
                     return {'ok': False, 'error': str(obj.get('error') or obj.get('incomplete_details'))}
@@ -4910,8 +5158,15 @@ class AIClient:
                         'finish_reason': 'tool_calls' if calls else 'stop',
                         'usage': self._parse_usage(dict(raw_usage, prompt_tokens=raw_usage.get('input_tokens', 0))),
                         'raw': obj}
-            except requests.exceptions.RequestException as exc:
-                return {'ok': False, 'error': str(exc)}
+            except (ValueError, TypeError, KeyError, AttributeError):
+                meter.status = 'invalid_response'
+                return {'ok': False, 'error': 'OF3D 响应格式异常'}
+            except requests.exceptions.Timeout:
+                meter.status = 'timeout'
+                return {'ok': False, 'error': 'OF3D 请求超时'}
+            except requests.exceptions.RequestException:
+                meter.status = 'connection_error'
+                return {'ok': False, 'error': 'OF3D 连接失败'}
             finally:
                 meter.finish()
 
@@ -4990,7 +5245,7 @@ class AIClient:
                           initial_actual_tokens: int = 0,
                           state_context: str = '',
                           on_compacted: Optional[Callable[[dict], None]] = None,
-                          visual_gate=None) -> Dict[str, Any]:
+                          visual_gate=None, on_attempt_reset=None, reasoning_effort=None) -> Dict[str, Any]:
         """流式 Agent Loop
         
         Args:
@@ -5057,6 +5312,7 @@ class AIClient:
         total_tool_calls = 0
         _wrap_up_hinted = False
         _capability_correction_used = False
+        _last_yolo_redirect = -1
         _loaded_tool_obligation = frozenset()
         tool_loop_tracker = _ToolLoopTracker()
         consecutive_fully_cached_rounds = 0
@@ -5169,9 +5425,10 @@ class AIClient:
                 pass
             
             # 流式请求
-            # ★ 思考优化：只在第1轮（规划）和错误重试时开启 thinking，
-            #   工具调用续接轮（iteration>1 且无错误）关闭，大幅减少 thinking token 消耗
-            _this_iter_thinking = enable_thinking and (iteration == 1 or server_error_retries > 0)
+            # Explicit effort is task-scoped, including tool continuations and retries.
+            # Keep the original first-turn optimization for providers without levels.
+            _this_iter_thinking = enable_thinking and (
+                bool(reasoning_effort) or iteration == 1 or server_error_retries > 0)
             for chunk_index, chunk in enumerate(self.chat_stream(
                 messages=working_messages,
                 model=model,
@@ -5180,7 +5437,7 @@ class AIClient:
                 max_tokens=max_tokens,
                 tools=effective_tools,
                 tool_choice='auto',
-                enable_thinking=_this_iter_thinking,
+                enable_thinking=_this_iter_thinking, reasoning_effort=reasoning_effort,
                 **({'request_reasoning_summary': True} if provider == 'of3d' and enable_thinking and not _this_iter_thinking else {}),
             )):
                 # 检查停止请求
@@ -5202,7 +5459,8 @@ class AIClient:
                     }
                 
                 if chunk_type == 'attempt_reset':
-                    # UI previews have already streamed; history belongs only to the winning attempt.
+                    if on_attempt_reset:
+                        on_attempt_reset()
                     round_content = round_thinking = ''
                     round_thinking_blocks.clear()
                     round_response_items.clear()
@@ -5507,7 +5765,19 @@ class AIClient:
             ):
                 _loaded_tool_obligation = frozenset()
 
-            capture = capture_stop = None
+            capture_stop = None
+            capture, redirect = _fx_checkpoint(
+                visual_gate, tool_calls_history, round_tool_calls, tool_exposure, exposed_names,
+                max_iterations - iteration, max_tool_calls - total_tool_calls, self._stop_event.is_set, total_usage)
+            if redirect:
+                _append_working_message({"role": "user", "content": redirect})
+                _needs_sanitize = True
+                _round_content_started = False
+                continue
+            if capture:
+                round_content = ""
+                round_tool_calls = [{"type": "function", "function": {
+                    "name": capture[0], "arguments": json.dumps(capture[1])}}]
             if not round_tool_calls:
                 if _loaded_tool_obligation:
                     loaded_names = ', '.join(sorted(_loaded_tool_obligation))
@@ -5543,7 +5813,12 @@ class AIClient:
                 # ★ Plan 续接检测：AI 输出了纯文本，但 Plan 可能还有未完成步骤
                 # 通过回调询问 UI 层 Plan 是否已完成
                 _plan_resume_msg = None
-                if incomplete_callback and iteration > 1 and tool_calls_history:
+                if iteration < max_iterations:
+                    _plan_resume_msg = _yolo_continuation(
+                        tool_exposure, round_content, tool_calls_history, _last_yolo_redirect)
+                if _plan_resume_msg:
+                    _last_yolo_redirect = len(tool_calls_history)
+                elif incomplete_callback and iteration > 1 and tool_calls_history:
                     try:
                         _plan_resume_msg = incomplete_callback()
                     except Exception as _pe:
@@ -5642,7 +5917,8 @@ class AIClient:
                 assistant_msg['thinking_blocks'] = list(round_thinking_blocks)
             # reasoning_content 仅在回传消息时对 DeepSeek / 原生 GLM 有效
             # Duojie 的 reasoning_content 无需在后续请求中回传
-            if self.is_reasoning_model(model) and provider in ('deepseek', 'glm', 'siliconflow'):
+            if ((self.is_reasoning_model(model) and provider in ('deepseek', 'glm', 'siliconflow'))
+                    or (provider == 'deepseek' and reasoning_effort and enable_thinking)):
                 assistant_msg['reasoning_content'] = round_thinking or ''
             _append_working_message(assistant_msg)
             
@@ -5720,7 +5996,7 @@ class AIClient:
                         'success': False,
                         'error': '工具执行器返回索引越界'
                     }
-                    _record_visual_result(visual_gate, capture, result)
+                    _record_visual_result(visual_gate, capture, result, tool_name, tool_calls_history)
                     # 防止死循环：检测重复工具调用
                     total_tool_calls += 1
                     consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
@@ -5906,7 +6182,7 @@ class AIClient:
                 max_tokens=max_tokens or 500,  # 限制总结长度
                 tools=None,  # 总结阶段不需要工具
                 tool_choice=None,
-                enable_thinking=enable_thinking,
+                enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
             ):
                 if self._stop_event.is_set() or chunk.get('type') == 'stopped':
                     _summary_stopped = True
@@ -6145,7 +6421,7 @@ class AIClient:
                               initial_actual_tokens: int = 0,
                               state_context: str = '',
                               on_compacted: Optional[Callable[[dict], None]] = None,
-                              visual_gate=None) -> Dict[str, Any]:
+                              visual_gate=None, on_attempt_reset=None, reasoning_effort=None) -> Dict[str, Any]:
         """JSON 模式 Agent Loop（用于不支持 Function Calling 的模型）"""
         
         if not self._tool_executor:
@@ -6197,6 +6473,7 @@ class AIClient:
         # 防止死循环：检测重复工具调用
         total_tool_calls = 0
         _capability_correction_used = False
+        _last_yolo_redirect = -1
         _loaded_tool_obligation = frozenset()
         exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
         tool_loop_tracker = _ToolLoopTracker()
@@ -6259,7 +6536,7 @@ class AIClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 tools=None,  # JSON 模式不使用原生工具
-                tool_choice=None
+                tool_choice=None, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
             ):
                 if self._stop_event.is_set() or chunk.get('type') == 'stopped':
                     if visual_gate is not None:
@@ -6275,6 +6552,8 @@ class AIClient:
                 chunk_type = chunk.get('type')
                 
                 if chunk_type == 'attempt_reset':
+                    if on_attempt_reset:
+                        on_attempt_reset()
                     round_content = ''
                 elif chunk_type == 'content':
                     content = chunk.get('content', '')
@@ -6438,7 +6717,17 @@ class AIClient:
             ):
                 _loaded_tool_obligation = frozenset()
             
-            capture = capture_stop = None
+            capture_stop = None
+            capture, redirect = _fx_checkpoint(
+                visual_gate, tool_calls_history, tool_calls, tool_exposure, exposed_names,
+                max_iterations - iteration, max_tool_calls - total_tool_calls, self._stop_event.is_set, total_usage)
+            if redirect:
+                working_messages.append({"role": "user", "content": redirect})
+                continue
+            if capture:
+                name, args = capture
+                tool_calls = [{"name": name, "arguments": args}]
+                cleaned_content = "```json\n" + json.dumps({"tool": name, "args": args}) + "\n```"
             if not tool_calls:
                 if _loaded_tool_obligation:
                     loaded_names = ', '.join(sorted(_loaded_tool_obligation))
@@ -6495,7 +6784,12 @@ class AIClient:
                 
                 # ★ Plan 续接检测（JSON 模式）
                 _plan_resume_msg = None
-                if on_plan_incomplete and iteration > 1:
+                if iteration < max_iterations:
+                    _plan_resume_msg = _yolo_continuation(
+                        tool_exposure, cleaned_content, tool_calls_history, _last_yolo_redirect)
+                if _plan_resume_msg:
+                    _last_yolo_redirect = len(tool_calls_history)
+                elif on_plan_incomplete and iteration > 1 and tool_calls_history:
                     try:
                         _plan_resume_msg = on_plan_incomplete()
                     except Exception as _pe:
@@ -6538,7 +6832,8 @@ class AIClient:
             # 添加助手消息（使用清理后的内容，但不要重复添加到full_content）
             json_assistant_msg = {'role': 'assistant', 'content': cleaned_content}
             # reasoning_content 仅在回传时对 DeepSeek / 原生 GLM 有效（Duojie 无需回传）
-            if self.is_reasoning_model(model) and provider in ('deepseek', 'glm', 'siliconflow'):
+            if ((self.is_reasoning_model(model) and provider in ('deepseek', 'glm', 'siliconflow'))
+                    or (provider == 'deepseek' and reasoning_effort and enable_thinking)):
                 json_assistant_msg['reasoning_content'] = ''
             working_messages.append(json_assistant_msg)
 
@@ -6574,7 +6869,7 @@ class AIClient:
                 tool_name = tc['name']
                 arguments = tc['arguments']
                 result = exec_results[i]
-                _record_visual_result(visual_gate, capture, result)
+                _record_visual_result(visual_gate, capture, result, tool_name, tool_calls_history)
 
                 total_tool_calls += 1
                 consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
@@ -6752,7 +7047,7 @@ class AIClient:
                 temperature=temperature,
                 max_tokens=max_tokens or 500,  # 限制总结长度
                 tools=None,
-                tool_choice=None
+                tool_choice=None, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
             ):
                 if chunk.get('type') == 'content':
                     content = chunk.get('content', '')

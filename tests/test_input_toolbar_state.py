@@ -35,6 +35,9 @@ class _Widget:
         self.properties = {}
         self._style = _Style()
 
+    def itemData(self, index):
+        return ('on', 'off', 'yolo')[index]
+
     def setText(self, text):
         self.set_text_calls += 1
         self.text = text
@@ -88,12 +91,27 @@ class InputToolbarStateTest(unittest.TestCase):
         self.assertFalse(tab.mode_guard_label.visible)
         self.assertEqual(tab.mode_guard_label.text, "需确认")
 
-        AITab._on_confirm_mode_toggled(tab, False)
+        AITab._on_confirmation_changed(tab, 1)
 
         self.assertFalse(tab._confirm_mode)
-        self.assertEqual(tab.chk_confirm_mode.text, "免逐步确认")
+        self.assertFalse(tab._yolo_mode)
+        self.assertEqual(tab.chk_confirm_mode.properties["confirm"], "off")
         self.assertEqual(tab.mode_guard_label.text, "高风险")
         self.assertEqual(tab.mode_guard_label.properties["risk"], "high")
+
+    def test_yolo_is_an_explicit_third_choice(self):
+        tab = self._tab()
+        AITab._on_mode_changed(tab, 2)
+        AITab._on_confirmation_changed(tab, 2)
+        self.assertTrue(tab._yolo_mode)
+        self.assertFalse(tab._confirm_mode)
+        self.assertIn("YOLO", tab.mode_guard_label.text)
+        self.assertIn("覆盖", tab.chk_confirm_mode.tooltip)
+        AITab._on_mode_changed(tab, 1)
+        self.assertEqual(tab.mode_guard_label.text, "只读")
+        AITab._on_confirmation_changed(tab, 0)
+        self.assertFalse(tab._yolo_mode)
+        self.assertTrue(tab._confirm_mode)
 
     def test_safety_entry_prioritizes_attention_count(self):
         tab = self._tab()
@@ -179,7 +197,7 @@ class InputToolbarStateTest(unittest.TestCase):
         rich_content = (root / "houdini_agent/ui/cursor_rich_content.py").read_text(encoding="utf-8")
 
         menu_body = input_area.split("def _show_attach_menu", 1)[1].split(
-            "def _on_confirm_mode_toggled", 1
+            "def _build_confirmation_selector", 1
         )[0]
         self.assertIn("context.attach_image", menu_body)
         self.assertIn("context.read_selection", menu_body)

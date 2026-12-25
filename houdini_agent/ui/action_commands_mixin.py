@@ -65,9 +65,11 @@ class ActionCommandsMixin:
         if provider == 'custom':
             self._open_custom_provider_dialog()
             return
-        # OF3D 内置统一 key，不允许手动修改
+        # OF3D 由部署配置提供凭据，不允许手动修改
         if provider == 'of3d':
-            QtWidgets.QMessageBox.information(self, "OF3D", "OF3D 使用公司统一 API Key，已内置配置，无需手动输入。")
+            message = ("OF3D 已配置。若调用失败，请查看 HTTP 状态码。" if self.client.has_api_key(provider)
+                       else "未配置 OF3D 凭据，请联系管理员检查公司部署，或配置 OF3D_API_KEY 后重启。")
+            QtWidgets.QMessageBox.information(self, "OF3D", message)
             return
         names = {'openai': 'OpenAI', 'deepseek': 'DeepSeek', 'glm': 'GLM（智谱AI）', 'ollama': 'Ollama', 'openrouter': 'OpenRouter', 'siliconflow': 'SiliconFlow', 'kimi_coding': 'Kimi Coding'}
         
@@ -133,13 +135,6 @@ class ActionCommandsMixin:
         # 同步到 sessions 字典
         self._save_current_session_state()
         
-        # ★ 清空后删除磁盘上的旧 session 文件（防止残留数据在重启后被恢复）
-        try:
-            old_session_file = self._cache_dir / f"session_{self._session_id}.json"
-            if old_session_file.exists():
-                old_session_file.unlink()
-        except Exception:
-            pass
         # ★ 立即更新 manifest（移除已清空的会话条目）
         try:
             self._update_manifest()

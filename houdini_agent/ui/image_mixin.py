@@ -61,16 +61,53 @@ class ImageMixin:
     def _on_attach_image(self):
         """打开文件对话框选择图片"""
         file_paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "选择图片", "",
-            "Images (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;All Files (*)"
+            self, "选择图片或视频参考", "",
+            "References (*.png *.jpg *.jpeg *.gif *.webp *.bmp *.mov *.mp4 *.m4v *.avi *.mkv *.webm);;All Files (*)"
         )
         for fp in file_paths:
             self._add_image_from_path(fp)
+
+    def _attach_fx_video(self, file_path):
+        import hou
+        from concurrent.futures import ThreadPoolExecutor
+        from houdini_agent.utils import fx_reference
+        if getattr(self, "_fx_video_pending", False):
+            self._show_toast("正在抽取参考帧，请稍后再添加下一段视频")
+            return
+        owner = (self._session_id, getattr(self, "_username", None))
+        folder = os.path.join(hou.getenv("HFS"), "bin")
+        pool = ThreadPoolExecutor(max_workers=1)
+        job = pool.submit(fx_reference.sample, file_path, folder)
+        pool.shutdown(wait=False)
+        self._fx_video_pending = True
+        self._show_toast("正在本地抽帧，只会附加时间对比图")
+        timer = QtCore.QTimer(self)
+
+        def finish():
+            if not job.done():
+                return
+            timer.stop()
+            timer.deleteLater()
+            self._fx_video_pending = False
+            if owner != (self._session_id, getattr(self, "_username", None)):
+                self._show_toast("当前会话已切换，未添加视频参考")
+                return
+            try:
+                self._on_image_dropped(fx_reference.contact_sheet(*job.result()))
+            except Exception as exc:
+                self._show_toast("抽帧失败，请检查时长和格式 · " + type(exc).__name__)
+
+        timer.timeout.connect(finish)
+        timer.start(120)
 
     def _add_image_from_path(self, file_path: str):
         """从文件路径加载图片并添加到待发送列表（自动缩放过大图片）"""
         import base64
         try:
+            from houdini_agent.utils.fx_reference import FORMATS
+            if os.path.splitext(file_path)[1].lower() in FORMATS:
+                self._attach_fx_video(file_path)
+                return
             # ★ 通过 QImage 加载，统一走缩放逻辑
             qimg = QtGui.QImage(file_path)
             if qimg.isNull():

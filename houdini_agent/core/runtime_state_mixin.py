@@ -43,6 +43,10 @@ class RuntimeStateMixin:
 
     def _set_running(self, running: bool):
         self._is_running = running
+        if hasattr(self, 'chk_confirm_mode'):
+            self.chk_confirm_mode.setEnabled(not running)
+        if hasattr(self, "effort_combo"):
+            self._display_run_effort(None)
 
         if running:
             self._discard_run_output = False
@@ -386,11 +390,36 @@ class RuntimeStateMixin:
             if self._agent_session_id is not None and self._harness_state.run_id == run_id:
                 self._set_running(False)
 
+    def _finish_task_acceptance(self, result):
+        pending = result.pop('_pending_acceptance', None)
+        if pending is None:
+            return
+        from .task_evidence import format_report
+        evidence, confirmed = pending
+        evidence.check_scene()
+        session_id = self._agent_session_id or self._session_id
+        if getattr(self, '_host_recovery_required', False):
+            evidence.invalidate()
+            evidence.uncertain = True
+        report = evidence.report()
+        if confirmed is not None:
+            try:
+                report = self._get_plan_manager().record_acceptance(session_id, confirmed, evidence)
+                self._updatePlanStep.emit(session_id, confirmed['plan_id'], '', '', '')
+            except Exception:
+                logging.getLogger(__name__).exception('Could not save final technical checks')
+                report = evidence.report(complete=False)
+        result['task_acceptance'] = report
+        result['acceptance_note'] = format_report(report)
+        self._on_append_content('\n\n' + result['acceptance_note'])
+
     def _on_agent_done(self, result):
         if not isinstance(result, dict):
             result = {}
         if not self._finish_run_output():
             return
+        if '_pending_acceptance' in result:
+            self._finish_task_acceptance(result)
         self._fire_session_hook('on_session_end', self._agent_session_id or self._session_id)
 
         response = self._agent_response or self._current_response
@@ -454,6 +483,9 @@ class RuntimeStateMixin:
             clean_content = re.sub(r'<think>[\s\S]*?</think>', '', final_content).strip()
             clean_content = strip_memory_usage(clean_content).strip()
             clean_content = self._strip_fake_tool_results(clean_content)
+
+        if result.get('acceptance_note'):
+            clean_content = (clean_content + '\n\n' + result['acceptance_note']).strip()
 
         need_final = bool(clean_content) or bool(new_messages) or not history or history[-1].get('role') != 'assistant'
         if need_final:
@@ -672,6 +704,8 @@ class RuntimeStateMixin:
         elif getattr(self, '_pending_memory_reinforcement', None):
             self._record_unknown_memory_recall()
 
+        # A completed run must not be checkpointed as an interruption at final autosave.
+        self._run_progress = None
         agent_sid = self._agent_session_id
         if self._auto_save_cache and len(history) > 0 and agent_sid:
             if agent_sid in self._sessions:
@@ -683,6 +717,8 @@ class RuntimeStateMixin:
         self._hideToolStatus.emit()
         self._update_context_stats()
         self._maybe_generate_title(agent_sid, history)
+        if getattr(getattr(self, '_harness_state', None), 'yolo_plan_id', ''):
+            self._continue_yolo_plan(agent_sid, result)
 
     def _on_agent_error(self, error: str):
         if not self._finish_run_output():
@@ -702,6 +738,8 @@ class RuntimeStateMixin:
         self._ensure_history_ends_with_assistant(f"[Error] {error}")
         from .run_recovery import remember
         remember(self)
+        if getattr(self, '_auto_save_cache', False) is True:
+            self._save_session_workspace(quiet=True)
         self._set_running(False)
         self._hideToolStatus.emit()
 
@@ -735,6 +773,8 @@ class RuntimeStateMixin:
         )
         from .run_recovery import remember
         remember(self)
+        if getattr(self, '_auto_save_cache', False) is True:
+            self._save_session_workspace(quiet=True)
         self._set_running(False)
         self._hideToolStatus.emit()
 

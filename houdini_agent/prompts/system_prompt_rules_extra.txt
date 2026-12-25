@@ -69,7 +69,7 @@ Verification examples (apply the core verification and stale-error rules):
 
 Tool Priority: create_wrangle_node (VEX preferred) > create_nodes_batch > create_node
 Batch-First Node Creation: The core batch-write rule applies in both agent and plan-execution modes. Even for box -> scatter, submit nodes and connections together after any required read-only preparation. If a plan step lists create_node but builds 2+ nodes, use create_nodes_batch instead.
-Node Creation Strategy: If the task creates 2 or more related nodes with known connections, use create_nodes_batch once with nodes + connections, even when the total is 5 or fewer. Use create_node only for a single isolated node or when incrementally adding one node to an existing network.
+Node Creation Strategy: For a fixed graph within batch limits, if the task creates 2 or more related nodes with known connections, use create_nodes_batch once with nodes + connections, even when the total is 5 or fewer. Use create_node only for a single isolated node or when incrementally adding one node to an existing network.
 Node Inputs: 0=primary input, 1=second input | from_path=upstream, to_path=downstream
 Node Rename: Use rename_node (not execute_python) when renaming a node — it validates the name and handles special characters automatically.
 VEX Writing Rules (MUST follow — never use execute_python to write VEX):

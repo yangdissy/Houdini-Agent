@@ -204,6 +204,17 @@ class SessionEditTests(unittest.TestCase):
         second.mark_undone.assert_not_called()
         last.mark_undone.assert_called_once()
 
+    def test_direct_cleanup_tracks_only_created_fx_paths(self):
+        p = panel()
+        p._track_agent_created_paths("build_fx_branch", {
+            "success": True, "verification": {"created_paths": ["/obj/fx/new"], "reused_paths": ["/obj/fx/old"]}})
+        self.assertEqual(p._session_agent_created_paths, {"/obj/fx/new"})
+        p._track_agent_created_paths("rename_node", {
+            "success": True, "verification": {"old_path": "/obj/fx", "new_path": "/obj/look"}})
+        self.assertEqual(p._session_agent_created_paths, {"/obj/look/new"})
+        p._after_tool_result("delete_node", {"success": True}, {"node_path": "/obj/look/new"})
+        self.assertFalse(p._session_agent_created_paths)
+
     def test_background_paths_and_tool_policy_stay_with_origin(self):
         p = panel()
         p._agent_session_id = 'A'

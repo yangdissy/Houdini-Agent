@@ -567,6 +567,57 @@ class PlanLifecycleTest(unittest.TestCase):
             self.assertIn("计划尚未完成", message)
             self.assertEqual(manager.load_plan("session")["steps"][0]["status"], "running")
 
+    def test_yolo_handoff_consumes_only_this_runs_validated_draft(self):
+        from houdini_agent.core.harness_engine import HarnessRuntimeState
+        for case in ("success", "stop", "switch", "replaced", "limit", "audit", "disabled"):
+            with self.subTest(case=case), TemporaryDirectory() as temp_dir:
+                tab = PlanMixin()
+                tab._plan_manager = PlanManager(Path(temp_dir))
+                tab._agent_session_id = tab._session_id = "session"
+                tab._harness_state = HarnessRuntimeState(session_id="session", yolo_mode=True)
+                tab._registry_execution_mode = lambda: "plan_planning"
+                tab._yolo_mode = True
+                tab._planCreated = mock.Mock()
+                tab._active_plan_viewer = mock.Mock()
+                tab._conversation_history = []
+                tab._latest_user_message = lambda: "Build terrain"
+                tab._start_agent_run = mock.Mock()
+                tab._show_toast = tab._addStatus = mock.Mock()
+                tab.client = mock.Mock()
+                tab.client.is_stop_requested.return_value = case == "stop"
+                result = tab._handle_create_plan(_plan_data())
+                self.assertEqual(result["status"], "queued_for_execution")
+                tab._agent_session_id = None
+                if case == "switch":
+                    tab._session_id = "other"
+                if case == "replaced":
+                    tab._plan_manager.create_plan("session", _plan_data())
+                if case == "audit":
+                    tab._harness_state.audit_state["degraded"] = True
+                if case == "disabled":
+                    tab._yolo_mode = False
+                for _ in range(2):
+                    tab._continue_yolo_plan("session", {"ok": True, "stop_reason": "max_iterations" if case == "limit" else None})
+                saved = tab._plan_manager.load_plan("session")
+                if case == "success":
+                    tab._start_agent_run.assert_called_once()
+                    ctx = tab._start_agent_run.call_args.args[0]["execution_context"]
+                    self.assertEqual(ctx["type"], "confirmed_plan")
+                    self.assertEqual(ctx["plan_data"]["plan_id"], result["plan_id"])
+                    self.assertEqual(saved["status"], "confirmed")
+                else:
+                    tab._start_agent_run.assert_not_called()
+                    self.assertEqual(saved["status"], "draft")
+
+    def test_yolo_question_never_waits_or_invents_answers(self):
+        tab = PlanMixin()
+        tab._harness_state = mock.Mock(yolo_mode=True)
+        tab._askQuestionRequest = mock.Mock()
+        result = tab._handle_ask_question({})
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["answers"], {})
+        tab._askQuestionRequest.emit.assert_not_called()
+
     def test_ai_tab_create_plan_returns_awaiting_confirmation(self):
         from tests.test_import_smoke import _install_hou_stub
 

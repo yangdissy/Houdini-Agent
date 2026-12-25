@@ -75,6 +75,7 @@ class ToolRegistrationError(ValueError):
 
 # 只读标签推断
 _READONLY_TOOLS = frozenset({
+    'inspect_fx_controls',
     'get_network_structure', 'get_node_parameters', 'get_parameter_schema', 'find_parameter_references', 'list_multiparm_instances', 'inspect_node', 'get_node_connections',
     'suggest_connection', 'preview_node_operation', 'validate_node_network', 'list_children', 'find_nodes',
     'get_geometry_summary', 'get_geometry_points', 'get_geometry_primitives',
@@ -92,6 +93,7 @@ _READONLY_TOOLS = frozenset({
 })
 
 _LOCAL_RUNTIME_TOOLS = frozenset({
+    "run_isolated_probe",
     "execute_shell", "search_local_doc", "list_skills", "web_search", "fetch_webpage",
     "get_operation_status", "list_operation_receipts",
     "inspect_tool_contract", "search_tool_contracts", "read_tool_result",
@@ -139,6 +141,12 @@ _EXTERNAL_MCP_VISIBLE_TOOLS = frozenset({
 })
 
 _MUTATING_TOOLS = frozenset({
+    'build_fx_branch',
+    'fx_versions',
+    'preview_fx_motion',
+    'revise_fx_layer',
+    'preview_fx_versions',
+    'build_fx_study',
     'create_node', 'create_nodes_batch', 'create_named_null', 'delete_node',
     'rename_node', 'set_node_parameter', 'set_parameter_expression', 'set_parameter_reference',
     'upsert_spare_parameter',
@@ -148,9 +156,16 @@ _MUTATING_TOOLS = frozenset({
     'batch_set_parameters', 'connect_nodes', 'disconnect_nodes', 'copy_node',
     'create_wrangle_node', 'set_display_flag', 'set_node_flags', 'layout_nodes', 'set_node_position',
     'create_network_box', 'add_nodes_to_box', 'set_network_box_comment',
-    'execute_python', 'save_hip', 'cook_sample_frames',
+    'execute_python', 'save_hip', 'cook_sample_frames', 'visual_trial',
     'run_skill', 'undo_redo',
 })
+
+
+def is_fx_observation(name, args):
+    """No persistent edit intended. Keep authorization and execution barriers intact."""
+    return (name in {"preview_fx_motion", "preview_fx_versions"}
+            or (name == "fx_versions" and args.get("action") == "status"))
+
 
 _EXECUTION_BARRIER_TOOLS = frozenset(
     set(_MUTATING_TOOLS) | {
@@ -180,6 +195,7 @@ def _infer_path_kinds(schema: dict) -> Dict[str, str]:
     }
 
 _COOK_TRIGGERING_TOOLS = frozenset({
+    'build_fx_study', 'revise_fx_layer',
     'connect_nodes', 'set_display_flag', 'set_node_parameter',
     'batch_set_parameters', 'execute_python', 'run_skill', 'cook_sample_frames',
 })
@@ -190,6 +206,7 @@ _COOK_BEFORE_READ_TOOLS = frozenset({
 })
 
 _DEFAULT_HISTORY_QUERY_TOOLS = frozenset({
+    'inspect_fx_controls',
     'get_network_structure', 'get_node_parameters', 'get_parameter_schema', 'inspect_node',
     'get_node_connections', 'suggest_connection', 'preview_node_operation', 'validate_node_network',
     'list_children', 'find_nodes', 'get_geometry_summary', 'get_scene_snapshot',
@@ -602,11 +619,16 @@ class ToolRegistry:
                 and (runtime is None or meta.runtime == runtime)
             }
 
-    def get_execution_semantics(self, name: str) -> Optional[Dict[str, bool]]:
+    def get_execution_semantics(self, name: str, args=None) -> Optional[Dict[str, bool]]:
         """Return registered Houdini execution semantics, or None for unknown tools."""
         with self._lock:
             meta = self._tools.get(name)
-            return meta.execution_semantics() if meta is not None else None
+            if meta is None:
+                return None
+            semantics = meta.execution_semantics()
+            if args is not None and is_fx_observation(name, args):
+                semantics.update(mutating=False, undo=False)
+            return semantics
 
     def list_all(self) -> List[Dict[str, Any]]:
         """列出所有工具元数据（供 UI 显示）"""
@@ -671,6 +693,7 @@ class ToolRegistry:
 
                 # 只读工具默认可去重；异步工具以及实时/轮询/有状态只读工具不参与去重缓存。
                 _no_dedup_readonly = {
+                    "inspect_fx_controls",
                     "visual_review", "capture_viewport", "capture_network",
                     "get_operation_status", "list_operation_receipts", "search_memory",
                 }
@@ -879,7 +902,7 @@ class ToolRegistry:
             'verify_network', 'visual_review',
         },
         'visual': {
-            'visual_review', 'capture_network',
+            'visual_review', 'capture_network', 'visual_trial',
         },
         'camera': {
             'set_viewport_camera', 'capture_viewport', 'get_parameter_schema', 'set_node_parameter',
@@ -934,7 +957,7 @@ class ToolRegistry:
             'preview_node_operation', 'get_node_connections', 'get_network_structure',
         },
         'code': {
-            'execute_python', 'execute_shell', 'inspect_python',
+            'run_isolated_probe', 'execute_python', 'execute_shell', 'inspect_python',
         },
         'search': {
             'web_search', 'fetch_webpage', 'search_local_doc',
@@ -1087,12 +1110,53 @@ class ToolRegistry:
                     pending.append(dep)
         return expanded
 
+    @staticmethod
+    def hom_route(message):
+        """Recommend a workflow only. Tool permissions and confirmations are unchanged."""
+        text = message.lower()
+        if re.search(r'隔离|独立测试|临时场景|沙盒|hython|isolated|sandbox|hom_chain|试参|参数搜索', text):
+            return 'probe'
+        if re.search(r'(?<![a-z0-9_])hom(?![a-z0-9_])|hou\.node|parmtemplategroup', text):
+            return 'hom'
+        writes = re.search(r'创建|生成|搭建|构造|修改|设置|替换|调整|重建|改成|改造|开发|build|generate|create|modify|edit|replace', text)
+        complex_edit = re.search(
+            r'循环|逐个|根据.{0,16}(?:分别|不同|条件)|按.{0,12}分别|跨网络|递归|每个.{0,12}不同|'
+            r'(?:完整|复杂).{0,16}(?:网络|节点链|系统|流程)|(?:pyro|flip|rbd).{0,8}(?:网络|系统|解算)|'
+            r'(?<![a-z0-9_])hda(?![a-z0-9_])|conditional|recursiv|per.node|different values|entire network', text)
+        if writes and (complex_edit or any(int(n) > 25 for n in re.findall(
+                r'(?<!\d)(\d{1,6})\s*(?:个)?\s*(?:节点|nodes?)', text))):
+            return 'hom'
+        from .artist_intent import is_artist_request
+        if is_artist_request(text):
+            return 'artist'
+        return 'native'
+
     def select_tools_for_request(self, user_message: str, mode: str = 'agent',
                                  extra_names: Optional[Iterable[str]] = None) -> List[dict]:
         """Classify a user request and return the smallest useful tool schema set."""
         message = (user_message or "").lower()
         mentioned = {name for name in self.get_tool_names_for_mode(mode)
                      if re.search(r"(?<![a-z0-9_])" + re.escape(name.lower()) + r"(?![a-z0-9_])", message)}
+        if re.search(r'隔离验证|独立验证|后台验证|hython|isolated probe|临时场景|试参|调参实验|参数搜索|sop_search|parameter search|vex|hda', message):
+            mentioned.add('run_isolated_probe')
+        route = self.hom_route(message.split("\n\n", 1)[0])
+        if route == 'hom':
+            mentioned.update({'execute_python', 'get_parameter_schema', 'inspect_node',
+                              'get_network_structure', 'verify_network', 'check_errors'})
+        elif route == 'probe':
+            mentioned.add('run_isolated_probe')
+        from .fx_direction import direction
+        if direction(message.split("\n\n", 1)[0]):
+            mentioned.update({'inspect_frame_range_risk', 'cook_sample_frames', 'inspect_node',
+                              'get_geometry_summary', 'capture_viewport', 'visual_review', 'execute_python',
+                              'fx_versions', 'build_fx_branch', 'preview_fx_motion'})
+        from .artist_intent import is_artist_request
+        if is_artist_request(message.split("\n\n", 1)[0]):
+            mentioned.update({'inspect_fx_controls', 'get_parameter_schema', 'build_fx_branch', 'fx_versions', 'preview_fx_motion', 'revise_fx_layer', 'preview_fx_versions', 'build_fx_study'})
+        if re.search(r'跨帧|多帧|视觉调参|视觉对比|对比效果|视觉迭代|观察效果|视觉试验|visual trial|visual_trial|compare variants|flicker', message):
+            mentioned.update({'visual_trial', 'get_parameter_schema', 'inspect_frame_range_risk', 'set_node_parameter'})
+        if re.search(r'跨帧|跳变|闪烁|断帧|多帧检查|fx_review|flicker|frame.to.frame', message):
+            mentioned.update({'cook_sample_frames', 'inspect_frame_range_risk'})
         return self.get_tools_for_intent(
             self.classify_intent(user_message or ""), mode=mode, extra_names=mentioned | set(extra_names or ())
         )

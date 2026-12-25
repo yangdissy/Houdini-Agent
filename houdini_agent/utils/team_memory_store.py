@@ -37,7 +37,7 @@ from .memory_sqlite import (
     read_embedding_metadata,
     write_embedding_metadata,
 )
-from .team_memory_document import MAX_DIAGNOSTICS, parse_team_export_file
+from .team_memory_document import MAX_DIAGNOSTICS, parse_team_export_file, shared_text_eligibility
 from .team_memory_lock import publication_lock
 
 _TEAM_DB_DIR = Path(__file__).parent.parent.parent / "cache" / "memory" / "team"
@@ -288,6 +288,8 @@ class TeamMemoryStore:
                 ).fetchall()
         scored = []
         for row in rows:
+            if not shared_text_eligibility(row[1], "semantic")[0]:
+                continue
             emb_blob = row[5]
             if not emb_blob:
                 continue
@@ -318,6 +320,8 @@ class TeamMemoryStore:
             ).fetchall()
         scored = []
         for row in rows:
+            if not shared_text_eligibility((row[1] or "") + "\n" + (row[2] or ""), "procedural")[0]:
+                continue
             emb_blob = row[5]
             if not emb_blob:
                 continue

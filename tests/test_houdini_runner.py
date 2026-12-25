@@ -55,3 +55,42 @@ def test_timeout_preserves_artifacts(tmp_path):
     assert result.status == "timeout"
     assert result.artifact_dir is not None
     assert (result.artifact_dir / "manifest.json").is_file()
+
+
+def test_cancel_stops_worker_before_return(tmp_path):
+    import json
+    import subprocess
+    from unittest.mock import patch
+    from houdini_agent.utils import isolated_runner
+    processes = []
+    start = subprocess.Popen
+
+    def capture(*args, **kwargs):
+        proc = start(*args, **kwargs)
+        processes.append(proc)
+        return proc
+
+    runner = IsolatedProcessRunner(tmp_path / 'cancel', timeout=10)
+    with patch.object(isolated_runner.subprocess, 'Popen', side_effect=capture):
+        run = runner.run(Path(sys.executable), [str(WORKER), 'hang'], repository_root=REPO_ROOT,
+                         cancelled=lambda: True)
+    assert run.status == 'cancelled' and processes[0].poll() is not None
+    assert json.loads((run.artifact_dir / 'manifest.json').read_text())['status'] == 'cancelled'
+
+
+def test_probe_denies_code_paths_and_invalid_modes():
+    from houdini_agent.utils.isolated_probe import run_probe
+    from houdini_agent.utils.ai_client import HOUDINI_TOOLS
+    from houdini_agent.utils.tool_registry import ToolRegistry
+    registry = ToolRegistry()
+    registry.register_core_tools(HOUDINI_TOOLS)
+    name = 'run_isolated_probe'
+    meta = registry.get_meta(name)
+    assert meta.runtime == 'local' and meta.requires_confirmation and not meta.external_mcp_visible
+    assert name in {s['function']['name'] for s in registry.select_tools_for_request('隔离验证 VEX')}
+    for mode in ('ask', 'plan_planning'):
+        assert not registry.authorize_dispatch(name, mode, 'local')['allowed']
+    for args in [dict(fixture='python'), dict(fixture='vex_points', code='x'),
+                 dict(fixture='hda_roundtrip', path='x'), dict(fixture='vex_points', scale=True),
+                 dict(fixture='vex_points', scale=101)]:
+        assert run_probe(args, lambda: False)['error'].startswith('Invalid')

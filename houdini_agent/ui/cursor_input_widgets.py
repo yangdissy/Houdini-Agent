@@ -576,6 +576,7 @@ class ChatInput(QtWidgets.QPlainTextEdit):
     """
     
     sendRequested = QtCore.Signal()
+    videoDropped = QtCore.Signal(str)
     imageDropped = QtCore.Signal(QtGui.QImage)  # 粘贴或拖拽图片时触发
     atTriggered = QtCore.Signal(str, QtCore.QRect)  # @ 触发补全: (当前前缀, 光标矩形)
     slashTriggered = QtCore.Signal(str, QtCore.QRect)  # / 触发补全: (当前前缀, 光标矩形)
@@ -1070,6 +1071,11 @@ class ChatInput(QtWidgets.QPlainTextEdit):
                 if url.isLocalFile():
                     import os
                     ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    from houdini_agent.utils.fx_reference import FORMATS
+                    if ext in FORMATS:
+                        self.videoDropped.emit(url.toLocalFile())
+                        event.acceptProposedAction()
+                        return
                     if ext in _IMG_EXTS:
                         img = QtGui.QImage(url.toLocalFile())
                         if not img.isNull():

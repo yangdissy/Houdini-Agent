@@ -99,13 +99,18 @@ class PlanMixin:
             binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
             options = {'selection_binding': binding} if binding is not None else {}
             plan_data = self._get_plan_manager().create_plan(session_id, kwargs, **options)
+            run = getattr(self, '_harness_state', None)
+            automatic = (getattr(run, 'yolo_mode', False) is True and run.session_id == session_id
+                         and self._registry_execution_mode() == 'plan_planning')
+            if automatic:
+                run.yolo_plan_id = plan_data["plan_id"]
             self._planCreated.emit(session_id)
             return {
                 "success": True,
                 "plan_id": plan_data["plan_id"],
                 "quality": plan_data["quality"],
-                "status": "awaiting_confirmation",
-                "result": f"Plan '{plan_data.get('title', '')}' created with {len(plan_data.get('steps', []))} steps. Waiting for user confirmation."
+                "status": "queued_for_execution" if automatic else "awaiting_confirmation",
+                "result": "Plan saved. End planning now. YOLO will start execution automatically." if automatic else f"Plan '{plan_data.get('title', '')}' created with {len(plan_data.get('steps', []))} steps. Waiting for user confirmation."
             }
         except PlanQualityError as exc:
             return {"success": False, "error_kind": "plan_quality", "error": str(exc),
@@ -135,6 +140,7 @@ class PlanMixin:
             step = next(item for item in plan["steps"] if item["id"] == step_id)
             state = {
                 "step_id": step_id, "status": status, "plan_status": plan["status"],
+                "task_acceptance": plan.get("task_acceptance", {"status": "unverified"}),
                 "verification": step["verification"], "evidence": step.get("evidence", []),
                 "ready_step_ids": [item["id"] for item in PlanRuntime().next_ready_steps(plan)],
                 "blocked_step_ids": [item["id"] for item in PlanRuntime().blocked_steps(plan)],
@@ -154,7 +160,7 @@ class PlanMixin:
                 return {
                     **state,
                     "success": True,
-                    "result": f"Step {step_id} updated to '{status}'. Plan complete! ({done_count}/{total} done, {error_count} errors)"
+                    "result": f"Step {step_id} updated to '{status}'. All steps done ({done_count}/{total}, {error_count} errors). Final acceptance pending. Check approved targets after the last write."
                 }
 
             # 返回进度信息，让 AI 知道还有多少步骤要做
@@ -203,6 +209,10 @@ class PlanMixin:
         return evidence
 
     def _handle_ask_question(self, kwargs: dict) -> dict:
+        if getattr(getattr(self, '_harness_state', None), 'yolo_mode', False) is True:
+            return {"success": False, "status": "skipped", "answers": {}, "error_kind": "skipped",
+                    "error": "YOLO has no interactive answers. Use reversible defaults within scope. "
+                             "Do not invent consent or repeat questions. Report missing prerequisites."}
         questions = kwargs.get('questions', [])
         try:
             validate_plan_questions(questions)
@@ -473,15 +483,33 @@ class PlanMixin:
         """主线程：更新 PlanViewer 卡片中的步骤状态"""
         if not session_id or session_id != self._session_id:
             return
-        self._restore_plan_projection()
+        plan = self._restore_plan_projection()
         if self._active_plan_viewer and self._projected_plan_key == (session_id, plan_id):
             try:
-                self._active_plan_viewer.update_step_status(step_id, status, result_summary)
+                if plan and plan.get('plan_id') == plan_id and hasattr(self._active_plan_viewer, '_plan'):
+                    self._active_plan_viewer._plan['task_acceptance'] = plan.get('task_acceptance', {})
+                if step_id:
+                    self._active_plan_viewer.update_step_status(step_id, status, result_summary)
+                else:
+                    self._active_plan_viewer._refresh_ui()
             except Exception as e:
                 print(f"[Plan] Update step UI error: {e}")
 
-    def _on_plan_confirmed(self, plan_data: dict):
-        """用户点击 Confirm 按钮 → 启动执行阶段"""
+    def _continue_yolo_plan(self, session_id, result):
+        # Consume the exact draft produced by this completed planning run only once.
+        run = self._harness_state
+        plan_id, run.yolo_plan_id = run.yolo_plan_id, ""
+        if (not plan_id or run.yolo_mode is not True or self._yolo_mode is not True
+                or not session_id or session_id != run.session_id or session_id != self._session_id
+                or result.get("ok") is not True or result.get("stopped") or result.get("stop_reason")
+                or run.audit_state.get("degraded") or self.client.is_stop_requested()
+                or getattr(self, "_pending_user_switch", None)):
+            self._addStatus.emit(tr("ai.yolo_plan_skipped"))
+            return
+        self._on_plan_confirmed({"session_id": session_id, "plan_id": plan_id}, automatic=True)
+
+    def _on_plan_confirmed(self, plan_data: dict, *, automatic=False):
+        """Start execution through the same identity, selection and quality gates."""
         from .runtime_state_mixin import run_admission_closed
         if run_admission_closed(self):
             return
@@ -498,6 +526,9 @@ class PlanMixin:
             return
         except Exception as exc:
             print(f"[Plan] Confirm failed: {exc}")
+            if automatic:
+                self._addStatus.emit(tr("ai.yolo_plan_skipped"))
+                return
             QtWidgets.QMessageBox.critical(
                 self,
                 "Plan Confirm Failed",
@@ -516,7 +547,8 @@ class PlanMixin:
 
         # A model-generated plan title is not user consent to capture a panel.
         user_message = self._latest_user_message()
-        exec_msg = tr('ai.plan_confirmed_msg', plan_data.get('title', 'Plan'))
+        exec_msg = tr('ai.yolo_plan_msg' if automatic else 'ai.plan_confirmed_msg',
+                      plan_data.get('title', 'Plan'))
         self._conversation_history.append({
             'role': 'user', 'content': exec_msg
         })
@@ -561,6 +593,7 @@ class PlanMixin:
         """每次 Plan 执行开始前调用，重置续接计数器。"""
         self._plan_resume_count: int = 0
         self._last_resume_done_count: int = -1
+        self._reviewed_revision = None
 
     def _check_plan_resume(self):
         """检查 Plan 是否有未完成步骤，返回续接消息字符串或 None。
@@ -571,7 +604,7 @@ class PlanMixin:
 
         退出条件（返回 None，不再续接）：
           - 续接次数已达 _MAX_PLAN_RESUMES
-          - 所有步骤已完成（done_count >= total）
+          - 全部步骤已执行，且无需复核或相同写入版本已复核
           - done_count 未增长（AI 卡死，防死循环）
           - 无 pending/running 步骤
 
@@ -594,7 +627,13 @@ class PlanMixin:
             total = len(steps)
 
             if done_count >= total:
-                return None  # 全部完成，正常结束
+                evidence = getattr(getattr(self, '_run_progress', None), 'evidence', None)
+                if (evidence and evidence.checks and evidence.report()['status'] != 'passed'
+                        and self._reviewed_revision != evidence.writes):
+                    self._reviewed_revision = evidence.writes
+                    self._plan_resume_count += 1
+                    return evidence.review_prompt()
+                return None
 
             # done_count 未增长 → AI 卡死，停止防死循环
             if done_count == self._last_resume_done_count:

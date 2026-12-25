@@ -247,7 +247,7 @@ class HoudiniMainThreadExecutor:
         error_formatter: Callable[[Exception], str],
     ) -> ToolResult:
         result: ToolResult = {"success": False, "error": "Unknown error"}
-        semantics = self._tool_semantics(tool_name)
+        semantics = self._tool_semantics(tool_name, kwargs)
         use_undo_group = semantics["undo"]
 
         self._set_manual_mode_for_cook_guard(tool_name, semantics["cook_triggering"])
@@ -286,29 +286,40 @@ class HoudiniMainThreadExecutor:
 
         return result
 
+    def operation_reference(self, correlation_id):
+        """Public receipt for a live single-tool observation. Batches have no individual receipt."""
+        with self._receipt_lock:
+            return self._receipt_ids_by_correlation.get(correlation_id)
+
     def attach_result(self, operation_id, result):
         success = bool(isinstance(result, dict) and result.get("success"))
+        partial = bool(isinstance(result, dict) and result.get("partial"))
         self._update_receipt(
             operation_id,
-            state="completed" if success else "failed",
-            success=success,
+            state="completed" if success and not partial else "failed",
+            success=success and not partial,
             result_available=True,
             thread_still_running=False,
             scene_consistency="known",
-            error_code="" if success else "tool_failed",
-            error_detail="" if success else self._extract_error_detail(result),
+            error_code="partial_batch" if partial else ("" if success else "tool_failed"),
+            error_detail=("部分写入，请回读现场，禁止整批重放" if partial else
+                          "" if success else self._extract_error_detail(result)),
         )
         return {"operation_id": operation_id, "result": result}
 
-    def get_operation_status(self, operation_id: str) -> Optional[dict]:
+    def get_operation_status(self, operation_id: str, *, session_id: Optional[str] = None) -> Optional[dict]:
         with self._receipt_lock:
             receipt = self._receipts.get(str(operation_id or ""))
+            if session_id is not None and (not session_id or not receipt or receipt.get('session_id') != session_id):
+                return None
             return dict(receipt) if receipt is not None else None
 
-    def list_operation_receipts(self, limit: int = 20) -> List[dict]:
+    def list_operation_receipts(self, limit: int = 20, *, session_id: Optional[str] = None) -> List[dict]:
         bounded_limit = min(100, max(1, int(limit)))
         with self._receipt_lock:
-            receipts = sorted(self._receipts.values(), key=lambda item: item["updated_at"])
+            scoped = (receipt for receipt in self._receipts.values()
+                      if session_id is None or (session_id and receipt.get("session_id") == session_id))
+            receipts = sorted(scoped, key=lambda item: item["updated_at"])
             return [dict(item) for item in receipts[-bounded_limit:]]
 
     def _create_receipt(
@@ -523,10 +534,10 @@ class HoudiniMainThreadExecutor:
             return item
 
     @staticmethod
-    def _tool_semantics(tool_name: str) -> Dict[str, bool]:
+    def _tool_semantics(tool_name: str, args=None) -> Dict[str, bool]:
         try:
             from ..utils.tool_registry import get_tool_registry
-            semantics = get_tool_registry().get_execution_semantics(tool_name)
+            semantics = get_tool_registry().get_execution_semantics(tool_name, args)
             if semantics is not None:
                 return semantics
         except Exception:

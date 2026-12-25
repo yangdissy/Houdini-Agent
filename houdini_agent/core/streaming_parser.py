@@ -31,6 +31,29 @@ class StreamingParserMixin:
     # 信号处理入口（由 AITab 信号连接到这里）
     # ------------------------------------------------------------------
 
+    def _stream_attempt(self, reset):
+        """Worker-side state. Send the visual boundary in order with other queued chunks."""
+        from copy import copy
+        fields = ('_output_buffer', '_current_output_tokens', '_thinking_stream_parser',
+                  '_thinking_needs_finalize', '_is_first_content_chunk')
+        if not reset:
+            self._stream_checkpoint = {key: copy(getattr(self, key)) for key in fields if hasattr(self, key)}
+        else:
+            for key, value in getattr(self, '_stream_checkpoint', {}).items():
+                setattr(self, key, copy(value))
+        self._streamAttempt.emit(self._agent_session_id or '', reset)
+
+    @QtCore.Slot(str, bool)
+    def _on_stream_attempt(self, session_id, reset):
+        if not session_id or session_id != self._agent_session_id:
+            return
+        response = response_for_output(self)
+        if response:
+            try:
+                response.stream_attempt(reset)
+            except RuntimeError:
+                pass  # Panel closed during the request.
+
     def _on_append_content(self, text: str):
         """处理内容追加（主线程槽函数）
 

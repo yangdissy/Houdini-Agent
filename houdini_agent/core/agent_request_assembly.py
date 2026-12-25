@@ -50,10 +50,13 @@ class ToolExposureState:
     def __init__(self, registry, initial_tools: Sequence[dict], mode: str = "agent",
                  use_web: bool = True, supports_vision: bool = True,
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
-                 capture_permission: Optional[CapturePermission] = None):
+                 capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
+                 yolo_mode: bool = False):
         from houdini_agent.utils.token_optimizer import TokenOptimizer
 
         self.registry = registry
+        self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
+        self._preferred = {"hom": "execute_python", "probe": "run_isolated_probe", "artist": "inspect_fx_controls"}.get(hom_route)
         self.mode = mode
         self.use_web = use_web
         self.supports_vision = supports_vision
@@ -76,7 +79,23 @@ class ToolExposureState:
             elif mode == "plan_executing":
                 minimum.add("update_plan_step")
             minimum = registry._expand_tool_dependencies(minimum)
-            self._names = [name for name in self._names if name in minimum and self._allowed(name)]
+            available = self._names
+            self._names = [name for name in available if name in minimum and self._allowed(name)]
+            if self._preferred in available:
+                # Retain the requested route only if it fits with discovery and dependencies.
+                keep = registry._expand_tool_dependencies(minimum | {self._preferred})
+                candidate = [n for n in available if n in keep and self._allowed(n)]
+                if self._counter([], tools=self._schemas(candidate)) <= self.max_schema_tokens:
+                    self._names = candidate
+            if self._preferred == "inspect_fx_controls":
+                for name in ("inspect_frame_range_risk", "cook_sample_frames", "capture_viewport",
+                             "fx_versions", "build_fx_branch", "build_fx_study", "revise_fx_layer", "preview_fx_motion", "preview_fx_versions", "execute_python"):
+                    if name in available and name not in self._names and self._allowed(name):
+                        needed = registry._expand_tool_dependencies({name})
+                        candidate = self._names + [n for n in available if n in needed and n not in self._names
+                                                   and self._allowed(n)]
+                        if self._counter([], tools=self._schemas(candidate)) <= self.max_schema_tokens:
+                            self._names = candidate
             tokens = self._counter([], tools=self.snapshot())
             self._record({"event_type": "tool_exposure", "action": "initial_budget_fallback",
                           "initial_schema_tokens": initial_tokens, "max_schema_tokens": self.max_schema_tokens,
@@ -87,6 +106,8 @@ class ToolExposureState:
                 raise ValueError(f"The minimum tool schemas exceed the request tool budget ({tokens} > {self.max_schema_tokens})")
 
     def _allowed(self, name: str) -> bool:
+        if self.yolo_mode and name == "ask_question":
+            return False
         if self.registry.policy.error or not self.registry.is_tool_allowed_in_mode(name, self.mode):
             return False
         if name in CAPTURE_TOOLS and self.capture_permission is not None:
@@ -94,13 +115,23 @@ class ToolExposureState:
                 return False
         if not self.use_web and name in {"web_search", "fetch_webpage"}:
             return False
-        return self.supports_vision or name not in ("visual_review", "capture_network")
+        return self.supports_vision or name not in ("visual_review", "capture_network", "visual_trial", "preview_fx_motion", "preview_fx_versions")
 
     def _schemas(self, names: Sequence[str]) -> List[dict]:
         from houdini_agent.utils.ultra_optimizer import UltraOptimizer
 
         schemas = [self.registry.get_meta(name).schema for name in names if self._allowed(name)]
-        return finalize_tools(UltraOptimizer.optimize_tool_definitions(schemas), [], self.supports_vision)
+        tools = UltraOptimizer.optimize_tool_definitions(schemas)
+        for tool in tools:
+            function = tool["function"]
+            if self._preferred and function["name"] == self._preferred:
+                hint = ("For an authorized complex edit, prefer one checked HOM script. "
+                        if self._preferred == "execute_python" else
+                        "For existing FX, trace the output and constraints before editing. "
+                        if self._preferred == "inspect_fx_controls" else
+                        "For supported experiments, prefer a synthetic check without editing the current HIP. ")
+                function["description"] = hint + function.get("description", "")
+        return finalize_tools(tools, [], self.supports_vision)
 
     def snapshot(self) -> List[dict]:
         with self._lock:
@@ -157,6 +188,10 @@ class ToolExposureState:
         if result.get("audit_call_id"):
             self._record({"event_type": "tool_call_link", "tool": name,
                           "call_id": result["audit_call_id"], "provider_tool_call_id": provider_tool_call_id})
+
+    def record_fx_review(self, action, **fields):
+        """Record decisions and quality flags only, never arguments, paths or image bytes."""
+        self._record(dict(fields, event_type="fx_review", action=action))
 
     def _record(self, record: dict) -> None:
         if self._record_event is not None:
@@ -339,7 +374,7 @@ def finalize_tools(
     degraded = []
     for tool in tools:
         tool_name = tool.get('function', {}).get('name')
-        if tool_name in ('visual_review', 'capture_network'):
+        if tool_name in ('visual_review', 'capture_network', 'visual_trial', 'preview_fx_motion', 'preview_fx_versions'):
             continue
         if tool_name == 'capture_viewport':
             tool = copy.deepcopy(tool)

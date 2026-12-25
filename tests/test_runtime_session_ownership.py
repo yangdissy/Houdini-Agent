@@ -476,7 +476,10 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
                  [(runtime._harness_state.run_id, 'failed', 'RuntimeError: stop before provider')] * 3)
         self.assertEqual(runtime.client.agent_loop_auto.call_count, 3)
         self.assertEqual(runtime._get_context_reminder.call_count, 3)
-        self.assertEqual(runtime.client.agent_loop_auto.call_args.kwargs['state_context'], 'todo snapshot')
+        context = runtime.client.agent_loop_auto.call_args.kwargs['state_context']()
+        self.assertEqual(context.splitlines()[0], 'todo snapshot')
+        self.assertIn('Host observations', context)
+        self.assertNotIn('from B', context)
         self.assertEqual([call.kwargs['initial_actual_tokens'] for call in runtime.client.agent_loop_auto.call_args_list],
                  [123] * 3)
         runtime._maintain_sleep_memory.assert_not_called()

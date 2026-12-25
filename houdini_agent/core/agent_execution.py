@@ -17,16 +17,22 @@ class ExecutionEvents:
     delta: Callable[[str, str, str], None]
     iteration: Callable[[int], None]
     compacted: Callable[[dict], None]
+    attempt: Optional[Callable[[bool], None]] = None
 
 
-def _single_agent_resume_callback():
-    resumed = False
+def _single_agent_resume_callback(evidence=None):
+    previous = -1
+    reviews = 0
 
     def _check_incomplete():
-        nonlocal resumed
-        if resumed:
+        nonlocal previous, reviews
+        revision = evidence.writes if evidence is not None else 0
+        if reviews >= 2 or revision == previous:
             return None
-        resumed = True
+        previous = revision
+        reviews += 1
+        if evidence is not None:
+            return evidence.review_prompt()
         return (
             "[Execution Check] Re-check the user's original request against the tool results. "
             "If every requested change is complete and verified, give the final answer now. "
@@ -41,25 +47,46 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
                           enable_thinking: bool, supports_vision: bool, context_limit: int,
                           events: ExecutionEvents, tool_exposure: ToolExposureState, run_limits: dict,
                           plan_resume: Optional[Callable], initial_actual_tokens: int, state_context: str,
-                          auto_visual_review: bool = True, user_message: str = '') -> dict:
+                          auto_visual_review: bool = True, user_message: str = '', evidence=None,
+                          reasoning_effort: Optional[str] = None) -> dict:
+    attempt = events.attempt if isinstance(events, ExecutionEvents) else None
+    reasoning = {'reasoning_effort': reasoning_effort} if reasoning_effort else {}
     if mode == 'ask' and not request.tools:
         events.generating()
         result = {'ok': True, 'content': '', 'tool_calls_history': [], 'iterations': 1, 'usage': {}}
+        # A UI that supports rollback can stream. Other callers get only committed text.
+        if attempt:
+            attempt(False)
+        pending = []
         for chunk in client.chat_stream(messages=request.messages, model=model, provider=provider,
-                                        tools=None, max_tokens=None):
+                                        tools=None, max_tokens=None, enable_thinking=enable_thinking,
+                                        **reasoning):
             kind = chunk.get('type')
             if client.is_stop_requested() or kind == 'stopped':
                 return {'ok': False, 'stopped': True}
-            if kind == 'content':
+            if kind == 'attempt_reset':
+                if attempt:
+                    attempt(True)
+                pending.clear()
+                result.update(content='', usage={})
+            elif kind == 'content':
                 content = chunk.get('content', '')
                 result['content'] += content
-                events.content(content)
+                if attempt:
+                    events.content(content)
+                else:
+                    pending.append((events.content, content))
             elif kind == 'thinking':
-                events.thinking(chunk.get('content', ''))
+                if attempt:
+                    events.thinking(chunk.get('content', ''))
+                else:
+                    pending.append((events.thinking, chunk.get('content', '')))
             elif kind == 'done' and chunk.get('usage'):
                 result['usage'] = chunk['usage']
             elif kind == 'error':
                 return {'ok': False, 'error': chunk.get('error')}
+        for emit, value in pending:
+            emit(value)
         return result
 
     if mode == 'ask':
@@ -70,8 +97,7 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
         options = dict(run_limits, on_plan_incomplete=plan_resume)
     elif mode == 'agent':
         options = dict(run_limits)
-        if client._supports_function_calling(provider, model):
-            options['on_incomplete'] = _single_agent_resume_callback()
+        options['on_incomplete'] = _single_agent_resume_callback(evidence)
     else:
         raise ValueError('Unknown execution mode: %s' % mode)
     if mode in ('agent', 'plan_executing') and auto_visual_review:
@@ -79,11 +105,20 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
         if permission is None:  # Legacy prepared requests have no snapshot.
             permission = capture_permission_for_request(auto_visual_review, user_message, mode)
         if permission.auto_gate:
+            from ..utils.fx_direction import direction
+            hooks = {}
+            if isinstance(tool_exposure, ToolExposureState) and direction(user_message):
+                hooks['record_fx'] = tool_exposure.record_fx_review
             options['visual_gate'] = VisualAcceptance(
-                supports_vision, user_message, allowed_tools=permission.allowed_tools,
+                supports_vision, user_message, allowed_tools=permission.allowed_tools, **hooks
             )
+            gate = options['visual_gate']
+            if supports_vision and direction(user_message) and gate.vision and gate.fx.route:
+                gate.fx.comparator.attach(request.messages)
     if mode != 'ask':
         options['on_tool_args_delta'] = events.delta
+    if attempt:
+        options['on_attempt_reset'] = lambda: attempt(True)
     return client.agent_loop_auto(
         messages=request.messages, model=model, provider=provider, max_tokens=None,
         tools_override=request.tools, tool_exposure=tool_exposure, context_limit=context_limit,
@@ -91,5 +126,5 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
         initial_actual_tokens=initial_actual_tokens, state_context=state_context,
         on_content=events.content, on_thinking=events.thinking, on_tool_call=events.tool_call,
         on_tool_result=events.tool_result, on_iteration_start=events.iteration,
-        on_compacted=events.compacted, **options,
+        on_compacted=events.compacted, **reasoning, **options,
     )

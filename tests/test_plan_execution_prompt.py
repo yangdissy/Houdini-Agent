@@ -27,6 +27,20 @@ class PlanExecutionPromptTest(unittest.TestCase):
         self.assertIn('missing caches only need annotation', english)
         self.assertIn('outside the confirmed plan', english)
 
+    def test_yolo_planning_hides_interactive_tools_and_keeps_quality_requirements(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.utils.tool_registry import get_tool_registry
+        from houdini_agent.utils.plan_manager import PLAN_TOOL_ASK_QUESTION, PLAN_TOOL_CREATE
+        for table in (_ZH, _EN):
+            self.assertNotIn("ask_question", table["ai.yolo_planning_prompt"])
+            self.assertIn("DAG", table["ai.yolo_planning_prompt"])
+            self.assertIn("evidence_refs", table["ai.yolo_execution_prompt"])
+        exposure = ToolExposureState(get_tool_registry(), [PLAN_TOOL_ASK_QUESTION, PLAN_TOOL_CREATE],
+                                     mode="plan_planning", yolo_mode=True)
+        exposure.load("ask_question")
+        self.assertIn("create_plan", exposure.exposed_names())
+        self.assertNotIn("ask_question", exposure.exposed_names())
+
     def test_plan_contracts_match_structured_outcomes(self):
         from houdini_agent.utils.plan_manager import PLAN_TOOL_ASK_QUESTION, PLAN_TOOL_CREATE, PLAN_TOOL_UPDATE_STEP
         questions = PLAN_TOOL_ASK_QUESTION["function"]["parameters"]["properties"]["questions"]

@@ -73,6 +73,8 @@ def uses_native_thinking(provider: str, model: str, enable_thinking: bool = True
         return False
     provider_id = (provider or "openai").lower()
     caps = model_capabilities(model)
+    if provider_id == "of3d" and model.startswith("gpt-"):
+        return True
     if caps.reasoning or caps.omit_temperature:
         return True
     if protocol_for(provider_id, model) == "anthropic":
@@ -100,6 +102,7 @@ def normalize_openai_parameters(
     max_tokens: Optional[int],
     enable_thinking: bool,
     tools_present: bool,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return only capability-dependent OpenAI-compatible payload parameters."""
     provider_id = (provider or "openai").lower()
@@ -127,5 +130,14 @@ def normalize_openai_parameters(
         parameters["thinking"] = {"type": "enabled"}
         if capabilities.deepseek_v4_pro:
             parameters["reasoning_effort"] = "high"
+
+    if provider_id == "deepseek" and reasoning_effort:
+        from .reasoning_effort import level_for_request
+        effort = level_for_request(provider_id, model, reasoning_effort)
+        if effort:
+            parameters.pop("reasoning_effort", None)
+            parameters["thinking"] = {"type": "disabled" if effort == "off" else "enabled"}
+            if effort not in ("off", "default"):
+                parameters["reasoning_effort"] = effort
 
     return parameters

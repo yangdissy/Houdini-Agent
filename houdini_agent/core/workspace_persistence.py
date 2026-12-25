@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Pure-Python workspace manifest and transactional file persistence."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
+from ..utils.team_memory_lock import publication_lock
 from .cache_records import SessionCacheRecord
 from .session_state import SessionState
 
@@ -106,19 +108,84 @@ def replace_file(source: Path, target: Path) -> None:
     os.replace(str(source), str(target))
 
 
+def _revision(record: dict) -> str:
+    data = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(data.encode('utf-8')).hexdigest()
+
+
+def _read_record(path):
+    try:
+        return json.loads(path.read_bytes().decode('utf-8'))
+    except FileNotFoundError:
+        return None
+
+
+def _merge_tabs(cache_dir, tabs, versions):
+    """Retain tabs this window never opened, or another writer changed before close."""
+    if versions is None:
+        return list(tabs)
+    manifest = _read_record(cache_dir / MANIFEST_NAME) or {}
+    cleared = _clear_token(cache_dir)
+    if cleared and manifest.get('supersedes_clear') != cleared:
+        return list(tabs)
+    merged = list(tabs)
+    present = {t['session_id'] for t in tabs}
+    for item in manifest.get('tabs', []):
+        sid = item['session_id']
+        if sid in present:
+            continue
+        if sid in versions:
+            current = _read_record(cache_dir / f'session_{sid}.json')
+            if current is None or _revision(current) == versions[sid]:
+                continue
+        merged.append(item)
+    return merged
+
+
+def _remove_unchanged(cache_dir, ids, versions, published):
+    keep = {tab['session_id'] for tab in published}
+    for sid in ids:
+        if sid in keep:
+            continue
+        target = cache_dir / f'session_{sid}.json'
+        try:
+            if versions is not None and sid in versions:
+                current = _read_record(target)
+                if current is not None and _revision(current) != versions[sid]:
+                    continue
+            target.unlink(missing_ok=True)
+            if versions is not None:
+                versions.pop(sid, None)
+        except OSError:
+            pass
+
+
 def write_manifest(cache_dir: Path, manifest_tabs: Sequence[dict], requested_id: str,
-                   indent: int = 2) -> None:
-    atomic_write_json(cache_dir / MANIFEST_NAME, _manifest_for_save(cache_dir, manifest_tabs, requested_id), indent)
-    _update_clear_marker(cache_dir, bool(manifest_tabs))
+                   indent: int = 2, *, versions=None, removed=()) -> None:
+    target = cache_dir / MANIFEST_NAME
+    with publication_lock(target):
+        tabs = _merge_tabs(cache_dir, manifest_tabs, versions)
+        atomic_write_json(target, _manifest_for_save(cache_dir, tabs, requested_id), indent)
+        _remove_unchanged(cache_dir, removed, versions, tabs)
+        _update_clear_marker(cache_dir, bool(tabs))
 
 
 def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                    tabs: Sequence[Tuple[str, str]], requested_id: str,
-                   replace: Callable[[Path, Path], None] = replace_file) -> bool:
+                   replace: Callable[[Path, Path], None] = replace_file, *, versions=None,
+                   conflicts=None) -> bool:
+    # Include the read, publication, rollback and empty-session cleanup in one lock.
+    with publication_lock(cache_dir / MANIFEST_NAME):
+        return _save_locked(cache_dir, states, tabs, requested_id, replace, versions, conflicts)
+
+
+def _save_locked(cache_dir, states, tabs, requested_id, replace, versions, conflicts):
     """暂存变更的记录，先发布会话，再发布清单；发布失败时回滚。"""
     manifest_tabs = []
     staged_files = []
-    empty_files = []
+    empty_ids = []
+    revisions = {}
+    archived = []
     manifest_target = cache_dir / MANIFEST_NAME
     staged_manifest = None
 
@@ -131,18 +198,44 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                 continue
             target = cache_dir / f'session_{sid}.json'
             if not state.conversation_history:
-                empty_files.append(target)
+                empty_ids.append(sid)
                 continue
             record = state.to_cache_record().to_cache_data()
+            existing = _read_record(target)
+            baseline = versions.get(sid) if versions is not None else None
+            current = _revision(record)
+            if baseline and existing is None:
+                # Another window deliberately removed this tab. Do not resurrect it on exit.
+                if current != baseline:
+                    archive = cache_dir / f'archive_conflict_{sid}_{current[:20]}.json'
+                    if not archive.exists():
+                        atomic_write_json(archive, record)
+                        archived.append(archive.name)
+                continue
             manifest_tabs.append({'session_id': sid, 'tab_label': label, 'file': target.name})
-            try:
-                existing = json.loads(target.read_bytes().decode('utf-8'))
-            except FileNotFoundError:
-                pass
-            else:
+            if existing is not None:
                 if _same_json_value(existing, record):
+                    revisions[sid] = current
                     continue
+                remote = _revision(existing)
+                if baseline != remote:
+                    if baseline == current:
+                        continue
+                    old = existing.get('conversation_history', [])
+                    new = record['conversation_history']
+                    same_origin = existing.get('created_at') == record.get('created_at')
+                    if same_origin and len(old) > len(new) and _same_json_value(old[:len(new)], new):
+                        continue
+                    # Diverged histories, or competing changes to the same turn's metadata.
+                    if not (same_origin and _same_json_value(old, new[:len(old)]) and
+                            (len(new) > len(old) or not baseline)):
+                        archive = cache_dir / f'archive_conflict_{sid}_{remote[:20]}.json'
+                        if not archive.exists():
+                            atomic_write_json(archive, existing)
+                            archived.append(archive.name)
+            revisions[sid] = current
             staged_files.append((_stage_json(target, record), target, record))
+        manifest_tabs = _merge_tabs(cache_dir, manifest_tabs, versions)
         staged_manifest = _stage_json(manifest_target, _manifest_for_save(cache_dir, manifest_tabs, requested_id))
 
         for staged, target, record in staged_files:
@@ -152,13 +245,6 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
             except FileNotFoundError:
                 backup = None
             else:
-                history = record['conversation_history']
-                saved_history = existing.get('conversation_history', [])
-                if (existing.get('session_id') == record['session_id']
-                        and existing.get('created_at') == record['created_at']
-                        and len(saved_history) > len(history)
-                        and _same_json_value(saved_history[:len(history)], history)):
-                    continue
                 shutil.copy2(str(target), str(backup))
             backups.append((target, backup))
             replace(staged, target)
@@ -193,17 +279,21 @@ def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
             if backup is not None and backup not in retained_backups and backup.exists():
                 backup.unlink()
 
-    for path in empty_files:
-        try:
-            if path.exists():
-                path.unlink()
-        except OSError:
-            pass
+    if versions is not None:
+        versions.update(revisions)
+    if conflicts is not None:
+        conflicts.extend(archived)
+    _remove_unchanged(cache_dir, empty_ids, versions, manifest_tabs)
     _update_clear_marker(cache_dir, bool(manifest_tabs))
     return bool(manifest_tabs)
 
 
-def load_restore_plan(cache_dir: Path, orphan_scan: Optional[bool] = None) -> WorkspaceRestorePlan:
+def load_restore_plan(cache_dir: Path, orphan_scan: Optional[bool] = None, *, versions=None) -> WorkspaceRestorePlan:
+    with publication_lock(cache_dir / MANIFEST_NAME):
+        return _load_locked(cache_dir, orphan_scan, versions)
+
+
+def _load_locked(cache_dir, orphan_scan, versions):
     """Load plain records according to the existing clear-marker/orphan policy."""
     manifest_path = cache_dir / MANIFEST_NAME
     has_clear_marker = (cache_dir / CLEAR_MARKER_NAME).exists()
@@ -248,7 +338,10 @@ def load_restore_plan(cache_dir: Path, orphan_scan: Optional[bool] = None) -> Wo
             continue
         try:
             with open(path, 'r', encoding='utf-8') as stream:
-                state = SessionState.from_cache_record(SessionCacheRecord.from_cache_data(json.load(stream)))
+                raw = json.load(stream)
+                state = SessionState.from_cache_record(SessionCacheRecord.from_cache_data(raw))
+                if versions is not None:
+                    versions[sid] = _revision(raw)
         except Exception:
             continue
         if state.conversation_history:

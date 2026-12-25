@@ -10,12 +10,14 @@
 
 The plugin system integrates with the unified ToolRegistry which manages all tools:
 
-- Core Tools (81): Built-in Houdini operations
+- Core Tools (90): Built-in Houdini operations
 - Skills (68 across 10 categories): Pre-optimized Python analysis scripts
 - Plugin Tools: Tools registered by plugins via ctx.register_tool()
 - User Skills: User-defined skills in a custom directory
 
 The counts above are checked by `tests/test_doc_counts.py`; update them when that test fails.
+
+The internal visual_trial tool temporarily samples the displayed SOP. It requires an image-capable model, capture permission, and confirmation. The contact sheet is a transient image attachment. It must never be exposed over external MCP. An accepted value goes through the ordinary set_node_parameter policy and undo path.
 
 Plugin Manager UI has 3 tabs: Plugins, Tools, Skills.
 

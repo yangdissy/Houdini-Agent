@@ -30,7 +30,7 @@ class ModelCatalogTest(unittest.TestCase):
             "deepseek-flash", "deepseek-v4-pro",
         ])
         self.assertEqual(list(PROVIDER_SOURCES["kimi_coding"].static_models), [
-            "k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding",
+            "k3.2-flash", "k3.1-pro", "kimi-for-coding",
         ])
         self.assertEqual(list(PROVIDER_SOURCES["siliconflow"].static_models), [
             "deepseek-ai/DeepSeek-V4.1-Flash", "zai-org/GLM-5.3",

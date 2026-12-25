@@ -37,7 +37,7 @@ PROVIDER_SOURCES: Dict[str, ProviderSource] = {
     ),
     "kimi_coding": ProviderSource(
         "kimi_coding", "Kimi Coding",
-        ("k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding"),
+        ("k3.2-flash", "k3.1-pro", "kimi-for-coding"),
     ),
     "siliconflow": ProviderSource(
         "siliconflow", "SiliconFlow",

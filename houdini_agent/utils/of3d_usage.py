@@ -50,16 +50,30 @@ def counters(raw, parse):
 
 
 class Attempt:
-    def __init__(self, client, model, retry=0):
+    def __init__(self, client, model, retry=0, *, stream=True):
         self.sink = getattr(client, '_of3d_observer', None)
         self.start = int(time.time())
         self.mode, self.task_id = _TASK.get()
         self.model = model
         self.retry = retry
+        self.transport = 'stream' if stream else 'nonstream'
+        self.http_status = None
+        self.stage = 'connect'
         self.status = 'interrupted'
         self.counts = None
 
+    def received(self, status):
+        if type(status) is int and 100 <= status <= 599:
+            self.http_status = status
+        self.stage = 'http'
+        if self.http_status is not None and self.http_status != 200:
+            self.status = 'http_error'
+            return False
+        self.stage = 'events' if self.transport == 'stream' else 'json'
+        return True
+
     def response(self, obj, parse):
+        self.stage = 'response'
         if self.sink is None:
             return
         try:
@@ -80,6 +94,7 @@ class Attempt:
                 'model': model if re.fullmatch(r'[a-zA-Z0-9._:/+-]{1,96}', model) else 'other',
                 'mode': self.mode, 'task': self.task_id, 'retry': self.retry,
                 'status': self.status, 'usage': self.counts,
+                'transport': self.transport, 'stage': self.stage, 'http_status': self.http_status,
             })
         except Exception:
             _LOG.warning('OF3D usage observation unavailable')

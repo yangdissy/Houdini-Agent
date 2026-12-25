@@ -19,6 +19,7 @@ class SessionState:
     token_stats: Dict[str, Any] = field(default_factory=lambda: DEFAULT_TOKEN_STATS.copy())
     todo_data: List[Dict[str, Any]] = field(default_factory=list)
     context_anchor: Optional[Dict[str, Any]] = None
+    interruption: Optional[dict] = None
 
     @classmethod
     def from_legacy_dict(cls, session_id: str, data: Mapping[str, Any]) -> "SessionState":
@@ -43,6 +44,7 @@ class SessionState:
             token_stats=record.token_stats,
             todo_data=record.todo_data,
             context_anchor=record.context_anchor,
+            interruption=record.interruption,
         )
 
     def update_legacy_dict(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -67,4 +69,5 @@ class SessionState:
             todo_data=self.todo_data,
             token_stats=self.token_stats,
             context_anchor=self.context_anchor,
+            interruption=self.interruption,
         )

@@ -65,6 +65,7 @@ class SessionCacheRecord:
     estimated_tokens: Optional[int] = None
     todo_summary: Optional[str] = None
     context_anchor: Optional[Dict[str, Any]] = None
+    interruption: Optional[dict] = None
 
     @classmethod
     def from_cache_data(cls, cache_data: Dict[str, Any]) -> "SessionCacheRecord":
@@ -80,6 +81,7 @@ class SessionCacheRecord:
             estimated_tokens=cache_data.get('estimated_tokens'),
             todo_summary=cache_data.get('todo_summary'),
             context_anchor=anchor if isinstance(anchor, dict) else None,
+            interruption=cache_data.get('interruption'),
         )
 
     def to_cache_data(self, strip_images: bool = True) -> Dict[str, Any]:
@@ -103,6 +105,8 @@ class SessionCacheRecord:
             cache_data['todo_summary'] = self.todo_summary
         if isinstance(self.context_anchor, dict) and self.context_anchor:
             cache_data['context_anchor'] = dict(self.context_anchor)
+        if self.interruption:
+            cache_data['interruption'] = self.interruption
         return cache_data
 
 

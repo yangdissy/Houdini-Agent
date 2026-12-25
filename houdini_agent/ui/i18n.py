@@ -91,6 +91,11 @@ _ZH = {
     'header.menu.rebuild_team_memory': '重建团队记忆',
     'header.menu.language': '语言',
     'header.menu.reasoning_effort': '推理等级',
+    'header.effort.default': '默认',
+    'header.effort.off': '关闭',
+    'header.effort.tip': '推理等级 · 按模型保存\nAuto 根据本次任务选择档位，运行时显示实际选择。\n默认沿用服务端设置。更高的等级可能增加耗时和用量。',
+    'header.effort.auto': '自动选择 · 简单查询用低档，效果制作、诊断和参考图分析用更高档',
+    'header.effort.off_tip': '关闭思考。服务商可能切换到非思考模型。',
     'header.menu.reasoning_summary': '显示推理摘要',
     'header.menu.enable_think': '启用 Think',
     'header.menu.tools': '工具',
@@ -102,7 +107,8 @@ _ZH = {
     'header.menu.language.zh': '中文',
     'header.menu.language.en': 'EN',
     'header.menu.team_memory_sharing': '团队记忆共享',
-    'header.menu.team_memory_sharing.tooltip': '睡眠维护时是否把技术类经验（不含个人偏好/身份信息）同步一份到共享盘，供团队记忆库使用。',
+    'header.menu.team_memory_sharing.tooltip': '新用户默认开启。开启后会把筛选后的技术经验、策略和账号名写入共享盘。关闭会撤回当前贡献。',
+    'cache.conflict_saved': '已保留 {} 份多窗口冲突副本，可在加载对话中查看 archive_conflict 文件。',
     'cache.menu.archive': '存档当前对话',
     'cache.menu.load': '加载对话...',
     'cache.menu.compress': '压缩旧对话为摘要',
@@ -122,7 +128,25 @@ _ZH = {
     'confirm': '确认',
     'confirm.enabled': '执行前确认',
     'confirm.disabled': '免逐步确认',
-    'confirm.tooltip': '点击切换执行确认方式\n\n执行前确认（默认，推荐）\n修改场景前显示预览并等待确认。\n\n免逐步确认（高风险）\n一般操作不再逐步询问，但不会绕过安全策略；特定高风险操作仍可能要求确认。',
+    'confirm.yolo': 'YOLO 全自动',
+    'confirm.yolo.tooltip': 'YOLO 会自动执行计划并批准工具调用，包括删除节点、覆盖文件和高成本计算。\n本面板持续生效，可随时停止任务。只读和禁止规则仍有效。',
+    'ai.yolo_plan_skipped': '计划未自动执行，请检查当前会话、计划状态与安全记录。',
+    'ai.yolo_plan_msg': '[Plan Confirmed] YOLO 已自动批准执行本次任务范围内的计划。请连续完成并验证各步骤。\n{}',
+    'ai.yolo_prompt': (
+        '\n\n[YOLO 全自动] 在本次用户任务范围内连续工作，直到完成并验证，或没有可继续的步骤。'
+        '不要等待用户确认、切换模式或选择方案。审美和技术选项优先采用可逆的合理默认值，最终说明假设。'
+        '不得扩大任务范围、虚构用户授权、绕过禁止规则或把失败报告为成功。'
+        '缺少必要条件时，记录阻塞原因，继续独立步骤，最后汇报未完成项。'
+    ),
+    'ai.yolo_planning_prompt': (
+        '\n\n<plan_mode>\nYOLO 规划阶段只可查询和创建计划，禁止修改场景。先检查实际场景和相关工具契约，'
+        '再用 create_plan 生成符合以下标准的计划。提交成功后立即结束规划，本次计划将由系统自动接续执行。\n'
+    ),
+    'ai.yolo_execution_prompt': (
+        '\n\n<plan_execution>\nYOLO 已自动批准本次计划，现处于执行阶段。直接使用 Agent 工具按计划批量制作并验证，'
+        '不要重复确认或重新规划。计划外的操作没有额外授权。\n'
+    ),
+    'confirm.tooltip': '点击切换执行确认方式\n\n执行前确认（默认，推荐）\n修改场景前显示预览并等待确认。\n\n免逐步确认（高风险）\n低风险采样、已授权的预览和常规制作可连续执行。删除已有节点、覆盖文件、解除保护和高成本操作仍需确认。\n\nYOLO 全自动\n自动批准计划及工具调用，包括删除与覆盖。',
     'guard.readonly': '只读',
     'guard.confirm': '需确认',
     'guard.high_risk': '高风险',
@@ -133,7 +157,7 @@ _ZH = {
     'safety.attention': '{} 项需关注',
     'safety.tooltip': '查看本会话的操作确认、策略拦截和执行结果。',
     'context.add.tooltip': '添加图片或场景上下文',
-    'context.attach_image': '附加图片…',
+    'context.attach_image': '附加图片或视频参考…',
     'context.read_selection': '读取选中节点',
     'context.read_network': '读取当前网络',
     'context.auto_read': '自动读取上下文',
@@ -147,7 +171,7 @@ _ZH = {
     'status.error': '请求失败',
     'correction.menu_label': '导出纠错数据…',
     'placeholder': '输入消息... (Enter 发送, Shift+Enter 换行, @提及节点)',
-    'attach_image.tooltip': '添加图片附件（支持 PNG/JPG/GIF/WebP，也可直接粘贴/拖拽图片到输入框）',
+    'attach_image.tooltip': '添加参考图片或视频，视频会在本地抽帧并拼成图片',
     'train.tooltip': '导出当前对话为训练数据（用于大模型微调）',
 
     # ===== Session Manager =====
@@ -343,6 +367,7 @@ _ZH = {
     'tune.preview': '预览  {} → {}',
     'tune.review': '只读检查',
     'tune.retry': '重新回答',
+    'tune.partial_report': '工具成功 {} 次，部分完成 {} 次，未确认 {} 次。最近已写入或创建 {}。失败目标 {}。先回读现场，勿整批重放。',
     'tune.report': '任务中断 · 工具成功 {} 次，未确认 {} 次',
     'tune.retry_prompt': '请用只读模式重新回答上次中断的问题，保留此前的限制。',
     'tune.review_prompt': '{}。请只读检查当前场景与中断前的目标，列出已完成、未确认及剩余步骤，给出续做建议。不要重放操作。',
@@ -540,7 +565,19 @@ _ZH = {
 
     # ===== Plan mode =====
     'ai.plan_question_incomplete': '请回答每个问题后再提交。',
-    'ai.plan_acceptance_unverified': '验收未验证',
+    'ai.plan_acceptance_unverified': '步骤未单独验收',
+    'tune.restored_review': '上次中断的目标 {}。历史记录可能过期，只读复核当前场景，不重放写入。',
+    'ai.check_targets': '最终技术检查（仅列出的指标）',
+    'ai.check_passed': '指标通过',
+    'ai.check_mismatch': '指标不符',
+    'ai.check_pending': '步骤完成 · 待验收',
+    'ai.historical_read': '上次回读 {} · 帧 {} · {}，恢复后需复核。',
+    'ai.audit_writes': '已成功执行 {} 次写入。',
+    'ai.audit_read': '最近回读 {} · 帧 {} · {}。',
+    'ai.audit_no_read': '缺少有效的现场回读。',
+    'ai.audit_review': '其余目标和视觉效果需人工判断。',
+    'ai.audit_pending': '技术验收未确认。',
+    'ai.audit_unknown': '存在失败或不确定操作，请先核对现场，避免重复写入。',
     'ai.plan_question_answered': '已提交',
     'ai.plan_question_skipped': '已跳过',
     'ai.plan_question_timed_out': '已超时',
@@ -562,7 +599,7 @@ _ZH = {
 
         '### Skill 路由（按需发现）\n'
         '- 当前上下文已有精确 Skill 名称和完整参数契约时，直接调用 `run_skill`，不要重复发现；不能只知道名称就猜测参数。\n'
-        '- 对复杂或不熟悉的请求，仅当名称或参数契约未知时，调用一次 `list_skills(query=<用户的完整请求>, limit=3)`。\n'
+        '- 对复杂或不熟悉的请求，仅当名称或参数契约未知时，调用一次 `list_skills(query=<用户的完整请求>, limit=3)`。口语或复合需求可在同一次调用中加 subgoals，用 Houdini 术语改述最多两个子目标，保留原话和限制。\n'
         '- 从结果中选择真正相关的最佳 Skill；不要仅因排序靠前就使用无关 Skill。\n'
         '- 对 `executable=false` 的 low-risk workflow Skill，方法说明缺失时调用 `run_skill` 读取方法说明；'
         '已有且仍适用时直接遵循，不要重复读取，也不要因进入下一阶段就重新加载。\n'
@@ -592,6 +629,8 @@ _ZH = {
         '### 第三步：制定计划（核心产出）\n'
         '使用 `create_plan` 工具输出。**严禁**用纯文本/消息描述计划。\n\n'
 
+    ),
+    'ai.plan_quality': (
         '## 计划质量标准\n\n'
         '### 步骤设计原则\n'
         '1. **按子系统/阶段拆 step,严禁按节点拆**。一个 step = 一个**完整的逻辑子系统**或 pipeline 阶段,\n'
@@ -656,7 +695,8 @@ _ZH = {
         'connections: [grid1→mountain1, mountain1→scatter1, scatter1→copytopoints1, box1→copytopoints1]\n'
         'groups: [{name:"地形",node_ids:[grid1,mountain1]}, {name:"散布",node_ids:[scatter1,copytopoints1,box1]}]\n'
         '```\n\n'
-
+    ),
+    'ai.plan_submission': (
         '## 计划提交后\n'
         '用户会看到一张可视化卡片，包含步骤列表、节点网络架构图和 Confirm/Reject 按钮。\n'
         '用户确认后才会进入执行阶段。如果用户拒绝，你需要根据反馈修改计划并重新提交。\n'
@@ -670,7 +710,8 @@ _ZH = {
         '**执行阶段拥有 Agent 执行工具权限：可以直接调用 `create_nodes_batch` / `create_node` / `connect_nodes` / `set_node_parameter` / `verify_network` 等工具。规划阶段的“禁止创建/修改节点”限制在这里不适用。**\n'
         '**Plan 卡片确认已经授权计划内的普通场景修改和批量创建。禁止再通过 `ask_question`、CONFIRM_BATCH 或文字询问进行二次确认；高风险工具由系统在实际调用时单独弹出确认。**\n'
         '用户已确认计划。若计划包含 architecture/节点拓扑蓝图，应把它当成整张目标网络来执行，而不是按阶段单节点试探。\n\n'
-
+    ),
+    'ai.plan_steps': (
         '## 最高优先级规则 — 禁止提前终止\n\n'
         '**在所有步骤全部标记为 done/error 之前，你绝不可以停止工具调用。**\n'
         '- 每一轮回复都必须包含至少一个工具调用（tool_calls），直到所有步骤完成。\n'
@@ -679,7 +720,7 @@ _ZH = {
         '- 完成一个步骤后，立即开始下一个步骤，不要停顿或等待用户指示。\n\n'
 
         '## 整图优先执行（Plan 执行阶段默认策略）\n\n'
-        '**如果计划已经给出 architecture/节点列表/连接关系，优先一次性创建整张计划图：用一个 `create_nodes_batch` 包含所有尚不存在的计划节点和连接，然后再做整体验证。**\n'
+        '**固定网络在批量工具能力范围内时，如果计划已经给出 architecture/节点列表/连接关系，优先一次性创建整张计划图：用一个 `create_nodes_batch` 包含所有尚不存在的计划节点和连接，然后再做整体验证。**\n'
         '- 不要把 S1/S2/S3 当作必须逐阶段 cook 通过的锁；这些 step 是组织计划和状态同步用的，不是强制的建图边界。\n'
         '- 不要因为某个中间 display 几何暂时为 0 就停在该阶段反复替换 generator。先按蓝图把下游节点和连接补齐，再验证最终输出/关键里程碑。\n'
         '- 对陌生节点或大量节点，先对整张计划图调用 `create_nodes_batch(dry_run=True)`；dry-run 通过后用同一批 nodes/connections 真正创建。\n'
@@ -687,8 +728,8 @@ _ZH = {
         '- 只有以下情况才拆成多个批次：dry-run 明确指出某批节点类型/参数无效；后续节点必须依赖前一批真实生成的动态路径；用户明确要求逐阶段确认；或某操作有破坏性/高风险需要单独确认。\n\n'
 
         '## 批量执行纪律（最高优先级 — 直接决定成功率）\n\n'
-        '**任何一次执行需要创建 2 个及以上相关节点时，必须用 `create_nodes_batch` 一次性创建并连接，禁止拆成多次 `create_node` + `connect_nodes`。**\n'
-        '- 即使某个 step 的 `tools` 字段只写了 `create_node`，只要该 step 实际要建 2+ 节点，也必须改用 `create_nodes_batch`。以实际节点数为准，不受 tools 字段字面限制。\n'
+        '**批量工具可完整表达的固定网络需要创建 2 个及以上相关节点时，必须用 `create_nodes_batch` 一次性创建并连接，禁止拆成多次 `create_node` + `connect_nodes`。**\n'
+        '- 复杂条件、循环或跨网络操作可用一次 execute_python 搭配 hom_checks，失败先回读，只修复差异。固定批次中，即使某个 step 的 `tools` 字段只写了 `create_node`，只要该 step 实际要建 2+ 节点，也必须改用 `create_nodes_batch`。以实际节点数为准，不受 tools 字段字面限制。\n'
         '- 批量创建的成功率和效率远高于逐个创建：一次调用完成建节点+连接+布局，错误集中可一次性修正，逐个创建会浪费 token、错误分散、布局碎裂。\n'
         '- 陌生节点类型先用 `create_nodes_batch(dry_run=True)` 校验，通过后再真建。\n'
         '- 修改多个节点参数时用 `batch_set_parameters`，不要逐个 `set_node_parameter`。\n'
@@ -911,6 +952,11 @@ _EN = {
     'header.menu.rebuild_team_memory': 'Rebuild Team Memory',
     'header.menu.language': 'Language',
     'header.menu.reasoning_effort': 'Reasoning effort',
+    'header.effort.default': 'Default',
+    'header.effort.off': 'Off',
+    'header.effort.tip': 'Reasoning effort · Saved per model\nAuto selects a level per task and shows it during the run.\nDefault uses the provider setting. Higher effort may take longer and cost more.',
+    'header.effort.auto': 'Use less effort for simple queries and more for FX work, diagnostics and reference analysis',
+    'header.effort.off_tip': 'Disable thinking. The provider may route to a different model.',
     'header.menu.reasoning_summary': 'Show reasoning summary',
     'header.menu.enable_think': 'Enable Think',
     'header.menu.tools': 'Tools',
@@ -922,7 +968,8 @@ _EN = {
     'header.menu.language.zh': '中文',
     'header.menu.language.en': 'EN',
     'header.menu.team_memory_sharing': 'Team Memory Sharing',
-    'header.menu.team_memory_sharing.tooltip': 'Share technical experience during sleep maintenance, excluding personal preferences and identity information.',
+    'header.menu.team_memory_sharing.tooltip': 'On by default for new users. Share filtered technical knowledge, strategies and your account name. Turn off to withdraw your contribution.',
+    'cache.conflict_saved': 'Other window edits preserved in {} archive_conflict files. Use Load conversation to review.',
     'cache.menu.archive': 'Archive Current Chat',
     'cache.menu.load': 'Load Chat...',
     'cache.menu.compress': 'Compress Old Chat to Summary',
@@ -942,7 +989,25 @@ _EN = {
     'confirm': 'Confirm',
     'confirm.enabled': 'Confirm edits',
     'confirm.disabled': 'Skip step confirms',
-    'confirm.tooltip': 'Toggle execution confirmation\n\nConfirm edits (default, recommended)\nShows a preview and waits before scene changes.\n\nSkip step confirms (high risk)\nRoutine actions proceed without step-by-step prompts, but safety policy remains active and may still require confirmation.',
+    'confirm.yolo': 'YOLO',
+    'confirm.yolo.tooltip': 'YOLO automatically executes plans and approves tools, including deletion, overwrites and costly jobs.\nStays active in this panel. Stop remains available. Read-only and deny rules still apply.',
+    'ai.yolo_plan_skipped': 'Plan not started automatically. Check the session, plan and safety log.',
+    'ai.yolo_plan_msg': '[Plan Confirmed] YOLO automatically approved this in-scope plan. Execute and verify all steps.\n{}',
+    'ai.yolo_prompt': (
+        '\n\n[YOLO] Work continuously within the requested scope until verified or genuinely blocked. '
+        'Do not wait for confirmation, mode switches or choices. Prefer reversible defaults and report assumptions. '
+        'Never expand scope, invent consent, bypass a denial or claim success without evidence. '
+        'Record missing prerequisites, continue independent steps and report remaining blockers at the end.'
+    ),
+    'ai.yolo_planning_prompt': (
+        '\n\n<plan_mode>\nYOLO planning is read-only. Inspect the actual scene and relevant tool contracts. '
+        'Submit a structured plan with create_plan. End planning immediately on success for automatic execution.\n'
+    ),
+    'ai.yolo_execution_prompt': (
+        '\n\n<plan_execution>\nYOLO automatically approved this plan. Execute it with Agent tools in logical batches, '
+        'verify the results and do not request confirmation or replan. Stay within the original request.\n'
+    ),
+    'confirm.tooltip': 'Toggle execution confirmation\n\nConfirm edits (default, recommended)\nShows a preview and waits before scene changes.\n\nSkip step confirms (high risk)\nRoutine edits, low-risk sampling and authorized previews run automatically. Deleting existing nodes, overwriting files, releasing protection and costly operations still require review.\n\nYOLO\nAutomatically approve plans and tools, including deletion and overwrites.',
     'guard.readonly': 'Read only',
     'guard.confirm': 'Confirm',
     'guard.high_risk': 'High risk',
@@ -953,7 +1018,7 @@ _EN = {
     'safety.attention': '{} need attention',
     'safety.tooltip': 'View confirmations, policy blocks, and execution results for this session.',
     'context.add.tooltip': 'Add an image or scene context',
-    'context.attach_image': 'Attach Image…',
+    'context.attach_image': 'Attach image or video reference…',
     'context.read_selection': 'Read Selection',
     'context.read_network': 'Read Current Network',
     'context.auto_read': 'Auto-read Context',
@@ -967,7 +1032,7 @@ _EN = {
     'status.error': 'Request failed',
     'correction.menu_label': 'Export Troubleshooting Data…',
     'placeholder': 'Type a message... (Enter to send, Shift+Enter for newline, @mention nodes)',
-    'attach_image.tooltip': 'Attach image (PNG/JPG/GIF/WebP, or paste/drag into input)',
+    'attach_image.tooltip': 'Attach an image or sample a video locally into a contact sheet',
     'train.tooltip': 'Export conversation as training data (for LLM fine-tuning)',
 
     # ===== Session Manager =====
@@ -1163,6 +1228,7 @@ _EN = {
     'tune.preview': 'Preview  {} → {}',
     'tune.review': 'Review in Ask',
     'tune.retry': 'Retry in Ask',
+    'tune.partial_report': '{} succeeded, {} partial, {} unconfirmed. Recent writes or creations {}. Failed targets {}. Inspect before continuing. Do not replay the batch.',
     'tune.report': 'Interrupted · {} succeeded, {} unconfirmed',
     'tune.retry_prompt': 'Please answer my interrupted question again in read-only mode with the original constraints.',
     'tune.review_prompt': '{}. Inspect the current scene against the interrupted request in read-only mode. List completed, uncertain and remaining steps and suggest how to continue. Do not replay actions.',
@@ -1360,7 +1426,19 @@ _EN = {
 
     # ===== Plan mode =====
     'ai.plan_question_incomplete': 'Answer every question before submitting.',
-    'ai.plan_acceptance_unverified': 'Acceptance unverified',
+    'ai.plan_acceptance_unverified': 'Step not individually verified',
+    'tune.restored_review': 'Previous targets {}. This is historical. Inspect the current scene read-only without replaying writes.',
+    'ai.check_targets': 'Final technical checks (listed metrics only)',
+    'ai.check_passed': 'Checks passed',
+    'ai.check_mismatch': 'Mismatch',
+    'ai.check_pending': 'Steps done · Review pending',
+    'ai.historical_read': 'Previous readback {} · frame {} · {}. Recheck on recovery.',
+    'ai.audit_writes': '{} writes succeeded.',
+    'ai.audit_read': 'Latest readback {} · frame {} · {}.',
+    'ai.audit_no_read': 'No confirmed readback.',
+    'ai.audit_review': 'Other goals and visual quality need human review.',
+    'ai.audit_pending': 'Technical acceptance unconfirmed.',
+    'ai.audit_unknown': 'Failed or uncertain action. Inspect the scene before repeating any write.',
     'ai.plan_question_answered': 'Submitted',
     'ai.plan_question_skipped': 'Skipped',
     'ai.plan_question_timed_out': 'Timed out',
@@ -1386,7 +1464,7 @@ _EN = {
         '- When the exact Skill name and complete parameter contract are in the current context, '
         'call `run_skill` directly. Do not repeat discovery or guess parameters from the name alone.\n'
         '- Only when the name or parameter contract is unknown for complex or unfamiliar work, '
-        'call `list_skills(query=<the user\'s complete request>, limit=3)` once.\n'
+        'call `list_skills(query=<the user\'s complete request>, limit=3)` once. For compound or colloquial tasks add up to two faithful subgoals in Houdini terms to that call.\n'
         '- Choose the closest genuinely relevant result; do not use an unrelated Skill merely because it ranked highly.\n'
         '- For an `executable=false` low-risk workflow Skill, call `run_skill` to read its method instructions '
         'only when missing; otherwise follow the applicable instructions already present. '
@@ -1420,6 +1498,8 @@ _EN = {
         '### Step 3: Create the Plan (core output)\n'
         'Output via `create_plan` tool. **NEVER** describe plans in plain text messages.\n\n'
 
+    ),
+    'ai.plan_quality': (
         '## Plan Quality Standards\n\n'
 
         '### Step Design Principles\n'
@@ -1485,7 +1565,8 @@ _EN = {
         'connections: [grid1→mountain1, mountain1→scatter1, scatter1→copytopoints1, box1→copytopoints1]\n'
         'groups: [{name:"Terrain",ids:[grid1,mountain1]}, {name:"Scatter",ids:[scatter1,copytopoints1,box1]}]\n'
         '```\n\n'
-
+    ),
+    'ai.plan_submission': (
         '## After Plan Submission\n'
         'The user will see a visual card with a step list, node network architecture diagram, and Confirm/Reject buttons.\n'
         'Execution begins only after the user confirms. If rejected, revise based on feedback and resubmit.\n'
@@ -1499,7 +1580,8 @@ _EN = {
         '**The execution phase has Agent execution tool access: you may directly call `create_nodes_batch` / `create_node` / `connect_nodes` / `set_node_parameter` / `verify_network` and related tools. The planning-phase restriction against creating/modifying nodes does not apply here.**\n'
         '**The Plan-card confirmation already authorizes normal scene mutations and batch creation within the plan. Do not request a second confirmation through `ask_question`, CONFIRM_BATCH, or prose; the system will separately confirm a high-risk tool when it is actually called.**\n'
         'The user has confirmed the plan. If the plan contains an architecture/node topology blueprint, treat it as the full target network to build, not as per-stage single-node probing.\n\n'
-
+    ),
+    'ai.plan_steps': (
         '## HIGHEST PRIORITY — Never Stop Early\n\n'
         '**You MUST NOT stop calling tools until ALL steps are marked done/error.**\n'
         '- Every response MUST include at least one tool call (tool_calls) until all steps are complete.\n'
@@ -1508,7 +1590,7 @@ _EN = {
         '- After completing one step, IMMEDIATELY start the next step. Do not pause or wait for user instructions.\n\n'
 
         '## Whole-Graph First Execution (default for Plan execution)\n\n'
-        '**If the plan provides architecture / node list / connections, build the planned graph in one batch first: call one `create_nodes_batch` with all not-yet-existing planned nodes and connections, then verify the whole network.**\n'
+        '**For static graphs within batch limits, if the plan provides architecture / node list / connections, build the planned graph in one batch first: call one `create_nodes_batch` with all not-yet-existing planned nodes and connections, then verify the whole network.**\n'
         '- Do not treat S1/S2/S3 as mandatory cook-passing locks; steps organize plan state, they are not required graph-construction boundaries.\n'
         '- Do not stop at an intermediate stage and repeatedly replace generators just because an intermediate display geometry is temporarily 0. Complete downstream planned nodes and connections first, then verify final output / key milestones.\n'
         '- For unfamiliar nodes or many nodes, run `create_nodes_batch(dry_run=True)` for the whole planned graph first; if dry-run passes, build for real with the same nodes/connections.\n'
@@ -1516,8 +1598,8 @@ _EN = {
         '- Split into multiple batches only when dry-run identifies invalid node types/parameters in one batch; later nodes require dynamic paths produced by earlier nodes; the user explicitly requested per-stage confirmation; or an operation is destructive/high-risk and needs isolated confirmation.\n\n'
 
         '## Batch Execution Discipline (HIGHEST PRIORITY — directly drives success rate)\n\n'
-        '**Whenever one execution creates 2 or more related nodes, you MUST use `create_nodes_batch` to create and connect them in ONE call. Do NOT split into multiple `create_node` + `connect_nodes`.**\n'
-        '- Even if a step\'s `tools` field only lists `create_node`, if the step actually builds 2+ nodes you MUST use `create_nodes_batch` instead. Judge by the real node count, not the literal tools field.\n'
+        '**For static graphs within batch limits, whenever one execution creates 2 or more related nodes, you MUST use `create_nodes_batch` to create and connect them in ONE call. Do NOT split into multiple `create_node` + `connect_nodes`.**\n'
+        '- Prefer one governed execute_python with hom_checks for conditional edits or loops. Inspect failures and repair only differences. For static batches, even if a step\'s `tools` field only lists `create_node`, if the step actually builds 2+ nodes you MUST use `create_nodes_batch` instead. Judge by the real node count, not the literal tools field.\n'
         '- Batch creation has far higher success rate and efficiency: one call builds nodes + connections + layout, errors are reported together and fixable in one pass. One-at-a-time creation wastes tokens, fragments errors, and breaks layout.\n'
         '- For unfamiliar node types, run `create_nodes_batch(dry_run=True)` first to validate, then build for real.\n'
         '- To change parameters on multiple nodes, use `batch_set_parameters`, not repeated `set_node_parameter`.\n'
@@ -1719,6 +1801,14 @@ _EN = {
     'plugin.group_user': 'User Tools',
     'plugin.group_user_skill': 'User Skills',
 }
+
+# The two approval paths share plan quality and execution rules, but have
+# different instructions about questions and the transition to execution.
+for _table in (_ZH, _EN):
+    _table["ai.plan_mode_planning_prompt"] += _table["ai.plan_quality"] + _table["ai.plan_submission"]
+    _table["ai.yolo_planning_prompt"] += _table["ai.plan_quality"] + "</plan_mode>"
+    _table["ai.plan_mode_execution_prompt"] += _table["ai.plan_steps"]
+    _table["ai.yolo_execution_prompt"] += _table["ai.plan_steps"]
 
 # 启动时自动恢复语言设置
 load_language()

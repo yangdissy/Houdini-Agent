@@ -131,3 +131,45 @@ def test_missing_vs_zero():
     assert counters({}, AIClient._parse_usage) is None
     assert counters({'input_tokens': 23}, AIClient._parse_usage) is None
     assert counters({'total_tokens': 0}, AIClient._parse_usage) == {'total_tokens': 0}
+
+def test_http_breakdown_without_payload_or_key(tmp_path):
+    cfg = start(tmp_path, int(time.time()) - 10)
+    client = fake_client(tmp_path)
+    r = response()
+    r.status_code = 503
+    f = response()
+    f.status_code = 401
+    f.json.return_value = {'error': {'message': 'private-message'}}
+    client._http_session.post.side_effect = [r, f, f]
+    assert list(client.chat_stream([], provider='of3d'))[-1]['type'] == 'error'
+    assert not client.chat([], provider='of3d')['ok']
+    assert client._of3d_observer.flush(5)
+    text = report(tmp_path, cfg, cfg['end'], 14)
+    assert 'stream | http | 503 | http_error | 1 | 0' in text
+    assert 'stream | http | 401 | http_error | 1 | 1' in text
+    assert 'nonstream | http | 401 | http_error | 1 | 0' in text
+    assert '无法估算' in text
+    for path in (tmp_path / 'events').glob('*.jsonl'):
+        raw = path.read_text(encoding='utf-8')
+        assert 'private-message' not in raw and 'key_not_for_storage' not in raw
+
+
+def test_site_key_precedence_and_missing(tmp_path, monkeypatch):
+    import base64
+    from houdini_agent.utils import ai_client
+    monkeypatch.setattr(ai_client, '__file__', str(tmp_path / 'pkg' / 'utils' / 'ai_client.py'))
+    path = tmp_path / 'config' / 'of3d_site.json'
+    path.parent.mkdir()
+    c = object.__new__(AIClient)
+    c._username = None
+    c._api_keys = {'of3d': ''}
+    assert not c.has_api_key('of3d') and not c._site_of3d_key()
+    for data in ({}, {'enabled': True, 'key_b64': '!!!'}, {'enabled': False, 'key_b64': 'QQ=='}):
+        path.write_text(json.dumps(data))
+        assert not c._site_of3d_key()
+    path.write_text(json.dumps({'enabled': True, 'key_b64': base64.b64encode(b'test-site').decode()}))
+    assert c._site_of3d_key() == 'test-site'
+    monkeypatch.setenv('OF3D_API_KEY', 'personal')
+    assert c._read_api_key('of3d') == 'personal'
+    c._api_keys['of3d'] = 'test-site'
+    assert c.has_api_key('of3d') and 'test-site' not in c.get_masked_key('of3d')

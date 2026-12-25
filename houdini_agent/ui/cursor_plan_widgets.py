@@ -9,6 +9,23 @@ from .cursor_theme import CursorTheme
 from .i18n import tr
 from ..utils.plan_manager import normalize_plan_answers
 from ..utils.plan_runtime import PlanRuntime
+from ..core.task_evidence import describe_checks
+
+
+def _plan_overview(plan):
+    text = plan.get("overview") or ""
+    if plan.get('acceptance_checks'):
+        text += "\n" + tr('ai.check_targets') + "\n" + describe_checks(plan['acceptance_checks'])
+    return text.strip()
+
+
+def _acceptance_badge(plan):
+    status = plan.get('task_acceptance', {}).get('status')
+    if status == 'passed':
+        return tr('ai.check_passed'), '#10b981'
+    if status == 'mismatch':
+        return tr('ai.check_mismatch'), '#b91c1c'
+    return tr('ai.check_pending'), '#d97706'
 
 
 def _plan_step_title(step: dict) -> str:
@@ -676,7 +693,7 @@ class StreamingPlanCard(QtWidgets.QWidget):
 
         # 用完整数据刷新标题 + 概述（覆盖流式阶段的可能不完整内容）
         self._title_lbl.setText(plan_data.get("title", self._current_title or "Plan"))
-        overview = plan_data.get("overview", "")
+        overview = _plan_overview(plan_data)
         if overview:
             self._overview_lbl.setText(overview)
             self._overview_lbl.setVisible(True)
@@ -963,7 +980,7 @@ class StreamingPlanCard(QtWidgets.QWidget):
             "draft":     ("DRAFT",     "#64748b"),
             "confirmed": ("CONFIRMED", "#a78bfa"),
             "executing": ("EXECUTING", "#3b82f6"),
-            "completed": ("COMPLETED", "#10b981"),
+            "completed": _acceptance_badge(self._plan),
             "blocked":   ("BLOCKED",   "#b91c1c"),
             "rejected":  ("REJECTED",  "#ef4444"),
         }
@@ -1055,7 +1072,7 @@ class PlanViewer(QtWidgets.QWidget):
         card_lay.addLayout(header)
 
         # ── 概述 ──
-        overview = plan_data.get("overview", "")
+        overview = _plan_overview(plan_data)
         if overview:
             ov_lbl = QtWidgets.QLabel(overview)
             ov_lbl.setObjectName("planOverview")
@@ -1423,7 +1440,7 @@ class PlanViewer(QtWidgets.QWidget):
             "draft":     ("DRAFT",     "#64748b"),
             "confirmed": ("CONFIRMED", "#a78bfa"),
             "executing": ("EXECUTING", "#3b82f6"),
-            "completed": ("COMPLETED", "#10b981"),
+            "completed": _acceptance_badge(self._plan),
             "blocked":   ("BLOCKED",   "#b91c1c"),
             "rejected":  ("REJECTED",  "#ef4444"),
         }

@@ -13,7 +13,7 @@
 - 只导出 Semantic / Procedural（抽象后的知识/策略），不导出 Episodic 原始事件记录。
 - 达不到质量阈值（低置信度、低成功率、未充分验证）的记录不导出。
 
-用户可在设置里随时关闭导出（见 team_memory_settings.py），默认开启。
+用户可在设置里随时关闭导出（见 team_memory_settings.py），新用户默认开启。
 """
 
 from __future__ import annotations

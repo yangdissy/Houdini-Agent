@@ -72,7 +72,7 @@ def load_security_policy(path: Path = POLICY_PATH) -> SecurityPolicy:
         for rule in tools["confirmation_rules"]:
             if not isinstance(rule, dict):
                 raise ValueError("Invalid confirmation rule")
-            if set(rule) - {"id", "tools", "modes", "action", "score", "message", "arguments", "skill_names", "skill_actions"}:
+            if set(rule) - {"id", "tools", "modes", "action", "score", "message", "arguments", "skill_names", "skill_actions", "step_only"}:
                 raise ValueError("Unknown confirmation rule field")
             if rule["id"] in identifiers or not re.fullmatch(r"[a-z][a-z0-9_]*", rule["id"]):
                 raise ValueError("Invalid confirmation rule ID")
@@ -85,6 +85,8 @@ def load_security_policy(path: Path = POLICY_PATH) -> SecurityPolicy:
                 raise ValueError("Invalid confirmation rule tools")
             if not isinstance(rule["modes"], list) or not rule["modes"] or set(rule["modes"]) - {"agent", "ask", "plan", "plan_planning", "plan_executing"}:
                 raise ValueError("Invalid confirmation rule modes")
+            if "step_only" in rule and (type(rule["step_only"]) is not bool or rule["action"] != "ask"):
+                raise ValueError("Only confirmation prompts can be step-only")
             if not isinstance(rule.get("arguments", {}), dict):
                 raise ValueError("Invalid confirmation rule arguments")
             for key in ("skill_names", "skill_actions"):

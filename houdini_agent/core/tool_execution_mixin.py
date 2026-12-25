@@ -118,7 +118,8 @@ class ToolExecutionMixin:
                         # ★ 跳过含体积/VDB 的 display 节点：force cook 会驱动 GPU
                         #   体积重绘，与用户视口交互叠加时易引发主线程渲染竞态崩溃
                         #   （GR_VolumeVK，见 crash 分析 2026-07）。
-                        if self._display_node_has_volume(display_node):
+                        from ..utils.fx_dependencies import cache_read_block
+                        if cache_read_block(display_node) or self._display_node_has_volume(display_node):
                             continue
                         display_node.cook(force=True)
                         cooked += 1
@@ -242,8 +243,8 @@ class ToolExecutionMixin:
             ])
         return result
 
-    def _after_tool_result(self, tool_name: str, result: dict) -> None:
-        self._track_agent_created_paths(tool_name, result)
+    def _after_tool_result(self, tool_name: str, result: dict, arguments=None) -> None:
+        self._track_agent_created_paths(tool_name, result, arguments)
         if tool_name != 'set_update_mode' or not isinstance(result, dict) or not result.get('success'):
             return
         if not result.get('persistent_update_mode_change'):
@@ -275,18 +276,44 @@ class ToolExecutionMixin:
             'username': str(getattr(self, '_username', '') or ''),
             'plan_phase': self._plan_phase,
             'confirm_mode': bool(getattr(self, '_confirm_mode', False)),
+            'yolo_mode': bool(state and self._agent_session_id and state.session_id == self._agent_session_id
+                              and getattr(state, 'yolo_mode', False) is True),
             'user_message': str(getattr(self, '_current_user_message', '') or ''),
             'remember_memory_calls': int(getattr(self, '_remember_memory_calls', 0) or 0),
             'agent_created_paths': frozenset(
                 self._active_created_paths() or set()
             ),
         }
+        if tool_name == "cook_node" and not context["confirm_mode"]:
+            def cook_preflight(path):
+                # The scan reads node metadata only. Never call HOM on this worker.
+                report = self._execute_tool_in_main_thread(
+                    "inspect_frame_range_risk", {"node_path": path, "frames": [1]})
+                data = report.get("data") or {}
+                return report.get("success") and data.get("scan_complete") and data.get("risk_level") == "low"
+            context["cook_preflight"] = cook_preflight
         retry_counts = self._harness_state.policy_retry_counts if self._harness_state else {}
 
         def execute(name, args, confirmed):
-            result = self._execute_tool_impl(name, args, skip_builtin_confirm=confirmed)
+            trials = getattr(state, "visual_trials", None)
+            def dispatch(payload):
+                return self._execute_tool_impl(name, payload, skip_builtin_confirm=confirmed or context["yolo_mode"])
+            if name in ("preview_fx_motion", "preview_fx_versions"):
+                exposure = getattr(self, "_tool_exposure", None)
+                if not exposure or name not in exposure.exposed_names():
+                    return {"success": False, "error": "FX preview requires image permission"}
+            if trials is not None:
+                from ..utils.tool_registry import _MUTATING_TOOLS, is_fx_observation
+                exposure = getattr(self, "_tool_exposure", None)
+                allowed = bool(exposure and "visual_trial" in exposure.exposed_names())
+                mutating = name in _MUTATING_TOOLS and not is_fx_observation(name, args)
+                result = trials.dispatch(name, args, dispatch, allowed=allowed, mutating=mutating)
+            elif name == "visual_trial" or "visual_choice" in args:
+                result = {"success": False, "error": "Visual trial requires an active run"}
+            else:
+                result = dispatch(args)
             result = self._apply_geometry_validation_loop_guard(name, args, result, mode)
-            self._after_tool_result(name, result)
+            self._after_tool_result(name, result, args)
             return result
 
         def audit(record):
@@ -305,6 +332,7 @@ class ToolExecutionMixin:
             audit=audit,
             trace=trace,
             retry_counts=retry_counts,
+            partial_batches=getattr(state, 'partial_batches', None),
             retry_limit=self._policy_retry_limit,
             execution_failures=(
                 self._harness_state.execution_failures if self._harness_state else None
@@ -443,6 +471,9 @@ class ToolExecutionMixin:
         self._showToolStatus.emit(tool_name)
         
         try:
+            if tool_name == "run_isolated_probe":
+                from ..utils.isolated_probe import run_probe
+                return run_probe(kwargs, self.client.is_stop_requested)
             if tool_name == "web_search":
                 return self.client._execute_web_search(kwargs)
             if tool_name == "fetch_webpage":
@@ -476,12 +507,13 @@ class ToolExecutionMixin:
                 request_ref = str(kwargs.get("request_ref") or kwargs.get("operation_id") or "").strip()
                 if not request_ref:
                     return {"success": False, "error": "request_ref is required"}
-                receipt = executor.get_operation_status(request_ref) if executor is not None else None
-                if receipt is None:
-                    session_id = self._agent_session_id or self._session_id
+                session_id = self._agent_session_id or self._session_id or ''
+                receipt = executor.get_operation_status(request_ref, session_id=session_id) if executor else None
+                if receipt is None and session_id:
                     receipt = next((
                         item for item in self._read_operation_receipts(session_id)
-                        if item.get("request_ref") == request_ref or item.get("operation_id") == request_ref
+                        if item.get("session_id") == session_id
+                        and request_ref in (item.get("request_ref"), item.get("operation_id"))
                     ), None)
                 state = str((receipt or {}).get("state") or "unknown")
                 return {
@@ -498,10 +530,11 @@ class ToolExecutionMixin:
                     limit = max(1, min(int(kwargs.get("limit", 20)), 100))
                 except (TypeError, ValueError):
                     return {"success": False, "error": "limit must be an integer from 1 to 100"}
-                receipts = executor.list_operation_receipts(limit=limit) if executor is not None else []
-                if not receipts:
-                    session_id = self._agent_session_id or self._session_id
-                    receipts = self._read_operation_receipts(session_id)[-limit:]
+                session_id = self._agent_session_id or self._session_id or ''
+                receipts = executor.list_operation_receipts(limit=limit, session_id=session_id) if executor else []
+                if not receipts and session_id:
+                    receipts = [r for r in self._read_operation_receipts(session_id)
+                                if r.get("session_id") == session_id][-limit:]
                 return {"success": True, "result": receipts}
 
             elif tool_name == "inspect_tool_contract":
@@ -696,6 +729,8 @@ class ToolExecutionMixin:
                 result = self.mcp.execute_tool(tool_name, kwargs, mode=self._registry_execution_mode())
             except Exception as e:
                 result = {"success": False, "error": str(e)}
+            from .task_evidence import record_host_result
+            record_host_result(self, tool_name, kwargs, result)
             results.append(result)
         if executor is not None and operation_id is not None:
             self._tool_result_queue.put(executor.attach_result(operation_id, results))
@@ -749,7 +784,7 @@ class ToolExecutionMixin:
 
     _AGENT_CREATION_TOOLS = frozenset({
         'create_node', 'create_nodes_batch', 'create_wrangle_node',
-        'copy_node', 'create_named_null',
+        'copy_node', 'create_named_null', 'build_fx_branch', 'build_fx_study', 'revise_fx_layer',
     })
 
     def _active_created_paths(self):
@@ -765,13 +800,19 @@ class ToolExecutionMixin:
         created = self._active_created_paths()
         if created is None or not isinstance(result, dict) or not result.get('success'):
             return
+        if tool_name == 'delete_node':
+            path = (arguments or {}).get('node_path')
+            if path:
+                created.difference_update({p for p in created if p == path or p.startswith(path + "/")})
+            return
         if tool_name == 'rename_node':
             verification = result.get('verification') or {}
             old_path = verification.get('old_path')
             new_path = verification.get('new_path')
-            if old_path in created and new_path:
-                created.discard(old_path)
-                created.add(new_path)
+            if old_path and new_path:
+                moved = {p for p in created if p == old_path or p.startswith(old_path + "/")}
+                created.difference_update(moved)
+                created.update(new_path + p[len(old_path):] for p in moved)
             return
         if tool_name not in self._AGENT_CREATION_TOOLS:
             return
@@ -893,6 +934,8 @@ class ToolExecutionMixin:
             except Exception as e:
                 result = {"success": False, "error": tr('ai.tool_exec_err', str(e))}
 
+        from .task_evidence import record_host_result
+        record_host_result(self, tool_name, kwargs, result, operation_id if executor is not None else None)
         # ★ 清除主线程忙标记：主线程 slot 已返回。
         self._main_thread_busy = False
 

@@ -11,6 +11,7 @@ import re
 import time
 import uuid
 from contextvars import ContextVar
+from .visual_acceptance import VisualTrials
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -169,6 +170,10 @@ class HarnessRuntimeState:
     retries: int = 0
     policy_retry_counts: Dict[str, int] = field(default_factory=dict)
     execution_failures: Dict[str, Tuple[str, int]] = field(default_factory=dict)
+    partial_batches: set = field(default_factory=set)
+    visual_trials: VisualTrials = field(default_factory=VisualTrials)
+    yolo_mode: bool = False
+    yolo_plan_id: str = ""
     trace: List[Dict[str, Any]] = field(default_factory=list)
 
     def add_trace(self, event: str, **payload: Any):
@@ -279,7 +284,9 @@ class ToolArgumentValidator:
     def _check_python_code(self, code: str) -> str:
         try:
             tree = ast.parse(code)
-        except (SyntaxError, ValueError):
+        except SyntaxError as exc:
+            return f"Tool input guardrail blocked dangerous Python: invalid syntax at line {exc.lineno}, column {exc.offset}. Fix before execution."
+        except (ValueError, RecursionError):
             return "Tool input guardrail blocked dangerous Python: invalid syntax"
 
         aliases: Dict[str, str] = {}
@@ -460,6 +467,11 @@ class HarnessToolPolicyEngine:
             return self._decision("deny", f"Tool metadata unavailable: {tool_name}", required_control="deny")
 
         mode = context.get("mode", "agent")
+        # Planning is read-only even for a caller without the UI registry dispatch guard.
+        if mode == "plan_planning" and any(
+                tool_name in self.policy.tools[group]
+                for group in ("destructive_tools", "scene_mutation_tools", "code_exec_tools")):
+            return self._decision("deny", f"Plan planning blocked tool: {tool_name}", required_control="deny")
         confirm_mode = bool(context.get("confirm_mode", False))
         confirmed = bool(context.get("confirmed", False))
         skill_params = safe_args.get("params") if isinstance(safe_args.get("params"), dict) else {}
@@ -517,8 +529,18 @@ class HarnessToolPolicyEngine:
                 required_control="deny",
             )
 
+        add_extension = False
+        if tool_name == "save_hip":
+            out = str(safe_args.get("file_path") or "").strip()
+            if out and not os.path.splitext(out)[1]:
+                safe_args = dict(safe_args, file_path=out + ".hip")
+                add_extension = True
+
         for rule in self.policy.tools["confirmation_rules"]:
             if tool_name not in rule["tools"] or mode not in rule["modes"]:
+                continue
+            if (rule.get("step_only") and rule["action"] == "ask"
+                    and context.get("confirm_mode") is False):
                 continue
             if rule["action"] == "ask" and confirmed:
                 continue
@@ -539,9 +561,17 @@ class HarnessToolPolicyEngine:
         # Step Confirm 升级为 ask 并携带 foreign 信号；Direct Execute 仅在后续 allow 加风险分。
         foreign_factor = self._foreign_node_factor(tool_name, safe_args, context, meta)
 
-        # confirm_mode=True means Step Confirm is enabled: high-risk tools must
-        # ask the user before execution. confirm_mode=False is Direct Execute
-        # (HIGH-RISK), where the user has opted out of confirmation prompts.
+        # Direct execution suppresses routine prompts, not destructive or costly actions.
+        if mode in {"agent", "plan", "plan_executing"} and not confirmed and not confirm_mode:
+            from .direct_execution import confirmation_reason
+            reason = confirmation_reason(tool_name, safe_args, context)
+            if reason:
+                factors = [RiskFactor("direct_execution_review", "warning", reason, 0.9)]
+                if foreign_factor is not None:
+                    factors.append(foreign_factor)
+                return self._decision("ask", reason, risk_factors=factors, required_control="confirm",
+                                      patched_args=safe_args if safe_args != args else None)
+
         if mode in {"agent", "plan", "plan_executing"} and meta.requires_confirmation and confirm_mode and not confirmed and not controlled_skill_write:
             if tool_name == "set_update_mode":
                 return self._decision(
@@ -565,19 +595,13 @@ class HarnessToolPolicyEngine:
                 required_control="confirm",
             )
 
-        if tool_name == "save_hip":
-            out = str(safe_args.get("file_path") or "").strip()
-            if out and not os.path.splitext(out)[1]:
-                patched = dict(safe_args)
-                patched["file_path"] = out + ".hip"
-                return self._decision(
-                    "retry",
-                    "Auto-fix save_hip file_path extension to .hip",
-                    patched_args=patched,
-                    retry_key=f"{tool_name}:file_path_ext",
-                    risk_factors=[RiskFactor("retry_patch_output_extension", "info", "Auto-fix save_hip file_path extension to .hip", 0.1)],
-                    required_control="retry",
-                )
+        if add_extension and not confirmed:
+            return self._decision(
+                "retry", "Auto-fix save_hip file_path extension to .hip", patched_args=safe_args,
+                retry_key=f"{tool_name}:file_path_ext",
+                risk_factors=[RiskFactor("retry_patch_output_extension", "info", "Auto-fix save_hip file_path extension to .hip", 0.1)],
+                required_control="retry",
+            )
 
         if safe_args != args:
             factors = [RiskFactor("args_normalized", "info", "Arguments normalized", 0.0)]
@@ -693,6 +717,7 @@ class GovernedToolExecutor:
         execution_failures: Optional[Dict[str, Tuple[str, int]]] = None,
         audit_state: Optional[Dict[str, bool]] = None,
         get_tool_meta=None,
+        partial_batches=None,
     ):
         self._policy_engine = policy_engine
         self._execute = execute
@@ -702,6 +727,7 @@ class GovernedToolExecutor:
         self._retry_counts = retry_counts if retry_counts is not None else {}
         self._retry_limit = retry_limit
         self._execution_failures = execution_failures if execution_failures is not None else {}
+        self._partial_batches = partial_batches if partial_batches is not None else set()
         self._audit_state = audit_state if audit_state is not None else {}
         self._get_tool_meta = get_tool_meta
 
@@ -759,6 +785,20 @@ class GovernedToolExecutor:
         if action == "deny":
             return {"success": False, "error": reason or f"Tool blocked by policy: {tool_name}"}
 
+        # Only an actual scene read releases the inspection requirement. An identical
+        # partial batch remains unsafe to replay for the rest of the run.
+        batch_key = None
+        if tool_name in {"create_nodes_batch", "batch_set_parameters"} and not (
+                tool_name == "create_nodes_batch" and exec_args.get("dry_run")):
+            batch_key = build_tool_retry_key(tool_name, {
+                key: value for key, value in exec_args.items() if key not in {"dry_run", "expected_plan"}
+            })
+            if batch_key in self._partial_batches:
+                self._record_decision(tool_name, "deny", "partial_batch_replay")
+                return {"success": False, "error_code": "partial_batch_replay", "replay_safe": False,
+                        "execution_stage": "not_started", "recommended_next_action": "collect_evidence",
+                        "error": "此批次已部分完成，禁止整批重放。请回读现场，只处理未完成项。"}
+
         previous_failure = self._execution_failures.get(tool_name)
         if (
             tool_name not in EXECUTION_RECOVERY_TOOLS
@@ -767,6 +807,8 @@ class GovernedToolExecutor:
         ):
             scene_recheck = previous_failure[0] == PYTHON_SCENE_RECHECK_REQUIRED
             block_reason = PYTHON_SCENE_RECHECK_REQUIRED if scene_recheck else "repeated_execution_failure"
+            if previous_failure[0] == "partial_batch":
+                block_reason = "partial_batch_recheck_required"
             self._record_decision(tool_name, "deny", block_reason)
             self._record_audit({
                 "event_type": "execution_failure_guard", "tool": tool_name,
@@ -775,25 +817,48 @@ class GovernedToolExecutor:
             })
             return {
                 "success": False,
-                "error": PYTHON_SCENE_RECHECK_HINT if scene_recheck else EXECUTION_FAILURE_RECOVERY_HINT,
+                "error": ("先用 inspect_node 或 get_network_structure 核对部分写入，再处理剩余项。"
+                          if previous_failure[0] == "partial_batch" else
+                          PYTHON_SCENE_RECHECK_HINT if scene_recheck else EXECUTION_FAILURE_RECOVERY_HINT),
                 "error_code": block_reason,
                 "recommended_next_action": "collect_evidence",
             }
 
-        if action == "ask":
-            if self._confirm is None:
-                return {"success": False, "error": "Tool confirmation unavailable; execution denied", "error_code": "confirmation_unavailable"}
-            confirmation_code = "confirmation_cancelled"
+        script_key = None
+        if tool_name == "execute_python" and exec_args.get("page", 1) == 1:
+            code = exec_args.get("code", "")
             try:
-                confirmed = bool(self._confirm(tool_name, exec_args))
-            except Exception:
-                confirmation_code = "confirmation_error"
-                confirmed = False
+                code = ast.dump(ast.parse(code), include_attributes=False)
+            except (SyntaxError, TypeError, ValueError, RecursionError):
+                pass  # Invalid code is rejected by the normal policy or compiler.
+            script_key = build_tool_retry_key(tool_name, {"code": code, "inputs": exec_args.get("inputs", {})})
+            if script_key in self._partial_batches:
+                self._record_decision(tool_name, "deny", "python_replay_blocked")
+                return {"success": False, "error_code": "python_replay_blocked", "replay_safe": False,
+                        "error": "This script may have written to the scene. Inspect affected paths. "
+                                 "Submit a minimal correction, never the full failed script."}
+
+        if action == "ask":
+            # The panel sets this on the run context, never on model-supplied arguments.
+            # Re-evaluate policy below even when the decision is automatic.
+            automatic = (context.get("yolo_mode") is True
+                         and context.get("mode") in {"agent", "plan_executing"})
+            confirmation_code = "confirmation_cancelled"
+            if automatic:
+                confirmed = True
+            else:
+                if self._confirm is None:
+                    return {"success": False, "error": "Tool confirmation unavailable; execution denied", "error_code": "confirmation_unavailable"}
+                try:
+                    confirmed = bool(self._confirm(tool_name, exec_args))
+                except Exception:
+                    confirmation_code = "confirmation_error"
+                    confirmed = False
             self._record_audit({
                 "event_type": "tool_confirmation", "tool": tool_name,
-                "action": "confirmed" if confirmed else confirmation_code,
+                "action": "yolo_approved" if automatic else ("confirmed" if confirmed else confirmation_code),
             })
-            self._record_trace("tool_policy_ask", tool=tool_name, confirmed=confirmed)
+            self._record_trace("tool_policy_ask", tool=tool_name, confirmed=confirmed, automatic=automatic)
             if not confirmed:
                 return {"success": False, "error": reason or f"Tool confirmation cancelled: {tool_name}", "error_code": confirmation_code}
             confirmed_context = dict(context)
@@ -860,7 +925,12 @@ class GovernedToolExecutor:
         error_code = "tool_execution_failed" if not result.get("success") else ""
         if result.get("success") and verification_status == "applied_unknown":
             error_code = "verification_inconclusive"
-        if result.get("success"):
+        if batch_key and result.get("partial"):
+            self._partial_batches.add(batch_key)
+            self._execution_failures[tool_name] = ("partial_batch", EXECUTION_FAILURE_LIMIT)
+            result["replay_safe"] = False
+            error_code = "partial_batch"
+        elif result.get("success"):
             self._execution_failures.pop(tool_name, None)
             if (
                 tool_name in EXECUTION_RECOVERY_TOOLS
@@ -871,7 +941,8 @@ class GovernedToolExecutor:
             ):
                 recovered_tools = [
                     failed_tool for failed_tool, (failure_kind, _) in self._execution_failures.items()
-                    if failure_kind != PYTHON_SCENE_RECHECK_REQUIRED or tool_name in EXECUTION_SCENE_RECOVERY_TOOLS
+                    if failure_kind not in {PYTHON_SCENE_RECHECK_REQUIRED, "partial_batch"}
+                    or tool_name in EXECUTION_SCENE_RECOVERY_TOOLS
                 ]
                 for failed_tool in recovered_tools:
                     self._execution_failures.pop(failed_tool, None)
@@ -881,7 +952,10 @@ class GovernedToolExecutor:
                         "action": "evidence_collected",
                     })
         else:
-            if tool_name == "execute_python" and result.get("execution_stage") in ("execution", "result"):
+            if script_key and (result.get("execution_stage") in ("execution", "result", "verification")
+                               or result.get("thread_still_running") or result.get("scene_consistency") == "unknown"):
+                self._partial_batches.add(script_key)
+                result["replay_safe"] = False
                 failure_kind = PYTHON_SCENE_RECHECK_REQUIRED
                 failure_count = EXECUTION_FAILURE_LIMIT
             else:

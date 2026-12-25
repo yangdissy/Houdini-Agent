@@ -15,8 +15,8 @@ SCENARIO_SCRIPT = Path(__file__).parent / "houdini_scenarios.py"
 @pytest.mark.parametrize(
     "scenario",
     [
-        "mutation_undo", "update_mode_restore", "hip_save_reload",
-        "schema_handler_contract", "failure_recovery", "iterative_scene_edits",
+        "mutation_undo", "update_mode_restore", "hip_save_reload", "scene_write_safety", "task_acceptance", "paired_tasks", "stream_retry_ui",
+        "fx_safety", "fx_production", "fx_decision", "fx_artist_workflow", "artist_feedback", "visual_feedback", "hom_workflow", "fx_experiments", "schema_handler_contract", "failure_recovery", "iterative_scene_edits",
     ],
 )
 def test_real_houdini_scenario(hython_executable, tmp_path, scenario):

@@ -74,6 +74,7 @@ def _pause_old_publication(root, operation, ready, release):
 
     with mock.patch("shared.user_paths.get_repo_root", return_value=root), mock.patch.object(team, "get_repo_root", return_value=root):
         if operation == "export":
+            assert is_team_export_enabled("alice")
             def payload(store):
                 pause()
                 return {"semantic": [], "procedural": []}
@@ -197,6 +198,7 @@ class ExportTeamMemoryToggleTest(unittest.TestCase):
             store.get_all_semantic.return_value = []
             store.get_all_procedural.return_value = []
             with mock.patch.object(memory_quality, "_POLICY_PATH", policy_path), mock.patch("shared.user_paths.get_repo_root", return_value=root), mock.patch("houdini_agent.utils.team_memory_export.time.time", return_value=123.0):
+                assert is_team_export_enabled("alice")
                 path = export_team_memory("alice", store)
                 previous = path.read_bytes()
                 store.get_all_semantic.return_value = [SemanticRecord(rule="检查节点类型", embedding=_vec(1, 0, 0, 0))]

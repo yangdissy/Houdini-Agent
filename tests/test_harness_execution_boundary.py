@@ -239,6 +239,53 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(confirmations[0][0], "execute_shell")
 
+    def test_direct_fx_shield_repeats_without_prompts_and_still_checks_image_scope(self):
+        from unittest.mock import Mock
+        from houdini_agent.utils.ai_client import HOUDINI_TOOLS
+        from houdini_agent.utils.tool_registry import ToolRegistry
+        registry = ToolRegistry()
+        registry.register_core_tools(HOUDINI_TOOLS)
+        paths = ["/obj/GEO_SHIELD_COMPARE/IN_V%d_TRAILS" % i for i in (1, 2)]
+        calls = [
+            ("preview_fx_motion", dict(node_paths=paths, frames=[42, 62, 90], play=False, views=["perspective"])),
+            ("cook_sample_frames", dict(node_path=paths[1], frames=[42, 62, 90], fx_review="trail_topology")),
+            ("fx_versions", dict(action="status")),
+            ("fx_versions", dict(action="fork", node_path=paths[0])),
+            ("build_fx_branch", dict(node_path=paths[1], steps=[{"name": "TRY", "type": "null"}])),
+        ]
+        for plan in (False, True):
+            tab = self._make_tab()
+            tab._agent_mode = True
+            tab._plan_mode = plan
+            tab._plan_phase = "executing" if plan else "idle"
+            tab._harness_state = HarnessRuntimeState()
+            tab._tool_policy_engine = HarnessToolPolicyEngine(get_tool_meta=registry.get_meta)
+            tab._request_tool_confirmation = Mock(return_value=True)
+            tab._tool_exposure = Mock()
+            tab._tool_exposure.exposed_names.return_value = {"preview_fx_motion"}
+            tab._execute_tool_impl = Mock(return_value={"success": True})
+            for step in (False, True):
+                tab._confirm_mode = step
+                tab._request_tool_confirmation.reset_mock()
+                tab._execute_tool_impl.reset_mock()
+                for name, args in calls * 2:
+                    result = AITab._execute_tool_with_todo(tab, name, **args)
+                    self.assertTrue(result["success"], (name, result))
+                self.assertEqual(tab._request_tool_confirmation.call_count, 2*len(calls) if step else 0)
+                self.assertEqual(tab._execute_tool_impl.call_count, 2*len(calls))
+            tab._confirm_mode = False
+            tab._tool_exposure.exposed_names.return_value = set()
+            tab._execute_tool_impl.reset_mock()
+            result = AITab._execute_tool_with_todo(tab, calls[0][0], **calls[0][1])
+            self.assertFalse(result["success"])
+            tab._execute_tool_impl.assert_not_called()
+            tab._request_tool_confirmation.reset_mock()
+            tab._request_tool_confirmation.return_value = False
+            result = AITab._execute_tool_with_todo(tab, "fx_versions", node_path=paths[1], action="release")
+            self.assertFalse(result["success"])
+            tab._request_tool_confirmation.assert_called_once()
+            tab._execute_tool_impl.assert_not_called()
+
     def test_governed_capture_preserves_image_when_text_is_archived(self):
         tab = self._make_tab()
         tab._agent_mode = True
@@ -400,6 +447,57 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertEqual(first['user_message'], "记住上面这次的回答")
         self.assertIs(_ThreadStub.last_args[0]['auto_visual_review'], True)
 
+    def test_yolo_confirms_only_scoped_tool_requests_and_audits_the_source(self):
+        from unittest.mock import Mock
+        for plan in (False, True):
+            tab = self._make_tab()
+            tab._agent_mode = True
+            tab._agent_session_id = tab._session_id
+            tab._last_agent_params = {"use_agent": True, "plan_mode": False,
+                                      "execution_context": {"type": "confirmed_plan"} if plan else {}}
+            tab._harness_state = HarnessRuntimeState(session_id=tab._session_id, yolo_mode=True)
+            tab._request_tool_confirmation = Mock(return_value=False)
+            tab._execute_tool_impl = Mock(return_value={"success": True})
+            records = []
+            tab._append_session_diagnostics_records = lambda rows, **kwargs: records.extend(rows)
+            calls = [
+                ("delete_node", {"node_path": "/obj/old"}),
+                ("save_hip", {}),
+                ("cook_node", {"node_path": "/obj/geo/OUT", "force": True}),
+                ("fx_versions", {"action": "release", "node_path": "/obj/geo/OUT"}),
+            ]
+            for name, args in calls:
+                result = AITab._execute_tool_with_todo(tab, name, **args)
+                self.assertTrue(result["success"], (name, result))
+            self.assertEqual([r["tool"] for r in records if r.get("action") == "yolo_approved"],
+                             [name for name, _ in calls])
+            self.assertEqual(tab._execute_tool_impl.call_count, len(calls))
+            tab._request_tool_confirmation.assert_not_called()
+            tab._execute_tool_impl.reset_mock()
+            denied = AITab._execute_tool_with_todo(tab, "remember_memory", content="test")
+            self.assertFalse(denied["success"])
+            tab._execute_tool_impl.assert_not_called()
+            tab._harness_state = HarnessRuntimeState(session_id=tab._session_id)
+            result = AITab._execute_tool_with_todo(tab, "delete_node", node_path="/obj/old")
+            self.assertFalse(result["success"])
+            tab._request_tool_confirmation.assert_called_once()
+            tab._execute_tool_impl.assert_not_called()
+
+    def test_direct_cook_blocks_on_cancelled_high_risk_or_incomplete_scan(self):
+        from unittest.mock import Mock
+        for report in [{"risk_level": "high", "scan_complete": True},
+                       {"risk_level": "low", "scan_complete": False}]:
+            tab = self._make_tab()
+            tab._agent_mode = True
+            tab._execute_tool_in_main_thread = Mock(return_value={"success": True, "data": report})
+            tab._request_tool_confirmation = Mock(return_value=False)
+            tab._execute_tool_impl = Mock()
+            result = AITab._execute_tool_with_todo(tab, "cook_node", node_path="/obj/fx/OUT")
+            self.assertFalse(result["success"])
+            tab._execute_tool_impl.assert_not_called()
+            tab._request_tool_confirmation.assert_called_once()
+            tab._execute_tool_in_main_thread.assert_called_once()
+
     def test_empty_geometry_after_cook_blocks_validation_signal(self):
         tab = self._make_tab()
         tab._agent_mode = True
@@ -413,6 +511,13 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._execute_tool_impl = lambda *args, **kwargs: results.pop(0)
 
         first = AITab._execute_tool_with_todo(tab, "get_geometry_summary", node_path="/obj/geo1/OUT")
+        def inspect(name, args):
+            self.assertEqual(name, "inspect_frame_range_risk")
+            self.assertEqual(args["node_path"], "/obj/geo1/OUT")
+            return {"success": True, "data": {"risk_level": "low", "scan_complete": True}}
+
+        tab._execute_tool_in_main_thread = inspect
+        tab._request_tool_confirmation = lambda *_: self.fail("low-risk cook prompted")
         cook = AITab._execute_tool_with_todo(tab, "cook_node", node_path="/obj/geo1/OUT")
         second = AITab._execute_tool_with_todo(tab, "get_geometry_summary", node_path="/obj/geo1/OUT")
 
@@ -526,6 +631,29 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
 
 class GovernedToolExecutorTest(unittest.TestCase):
+    def test_yolo_does_not_override_deny_even_after_automatic_approval(self):
+        from unittest.mock import Mock
+        policy = Mock()
+        policy.decide.side_effect = [ToolPolicyDecision("ask", "check"), ToolPolicyDecision("deny", "blocked")]
+        write, confirm = Mock(), Mock()
+        owner = GovernedToolExecutor(policy, write, confirm=confirm, audit=lambda row: True)
+        result = owner.execute("delete_node", {"node_path": "/obj/geo"}, {"mode": "agent", "yolo_mode": True})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"], "blocked")
+        self.assertTrue(policy.decide.call_args.args[2]["confirmed"])
+        confirm.assert_not_called()
+        write.assert_not_called()
+
+    def test_yolo_cannot_be_set_by_tool_arguments_or_grant_ask_mode_access(self):
+        from unittest.mock import Mock
+        write = Mock()
+        owner = GovernedToolExecutor(HarnessToolPolicyEngine(), write, audit=lambda row: True)
+        for mode, trusted in (("agent", False), ("agent", "true"), ("ask", True), ("plan_planning", True)):
+            result = owner.execute("delete_node", {"node_path": "/obj/geo", "yolo_mode": True},
+                                   {"mode": mode, "yolo_mode": trusted})
+            self.assertFalse(result["success"], (mode, result))
+        write.assert_not_called()
+
     def test_audit_failure_blocks_write_before_adapter(self):
         calls = []
 

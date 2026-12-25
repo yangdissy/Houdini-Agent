@@ -15,7 +15,7 @@ from houdini_agent.ui.cursor_rich_content import (
     SystemShellWidget,
 )
 from houdini_agent.ui.i18n import tr
-from houdini_agent.utils.undo_guard import creation_state, deletion_guard, input_source, restore_parameter
+from houdini_agent.utils.undo_guard import deletion_guard, input_source, restore_parameter, undo_created
 
 
 class ToolResultMixin:
@@ -23,8 +23,8 @@ class ToolResultMixin:
         """添加工具结果到执行流程（自动压缩长结果）"""
         if getattr(self, '_discard_run_output', False) is True:
             return
-        result_text = str(result.get('result', result.get('error', '')))
         success = result.get('success', True)
+        result_text = str(result.get('result', '') if success else result.get('error') or result.get('result', ''))
         if name in ('run_skill', 'get_skill_instructions') and isinstance(arguments, dict):
             resp = response_for_output(self)
             if resp is not None and hasattr(resp, '_feedback_calls'):
@@ -78,6 +78,13 @@ class ToolResultMixin:
                 invoke_on_main(self, "_add_tool_result_ui", name, short)
                 return
         
+        # Route each batch edit through the normal per-parameter card/ownership checks.
+        if name == 'batch_set_parameters':
+            for snap in (result.get('_undo_snapshot') or {}).get('parameters', []):
+                self._emit_node_operation('set_node_parameter', {'_undo_snapshot': snap})
+        if name == 'create_nodes_batch' and not success and result.get('partial') and result.get('_undo_snapshot'):
+            self._emit_node_operation(name, result)
+
         # ★ 通用节点变更检测：任何工具如果通过 before/after 快照检测到节点变更，生成 checkpoint
         if (name not in ('create_node', 'create_nodes_batch', 'create_wrangle_node', 'delete_node', 'set_node_parameter')
                 and result.get('_node_changes') and result.get('success')):
@@ -102,7 +109,7 @@ class ToolResultMixin:
         
         # 添加到执行流程（CollapsibleSection 风格，点击展开查看完整结果）
         if response_for_output(self):
-            prefix = "[err]" if not success else "[ok]"
+            prefix = "[partial]" if result.get("partial") else ("[ok]" if success else "[err]")
             if not success:
                 self._addStatus.emit(
                     f"恢复建议: {name} 执行失败，可点 Policy 按钮查看时间线并切换 Plan/Ask。"
@@ -341,7 +348,8 @@ class ToolResultMixin:
             paths: list = []
             
             if name in ('create_node', 'create_wrangle_node', 'create_nodes_batch'):
-                if name == 'create_nodes_batch' and (result.get('success') is not True or result.get('dry_run') is not False):
+                if name == 'create_nodes_batch' and (result.get('dry_run') is not False or
+                        not (result.get('success') or result.get('partial'))):
                     return
                 targets = undo_snapshot.get('created_nodes') if isinstance(undo_snapshot, dict) else None
                 if not isinstance(targets, list) or not targets or not all(
@@ -613,28 +621,9 @@ class ToolResultMixin:
                 self._show_toast(tr('toast.param_restored', undo_snapshot['param_name']))
 
             elif op_type == 'create':
-                remaining = undo_snapshot.get('created_nodes')
-                if not remaining or [t['path'] for t in remaining] != node_paths[:len(remaining)]:
+                count = len(undo_snapshot.get('created_nodes') or ())
+                if not undo_created(hou, node_paths, undo_snapshot):
                     return conflict()
-
-                def matches(target):
-                    node = hou.node(target['path'])
-                    if node is None or node.sessionId() != target['session_id'] or node.children():
-                        return False
-                    if 'batch_states' in undo_snapshot:
-                        states = undo_snapshot['batch_states']
-                        return states[target['path']] == creation_state(node, undo_snapshot['batch_ids'])
-                    return bool(target.get('state')) and target['state'] == creation_state(node)
-
-                if not all(matches(t) for t in remaining):
-                    return conflict()
-                count = len(remaining)
-                while remaining:
-                    target = remaining[-1]
-                    if not matches(target):
-                        return conflict()
-                    hou.node(target['path']).destroy()
-                    remaining.pop()
                 self._show_toast(tr('toast.undo_create', count))
 
             elif op_type == 'delete':

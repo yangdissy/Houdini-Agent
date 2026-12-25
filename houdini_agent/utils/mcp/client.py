@@ -19,7 +19,10 @@ import threading
 from collections import OrderedDict
 from typing import Any, Optional, Dict, List, Tuple
 from pathlib import Path
-from houdini_agent.utils.undo_guard import capture_parameter, creation_state, deletion_guard, plain_values, record_created
+from houdini_agent.utils.undo_guard import (
+    capture_parameter, check_references, creation_state, deletion_guard, internal_wires,
+    plain_values, record_created,
+)
 
 try:
     import hou  # type: ignore
@@ -1867,6 +1870,11 @@ class HoudiniMCP:
         if node is None:
             return None, f"未找到节点: {node_path}"
 
+        from ..fx_dependencies import cache_read_block
+        blocked = cache_read_block(node)
+        if blocked:
+            return None, blocked
+
         try:
             node.geometry()
             return node, None
@@ -2295,46 +2303,26 @@ class HoudiniMCP:
         set_results: List[Dict[str, Any]] = []
         failed: List[Dict[str, Any]] = []
 
+        snapshots = []
         for path in node_paths:
-            node = hou.node(path)
-            if not node:
-                failed.append({"path": path, "error": "节点未找到"})
-                continue
-
-            parm = node.parm(param_name)
-            if parm is None:
-                parm_tuple = node.parmTuple(param_name)
-                if parm_tuple and isinstance(value, (list, tuple)):
-                    try:
-                        parm_tuple.set(tuple(value))
-                        set_results.append({"path": node.path(), "value": list(value)})
-                    except Exception as e:
-                        failed.append({"path": node.path(), "error": str(e)})
-                else:
-                    # did-you-mean 风格提示
-                    try:
-                        candidates = [pt.name() for pt in node.parmTuples()]
-                        close = difflib.get_close_matches(param_name, candidates, n=3, cutoff=0.5)
-                        hint = f"（你是不是想用: {', '.join(close)}?）" if close else ""
-                    except Exception:
-                        hint = ""
-                    failed.append({
-                        "path": node.path(),
-                        "error": f"节点 {node.type().name()} 无参数 '{param_name}'{hint}",
-                    })
-                continue
-
+            # Use the same target checks, menu handling and readback as a single edit.
             try:
-                parm.set(value)
-                set_results.append({"path": node.path(), "value": value})
-            except Exception as e:
-                failed.append({"path": node.path(), "error": str(e)})
+                ok, message, snap = self.set_parameter(path, param_name, value)
+            except Exception as exc:
+                ok, message, snap = False, str(exc), None
+            if not ok or not snap:
+                failed.append({"path": path, "error": message})
+                continue
+            set_results.append({"path": snap["node_path"], "value": snap["new_value"]})
+            if snap["old_value"] != snap["new_value"] or snap.get("old_raw") != snap.get("new_raw"):
+                snapshots.append(snap)
 
         # 全部失败才算调用整体失败，方便上层区分"完全没成功"与"部分成功"
         overall_ok = bool(set_results) or not node_paths
         return overall_ok, {
             "param_name": param_name,
             "set": set_results,
+            "_snapshots": snapshots,
             "failed": failed,
             "summary": f"成功 {len(set_results)} / 失败 {len(failed)} / 共 {len(node_paths)}",
         }
@@ -3124,6 +3112,7 @@ class HoudiniMCP:
                     if parm_tuple:
                         if isinstance(parm_value, (list, tuple)):
                             try:
+                                check_references(parm_tuple)
                                 parm_tuple.set(parm_value)
                             except Exception as exc:
                                 parm_errors.append(f"{parm_name}: set 失败 - {exc}")
@@ -3135,7 +3124,8 @@ class HoudiniMCP:
                             f"{parm_name}: 未知参数名（用 get_parameter_schema 查节点 {new_node.type().name()} 的有效参数）")
                     continue
                 try:
-                    parm.set(parm_value)
+                    check_references([parm])
+                    parm.set(parm_value, follow_parm_reference=False)
                 except Exception as exc:
                     parm_errors.append(f"{parm_name}: set 失败 - {exc}")
             if parm_errors:
@@ -3407,6 +3397,7 @@ class HoudiniMCP:
                             parm_tuple = new_node.parmTuple(parm_name)
                             if parm_tuple is not None and isinstance(parm_value, (list, tuple)):
                                 try:
+                                    check_references(parm_tuple)
                                     parm_tuple.set(parm_value)
                                     continue
                                 except Exception as exc:
@@ -3420,7 +3411,8 @@ class HoudiniMCP:
                             )
                             continue
                         try:
-                            parm.set(parm_value)
+                            check_references([parm])
+                            parm.set(parm_value, follow_parm_reference=False)
                         except Exception as exc:
                             node_errors.append(
                                 f"[{node_id}] 参数 {parm_name}={parm_value!r} 设置失败: {exc}"
@@ -3510,7 +3502,18 @@ class HoudiniMCP:
                 err_text = "; ".join(node_errors + connection_errors) or "未创建任何节点"
                 return False, f"批量创建失败: {err_text}"
 
+            # 只记录本次 createNode 实际返回的节点；路径被复用时 sessionId 可阻止误删。
+            undo_nodes = plan.get('_undo_nodes')
+            if undo_nodes is not None:
+                try:
+                    undo_nodes.extend([{'path': created[nid].path(), 'session_id': created[nid].sessionId()}
+                                       for nid in creation_order])
+                except Exception:
+                    pass  # 无法取得完整身份时不提供撤销，不改变建图结果
+
             if has_hard_errors:
+                # Recovery must not depend on whether every node supports an undo snapshot.
+                plan['_partial_paths'] = [created[nid].path() for nid in creation_order]
                 # 部分成功 = 整体失败：让 AI 看见问题、决定回退或继续
                 msg = (
                     f"批量创建部分失败（已创建 {len(created)} 个: {summary}）\n"
@@ -3520,14 +3523,6 @@ class HoudiniMCP:
                     msg += "\n备注: " + "; ".join(messages)
                 return False, msg
 
-            # 只记录本次 createNode 实际返回的节点；路径被复用时 sessionId 可阻止误删。
-            undo_nodes = plan.get('_undo_nodes')
-            if undo_nodes is not None:
-                try:
-                    undo_nodes.extend([{'path': created[nid].path(), 'session_id': created[nid].sessionId()}
-                                       for nid in creation_order])
-                except Exception:
-                    pass  # 无法取得完整身份时不提供撤销，不改变建图结果
             msg = f"已创建 {len(created)} 个节点: {summary}"
             if messages:
                 msg += f"\n备注: {'; '.join(messages)}"
@@ -4015,6 +4010,7 @@ class HoudiniMCP:
         if node is None:
             return False, {"error": f"未找到节点: {node_path}"}
 
+        from ..fx_dependencies import dependencies, file_write_risk
         findings = []
         seen = set()
         pending = [node]
@@ -4036,6 +4032,12 @@ class HoudiniMCP:
                 category_name = str(node_type.category().name())
                 searchable = (type_name + " " + category_name).lower()
                 matched = sorted(term for term in high_risk_terms if term in searchable)
+                mode = file_write_risk(current)
+                if mode:
+                    findings.append({
+                        "code": "file_sop_may_write", "severity": "high",
+                        "node_path": current_path, "evidence": {"filemode": mode},
+                    })
                 if matched:
                     findings.append({
                         "code": "known_high_risk_node",
@@ -4044,7 +4046,7 @@ class HoudiniMCP:
                         "evidence": {"type_name": type_name, "category": category_name,
                                      "matched_terms": matched},
                     })
-                pending.extend(item for item in current.inputs() if item is not None)
+                pending.extend(item for item in dependencies(current) if item.path() not in seen)
         except Exception as exc:
             return True, {
                 "risk_level": "unknown",
@@ -4082,8 +4084,11 @@ class HoudiniMCP:
         }
 
     def cook_sample_frames(self, node_path: str,
-                           frames: List[float]) -> Tuple[bool, Dict[str, Any]]:
+                           frames: List[float], fx_review=None) -> Tuple[bool, Dict[str, Any]]:
         """预检后连续 cook 最多三个显式帧。"""
+        from .. import fx_review as fx
+        if fx_review is not None and fx_review not in fx.MODES:
+            return False, {"status": "blocked", "error": "Unknown fx_review mode"}
         preflight_ok, preflight = self.inspect_frame_range_risk(node_path, frames)
         if (not preflight_ok or preflight.get("risk_level") != "low"
                 or not preflight.get("scan_complete", False)):
@@ -4095,10 +4100,19 @@ class HoudiniMCP:
         node = hou.node(node_path)
         original_frame = float(hou.frame())
         frame_reports = []
+        disk_samples = bool(fx_review and node.type().name() == "file"
+                            and node.type().category().name() == "Sop")
         execution_error = None
         restore_error = None
         try:
             for frame in preflight["frames"]:
+                if disk_samples:
+                    try:
+                        metrics = fx.cache_sample(hou, node, frame, fx_review)
+                    except Exception as exc:
+                        metrics = {"unavailable": type(exc).__name__}
+                    frame_reports.append({"frame": frame, "fx": metrics, "cook_skipped": True})
+                    continue
                 hou.setFrame(frame)
                 started = time.perf_counter()
                 node.cook(force=False)
@@ -4109,11 +4123,22 @@ class HoudiniMCP:
                     "errors": list(node.errors()) if hasattr(node, "errors") else [],
                     "warnings": list(node.warnings()) if hasattr(node, "warnings") else [],
                 })
+                if fx_review:
+                    report = frame_reports[-1]
+                    try:
+                        if report["errors"] or node.needsToCook(hou.time()):
+                            report["fx"] = {"unavailable": "stale_or_failed_cook"}
+                            report["cook_succeeded"] = False
+                        else:
+                            report["fx"] = fx.measure(node.geometry(), fx_review)
+                    except Exception as exc:
+                        report["fx"] = {"unavailable": type(exc).__name__}
         except Exception as exc:
             execution_error = str(exc)
         finally:
             try:
-                hou.setFrame(original_frame)
+                if not disk_samples:
+                    hou.setFrame(original_frame)
             except Exception as exc:
                 restore_error = str(exc)
 
@@ -4127,6 +4152,9 @@ class HoudiniMCP:
             "restore_succeeded": restore_error is None,
             "warning": "Houdini may remain unresponsive during a frame cook; wait patiently.",
         }
+        if fx_review:
+            report["fx_review"] = fx.review(fx_review, frame_reports, completed)
+            report["fx_review"]["source"] = "file_sop_disk_cache_only" if disk_samples else "sop_output"
         if execution_error is not None:
             report["error"] = execution_error
         if restore_error is not None:
@@ -4583,6 +4611,9 @@ class HoudiniMCP:
                     if len(value) != len(parm_tuple):
                         return False, f"参数 {param_name} 是 {len(parm_tuple)} 维 tuple，但收到 {len(value)} 个值", None
                     # 快照旧值（元组参数）
+                    check_references(parm_tuple)
+                    if any(not self._parameter_writability(node, part)["writable"] for part in parm_tuple):
+                        return False, f"参数 {node_path}/{param_name} 含不可写分量", None
                     old_raw = plain_values(parm_tuple)
                     old_value = list(parm_tuple.eval())
                     resolved_value = []
@@ -4605,6 +4636,9 @@ class HoudiniMCP:
                 return False, f"参数 {param_name} 需要列表或元组值", None
         
         try:
+            check_references([parm])
+            if not self._parameter_writability(node, parm)["writable"]:
+                return False, f"参数 {node_path}/{param_name} 当前不可写", None
             old_raw = plain_values([parm])
             # 快照旧值（标量参数）
             try:
@@ -4615,7 +4649,7 @@ class HoudiniMCP:
                 old_value = parm.eval()
             
             resolved_value = resolve_menu_value(parm, value)
-            parm.set(resolved_value)
+            parm.set(resolved_value, follow_parm_reference=False)
             actual_value = parm.eval()
             snapshot = {
                 "node_path": node_path,
@@ -5139,6 +5173,9 @@ class HoudiniMCP:
             
         except Exception as e:
             result["error"] = f"{type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
+            frames = [f for f in traceback.extract_tb(e.__traceback__) if f.filename == "<string>"]
+            result["diagnostic"] = {"exception": type(e).__name__,
+                                    "line": frames[-1].lineno if frames else getattr(e, "lineno", None)}
             result["output"] = captured_output.getvalue()
             result["execution_time"] = time.time() - start_time
             return False, result
@@ -5228,6 +5265,41 @@ class HoudiniMCP:
             return {"success": True, "result": self._paginate_tool_result(
                 text, cache_key, hint, page)}
         return {"success": False, "error": data.get("error", "未知错误")}
+
+    def _tool_build_fx_study(self, args):
+        from ..fx_design import build
+        return build(hou, args)
+
+    def _tool_preview_fx_versions(self, args):
+        from ..fx_preview import preview
+        return preview(hou, args)
+
+    def _tool_revise_fx_layer(self, args):
+        from ..fx_revision import revise
+        return revise(hou, args)
+
+    def _tool_preview_fx_motion(self, args):
+        from ..fx_motion import preview
+        return preview(self, hou, args)
+
+    def _tool_fx_versions(self, args):
+        from ..fx_versions import manage
+        return manage(self, hou, args)
+
+    def _tool_build_fx_branch(self, args):
+        from ..fx_branch import build
+        return build(self, hou, args)
+
+    def _tool_inspect_fx_controls(self, args):
+        from ..artist_feedback import inspect_controls
+        from ..fx_versions import summary
+        result = inspect_controls(hou, args)
+        if result.get("success"):
+            approved = summary(hou)
+            if approved:
+                result["approved_fx"] = approved
+                result["result"] = str(result.get("result", "")) + "\nApproved FX " + str(approved)
+        return result
 
     def _tool_get_node_parameters(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """获取节点的所有可用参数（名称、类型、默认值、当前值），支持分页"""
@@ -5580,8 +5652,23 @@ class HoudiniMCP:
                         "error": f"参数 {node_path}/{param_name} 当前不可写",
                         "data": parameter_state,
                     }
+        if "visual_choice" in args:
+            from ..visual_trial import check_current
+            try:
+                check_current(self, hou, args["_visual_baseline"])
+            except Exception as exc:
+                return {"success": False, "error": "Visual selection unavailable. " + str(exc)}
         ok, msg, snapshot = self.set_parameter(node_path, param_name, value)
         result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        if ok and "visual_choice" in args:
+            result["visual_choice"] = args["visual_choice"]
+            trial = args["_visual_baseline"]
+            if trial.get("rollback"):
+                result["result"] += " Original parameter restored. Verify the viewport."
+            else:
+                result["result"] += (
+                    " Recheck the actual viewport. If worse and authorized, use the same visual_choice.trial_id "
+                    "with new observations and original value %s to revert." % trial["baseline"])
         if ok and snapshot:
             result["verification"] = {
                 "status": "verified",
@@ -5736,12 +5823,18 @@ class HoudiniMCP:
             ok, msg = self.create_network(plan)
         result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg,
                   "dry_run": plan["dry_run"]}
-        if ok and not plan["dry_run"] and undo_nodes:
+        if not ok and not plan["dry_run"] and (plan.get("_partial_paths") or undo_nodes):
+            paths = plan.get("_partial_paths") or [n["path"] for n in undo_nodes]
+            result.update(partial=True, replay_safe=False, recommended_next_action="collect_evidence",
+                          verification={"status": "partial", "created_paths": paths})
+            result["error"] = "已写入部分节点，请先检查现场，仅修复未完成项，禁止重建整批。\n" + msg
+        if not plan["dry_run"] and undo_nodes:
             snapshot = {"created_nodes": undo_nodes}
             ids = [entry['session_id'] for entry in undo_nodes]
             try:
-                states = {entry['path']: creation_state(hou.node(entry['path']), ids) for entry in undo_nodes}
-                snapshot.update(batch_states=states, batch_ids=ids)
+                members = [hou.node(entry['path']) for entry in undo_nodes]
+                states = {node.path(): creation_state(node, ids) for node in members}
+                snapshot.update(batch_states=states, batch_ids=ids, batch_wires=internal_wires(members))
             except Exception:
                 # A partially captured batch cannot safely be undone.
                 snapshot = None
@@ -6100,7 +6193,15 @@ class HoudiniMCP:
         node_path = args.get("node_path", "")
         if not node_path:
             return {"success": False, "error": "缺少 node_path 参数"}
-        ok, data = self.cook_sample_frames(node_path, args.get("frames"))
+        ok, data = self.cook_sample_frames(node_path, args.get("frames"), args.get("fx_review"))
+        if "fx_review" in data:
+            data["fx_review"]["restore_succeeded"] = data["restore_succeeded"]
+            details = json.dumps(data["fx_review"], ensure_ascii=False, allow_nan=False)
+            if ok:
+                return {"success": True, "result": "采样完成，仍需视觉复核 " + details, "data": data}
+            return {"success": False, "error": str(data.get("restore_error") or data.get("error"))
+                    + " " + details, "data": data, "scene_consistency": data.get("scene_consistency"),
+                    "restore_succeeded": data["restore_succeeded"]}
         if ok:
             return {"success": True, "result": "采样帧 cook 完成", "data": data}
         return {"success": False, "error": str(data.get("error", "采样帧 cook 失败")), "data": data}
@@ -6466,6 +6567,7 @@ class HoudiniMCP:
         with _SuspendHoudiniUIRedraw():
             ok, data = self.batch_set_parameters(node_paths, param_name, args.get("value"))
 
+        snapshots = data.pop("_snapshots", []) if isinstance(data, dict) else []
         # 完全失败：保持 success=False，错误清单回传
         if not ok:
             if isinstance(data, dict) and data.get("failed"):
@@ -6475,9 +6577,11 @@ class HoudiniMCP:
                 msg = data.get("error", "批量设置失败") if isinstance(data, dict) else str(data)
             return {"success": False, "error": msg}
 
-        # 部分或全部成功：success=True，结构化数据 + 人类可读摘要
+        # Preserve the public partial-success contract, keeping private snapshots out of data.
         summary = data["summary"]
         result_lines = [summary]
+        if data["failed"]:
+            result_lines.append("部分完成，请先回读现场，只处理失败项，禁止整批重放。")
         if data["set"]:
             result_lines.append("已设置: " + ", ".join(item["path"] for item in data["set"]))
         if data["failed"]:
@@ -6496,6 +6600,9 @@ class HoudiniMCP:
             "result": "\n".join(result_lines),
             "data": data,
             "camera_paths": cameras,
+            **({"partial": True, "replay_safe": False, "recommended_next_action": "collect_evidence"}
+               if data["failed"] else {}),
+            **({"_undo_snapshot": {"parameters": snapshots}} if snapshots else {}),
         }
 
     def _tool_find_nodes_by_param(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -6553,8 +6660,24 @@ class HoudiniMCP:
         security_msg = self._check_code_security(code)
         if security_msg:
             return {**rejected, "error": security_msg}
+        checks = args.get("hom_checks")
+        if "hom_checks" in args:
+            from .. import hom_checks
+            try:
+                hom_checks.preflight(hou, checks)
+            except (ValueError, TypeError) as exc:
+                return {**rejected, "error": str(exc)}
+            except Exception as exc:
+                return {**rejected, "error": "HOM preflight unavailable " + type(exc).__name__}
         ok, result = self.execute_python(code, timeout=timeout, inputs=json.loads(inputs_json))
         execution_stage = result["execution_stage"]
+        verification = None
+        if checks and execution_stage != "not_started":
+            verification = hom_checks.readback(hou, checks)
+            if ok and verification["status"] != "verified":
+                ok = False
+                execution_stage = "verification"
+                result["error"] = "HOM postconditions failed. Inspect affected paths and repair only mismatches."
         if ok:
             output_parts = []
             if result.get("output"):
@@ -6568,6 +6691,8 @@ class HoudiniMCP:
                        "result": self._paginate_tool_result(full_text, cache_key, hint, page)}
             if "data" in result:
                 payload["data"] = result["data"]
+            if verification:
+                payload["verification"] = verification
             return payload
         # 失败：包含部分输出（如果有）+ 完整错误 + 执行时间
         error_parts = []
@@ -6577,6 +6702,10 @@ class HoudiniMCP:
         error_parts.append(result.get("error", "执行失败"))
         error_parts.append(f"执行时间: {result.get('execution_time', 0):.3f}s")
         payload = {"success": False, "execution_stage": execution_stage, "result": partial_output}
+        if verification:
+            payload["verification"] = verification
+        if result.get("diagnostic"):
+            payload["diagnostic"] = result["diagnostic"]
         if execution_stage != "not_started":
             error_parts.append("脚本已开始执行，场景可能已修改。请先用只读工具检查场景，不要直接重跑。")
             payload["replay_safe"] = False
@@ -6604,6 +6733,11 @@ class HoudiniMCP:
             return {"success": False, "error": "缺少 node_path 参数（要验证的 SOP 节点路径）"}
         if hou is None:
             return {"success": False, "error": "未检测到 Houdini API"}
+
+        from ..fx_dependencies import cache_read_block
+        blocked = cache_read_block(hou.node(node_path)) if hasattr(hou, "node") else None
+        if blocked:
+            return {"success": False, "validation_blocked": True, "error": blocked, "block_reason": blocked}
 
         transaction = ScopedValidationTransaction(
             hou.updateModeSetting,
@@ -7188,7 +7322,12 @@ class HoudiniMCP:
             category = (args or {}).get("category") or None
             query = (args or {}).get("query") or None
             limit = (args or {}).get("limit", 5)
-            skills = _list_skills(category=category, query=query, limit=limit)
+            extra = {}
+            if "subgoals" in (args or {}):
+                if not isinstance(query, str) or not query.strip():
+                    return {"success": False, "error": "subgoals requires the original query"}
+                extra["subgoals"] = args["subgoals"]
+            skills = _list_skills(category=category, query=query, limit=limit, **extra)
             if not skills:
                 if query:
                     return {"success": True, "result": f"没有找到与 '{query}' 相关的 Skill。"}
@@ -7628,6 +7767,13 @@ class HoudiniMCP:
     _TOOL_DISPATCH: Dict[str, str] = {
         "create_wrangle_node": "_tool_create_wrangle_node",
         "get_network_structure": "_tool_get_network_structure",
+        "build_fx_study": "_tool_build_fx_study",
+        "preview_fx_versions": "_tool_preview_fx_versions",
+        "revise_fx_layer": "_tool_revise_fx_layer",
+        "preview_fx_motion": "_tool_preview_fx_motion",
+        "fx_versions": "_tool_fx_versions",
+        "build_fx_branch": "_tool_build_fx_branch",
+        "inspect_fx_controls": "_tool_inspect_fx_controls",
         "get_node_parameters": "_tool_get_node_parameters",
         "get_parameter_schema": "_tool_get_parameter_schema",
         "find_parameter_references": "_tool_find_parameter_references",
@@ -7709,24 +7855,25 @@ class HoudiniMCP:
         # 视口与网络编辑器交互
         "set_viewport_camera": "_tool_set_viewport_camera",
         "set_node_position": "_tool_set_node_position",
+        "visual_trial": "_tool_visual_trial",
         "capture_viewport": "_tool_capture_viewport",
         "visual_review": "_tool_visual_review",
         "capture_network": "_tool_capture_network",
     }
 
     @contextlib.contextmanager
-    def _undo_group(self, tool_name: str):
+    def _undo_group(self, tool_name: str, args=None):
         """统一为写操作包一个 undo group。读操作和无 hou 环境时直接 pass-through。"""
         use_undo = False
         try:
             from ..tool_registry import get_tool_registry
             use_undo = bool(
-                (get_tool_registry().get_execution_semantics(tool_name) or {}).get("undo")
+                (get_tool_registry().get_execution_semantics(tool_name, args) or {}).get("undo")
             )
         except Exception:
             use_undo = False
-        if (hou is not None and use_undo and hasattr(hou, "undos")
-                and threading.current_thread() is threading.main_thread()):
+        if (use_undo and threading.current_thread() is threading.main_thread()
+                and hou is not None and hasattr(hou, "undos")):
             try:
                 with hou.undos.group(f"Agent: {tool_name}"):
                     yield
@@ -7867,6 +8014,13 @@ class HoudiniMCP:
         except Exception:
             pass
         
+        from ..fx_versions import guard
+        try:
+            reason = guard(hou, tool_name, arguments)
+        except Exception as exc:
+            return {"success": False, "error": "Unable to verify approved FX: " + str(exc)}
+        if reason:
+            return {"success": False, "error": reason}
         handler_name = self._TOOL_DISPATCH.get(tool_name)
         
         # Non-core tools are resolved exclusively through ToolRegistry.
@@ -7894,7 +8048,7 @@ class HoudiniMCP:
             return {"success": False, "error": f"工具处理器未实现: {handler_name}"}
         
         try:
-            with self._undo_group(tool_name):
+            with self._undo_group(tool_name, arguments):
                 result = handler(arguments)
             # 工具返回失败时，自动附加用法提示
             if not result.get("success") and result.get("error"):
@@ -8171,6 +8325,10 @@ class HoudiniMCP:
         except Exception as exc:
             return {'success': False, 'error': f'移动网络节点失败: {exc}'}
 
+    def _tool_visual_trial(self, args):
+        from ..visual_trial import run
+        return run(self, hou, args)
+
     def _capture_viewport(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Capture one viewport frame as bytes with comparison metadata."""
         if hou is None:
@@ -8201,8 +8359,10 @@ class HoudiniMCP:
             if viewer is None:
                 return {"success": False, "error": "找不到 Scene Viewer 面板，请确保有打开的 3D 视口"}
 
+            from ..visual_trial import view_signature
             current_frame = float(hou.frame())
             viewport = viewer.curViewport()
+            signature = view_signature(viewport)
             expected_camera = args.get('expected_camera_path')
             expected_view = args.get('expected_viewport')
             if expected_view is not None and viewport.name() != expected_view:
@@ -8256,6 +8416,8 @@ class HoudiniMCP:
             except Exception:
                 pass
 
+            if signature != view_signature(viewport) or float(hou.frame()) != current_frame:
+                return {"success": False, "error": "Frame or view changed during capture", "failure_stage": "view_changed"}
             if expected_view is not None and viewport_name != expected_view:
                 return {'success': False, 'error': '截图期间子视口已改变，已丢弃画面', 'failure_stage': 'viewport_mismatch'}
             camera_path = viewport.cameraPath() or ''
@@ -8271,6 +8433,7 @@ class HoudiniMCP:
                     "frame": current_frame,
                     "viewport": viewport_name,
                     "camera_mode": "camera" if camera_path else "free",
+                    "view_signature": signature,
                     "camera_path": camera_path,
                     "resolution": [width, height],
                     "target_path": str(args.get("target_path") or "").strip(),
@@ -8377,6 +8540,20 @@ class HoudiniMCP:
                 "failure_stage": "frame",
             }, restore_state
 
+    @staticmethod
+    def _viewport_freshness(path):
+        # Never evaluate geometry or change update mode just to classify a snapshot.
+        try:
+            if path:
+                target = hou.node(path)
+                if target is not None and target.type().category() == hou.sopNodeTypeCategory():
+                    return "stale" if target.needsToCook(hou.time()) else "target_current"
+            if hou.updateModeSetting() == hou.updateMode.Manual:
+                return "manual_unknown"
+        except Exception:
+            return "unknown"
+        return "not_checked"
+
     def _tool_capture_viewport(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """截取当前 Houdini 3D 视口的快照，返回 base64 编码的图片。"""
         import base64
@@ -8422,6 +8599,7 @@ class HoudiniMCP:
                 "_viewport_image": base64.b64encode(img_bytes).decode('utf-8'),
                 "_image_media_type": capture["media_type"],
                 "fingerprint": fingerprint,
+                "fx_freshness": self._viewport_freshness(args.get("target_path")),
             }
         except Exception as e:
             import traceback
