@@ -2818,28 +2818,17 @@ class AIClient:
         if not enable_thinking:
             return ""
 
+        if round_failed:
+            return (
+                "\n\n[逐项核对失败原因。仅调用前校验失败可在授权范围内修正参数，无需调用check_errors。"
+                "可能已执行时，先查回执或只读核实，禁止重放。说明已完成、未确认的部分和下一步。]"
+            )
+        if native_thinking:
+            return ""
+
         tool_names = [call[1] for call in parsed_calls if len(call) > 1]
         tool_count = len(tool_names)
         simple_success_tools, deep_think_tools = cls._thinking_tool_groups()
-
-        if native_thinking:
-            # 原生推理模型不再引导手写 <think> XML 标签，仅保留出错修正与答案输出位置提醒
-            if round_failed:
-                return (
-                    "\n\n[注意：上述工具调用返回了错误，这是工具调用层面的参数或执行错误，"
-                    "不是Houdini节点cooking错误，无需调用check_errors。"
-                    "请直接根据错误信息修正参数后重新调用该工具。]"
-                )
-            return ""
-
-        if round_failed:
-            return (
-                "\n\n[注意：上述工具调用返回了错误，这是工具调用层面的参数或执行错误，"
-                "不是Houdini节点cooking错误，无需调用check_errors。"
-                "请直接根据错误信息修正参数后重新调用该工具。"
-                "如需继续，请使用简短或深度 <think> 分析失败原因和下一步；"
-                "不要为了格式输出冗长复盘。]"
-            )
 
         if tool_count == 1 and tool_names[0] in simple_success_tools and iteration <= 1:
             return (
@@ -2983,17 +2972,23 @@ class AIClient:
 
         if content.lstrip().startswith('{'):
             try:
-                payload = json.loads(content)
+                # Tool messages can end in a host follow-up after the JSON.
+                payload, _ = json.JSONDecoder().raw_decode(content.lstrip())
             except (ValueError, TypeError):
                 payload = None
-            if isinstance(payload, dict) and payload.get('result_ref') and (
-                payload.get('stored') is True or 'content' in payload
-                or payload.get('content_omitted') is True
+            if isinstance(payload, dict) and (
+                payload.get('error_code') == 'tool_not_exposed' or
+                payload.get('result_ref') and (
+                    payload.get('stored') is True or 'content' in payload
+                    or payload.get('content_omitted') is True
+                )
             ):
                 summary = {
                     key: payload[key] for key in (
                         'success', 'stored', 'result_ref', 'size', 'sha256',
                         'pointer', 'offset', 'next_offset', 'total_chars',
+                        'replay_safe', 'partial', 'scene_consistency', 'thread_still_running',
+                        'request_ref', 'operation_id', 'audit_status', 'error_code', 'execution_stage', 'recovery_hint',
                     ) if key in payload
                 }
                 if 'content' in payload or payload.get('content_omitted') is True:
@@ -3171,6 +3166,7 @@ class AIClient:
             min_rounds=2,
             summarize_fn=self._summarize_tool_content,
             keep_current_image=supports_vision,
+            count_round_tokens=self._estimate_messages_tokens,
         )
         result = assembly.messages()
         print(f"[AI Client] 渐进式裁剪: level={trim_level}, 消息 {len(working_messages)} → {len(result)}")
@@ -3268,18 +3264,24 @@ class AIClient:
         if not isinstance(result, dict) or result.get('stored') or result.get('audit_status') == 'degraded':
             return content
         if result.get('thread_still_running') or result.get('scene_consistency') == 'unknown':
-            hint = "Stop writes. Check get_operation_status with the receipt before inspecting the scene. Never replay."
-        elif result.get('partial'):
-            hint = "Read back the changed paths and failed items. Never resend the entire batch."
-        elif result.get('error_code') in ('parameter_locked', 'parameter_disabled'):
-            hint = "Inspect get_parameter_schema and references. Do not unlock, override or edit a driver without approval."
+            hint = "Stop writes. Check get_operation_status with request_ref (list_operation_receipts if missing). Never replay."
         elif result.get('restore_succeeded') is False and result.get('restore_attempted'):
             hint = "Stop writes until the original Houdini update mode has been restored."
-        elif isinstance(result.get('verification'), dict) and result['verification'].get('status') == 'applied_unknown':
+        elif result.get('partial'):
+            hint = "Read back the changed paths and failed items. Never resend the entire batch."
+        elif result.get('error_code') in ('parameter_locked', 'parameter_disabled', 'node_inside_locked_hda'):
+            hint = "Inspect get_parameter_schema and references. Do not unlock, override or edit a driver without approval."
+        elif (result.get('replay_safe') is False or
+              isinstance(result.get('verification'), dict) and result['verification'].get('status') == 'applied_unknown'):
             hint = "Read back this target before any further write. Do not assume success or replay."
         else:
             return content
-        return content + "\n[Recovery] " + hint
+        # The validation header survives old-round compaction. A trailing hint
+        # would be lost on long errors or when paths take up the summary budget.
+        header = "[validation recovery=" + hint
+        if content.startswith("[validation "):
+            return header + ", " + content[len("[validation "):]
+        return header + "]\n" + content
 
     def _format_tool_result(self, tool_name: str, result: dict) -> str:
         """统一工具结果压缩逻辑（供两种 agent loop 共用）
@@ -3294,6 +3296,11 @@ class AIClient:
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if key not in ('_viewport_image', '_undo_snapshot')}
         result = sanitize_tool_result(result)
+        if result.get('error_code') == 'tool_not_exposed':
+            result['recovery_hint'] = (
+                "Use search_tool_contracts(query=<tool name>, load=true) if permitted. "
+                "Wait for the next model request."
+            )
         if result.get('error_code') == 'tool_not_exposed' or result.get('audit_status') == 'degraded':
             return json.dumps(result, ensure_ascii=False, default=str)
         if (result.get('stored') is True and result.get('result_ref')) or (
@@ -3303,6 +3310,12 @@ class AIClient:
 
         def validation_signals(payload):
             signals = []
+            receipt = payload.get('operation_receipt')
+            uncertain = payload.get('thread_still_running') or payload.get('scene_consistency') == 'unknown'
+            if uncertain and isinstance(receipt, dict):
+                ref = receipt.get('request_ref')
+                if isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{32}', ref):
+                    signals.append(f"request_ref={ref}")
             freshness = payload.get('freshness')
             for key in ('health', 'validation_blocked', 'mode', 'restore_attempted', 'restore_succeeded', 'restored_update_mode'):
                 if key in payload:
@@ -3605,7 +3618,7 @@ class AIClient:
     @staticmethod
     def _extract_compacted_history(working_messages: list) -> list:
         """从已压缩的 working_messages 中剥离前导 system 与临时 <retrieved_context>，供回写会话历史。"""
-        from ..core.agent_request_assembly import strip_ephemeral_context
+        from ..core.agent_request_assembly import clean_user_content
         idx = 0
         while idx < len(working_messages) and working_messages[idx].get('role') == 'system':
             idx += 1
@@ -3617,21 +3630,7 @@ class AIClient:
             item.pop('reasoning_content', None)
             item.pop('thinking_blocks', None)
             if item.get('role') == 'user':
-                content = item.get('content')
-                if isinstance(content, str) and '<retrieved_context>' in content:
-                    item['content'] = strip_ephemeral_context(content)
-                elif isinstance(content, list):
-                    cleaned_parts = []
-                    for part in content:
-                        if isinstance(part, dict) and part.get('type') == 'text':
-                            cleaned = strip_ephemeral_context(part.get('text', ''))
-                            if cleaned:
-                                new_part = dict(part)
-                                new_part['text'] = cleaned
-                                cleaned_parts.append(new_part)
-                        else:
-                            cleaned_parts.append(part)
-                    item['content'] = cleaned_parts
+                item['content'] = clean_user_content(item.get('content'))
             out.append(item)
         return out
 
@@ -3750,6 +3749,7 @@ class AIClient:
             tools=tools, min_rounds=2,
             summarize_fn=self._summarize_tool_content,
             keep_current_image=supports_vision,
+            count_round_tokens=self._estimate_messages_tokens,
         )
         pruned_body = [m for rnd in assembly.history_rounds for m in rnd]
         n_dropped = n_rounds - len(assembly.history_rounds)

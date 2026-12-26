@@ -13,7 +13,7 @@ import json
 import os
 import re
 from typing import List, Dict, Any, Optional, Tuple, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 # ============================================================
@@ -22,6 +22,8 @@ from enum import Enum
 _tiktoken = None
 _encoding_cache: Dict[str, Any] = {}
 _ENCODING_UNAVAILABLE = object()
+_CJK_RUN = re.compile(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+')
+_CODE_SYMBOL = re.compile(r'[{}\[\]:,;()=<>+\-*/|&^~!@#$%]')
 
 def _get_encoding(model: str):
     """获取 tiktoken 编码器（带缓存）"""
@@ -74,11 +76,12 @@ def count_tokens(text: str, model: str = '') -> int:
         except Exception:
             pass
     # ---- 改良启发式估算 ----
-    # JSON / 代码块中有大量 { } " , : 等占 1 token 的符号
-    chinese_chars = len(re.findall(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]', text))
-    # 代码 / JSON 特征字符（单字符就是一个 token）
-    code_chars = len(re.findall(r'[{}\[\]:,;()=<>+\-*/|&^~!@#$%]', text))
-    other_chars = len(text) - chinese_chars - code_chars
+    # ASCII symbols and CJK ranges are disjoint. Strip whole runs instead of
+    # allocating one matched string per Chinese character.
+    remaining = text if text.isascii() else _CJK_RUN.sub('', text)
+    chinese_chars = len(text) - len(remaining)
+    code_chars = len(_CODE_SYMBOL.findall(remaining))
+    other_chars = len(remaining) - code_chars
     tokens = chinese_chars / 1.5 + code_chars + other_chars / 3.8
     return max(1, int(tokens))
 
@@ -449,12 +452,13 @@ def prune_context_assembly_to_token_target(
     keep_current_image: bool = True,
     *,
     render_messages: Optional[Callable[[ContextAssembly], List[Dict[str, Any]]]] = None,
+    count_round_tokens: Optional[Callable[[List[Dict[str, Any]]], int]] = None,
 ) -> ContextPruneResult:
     """统一退化：旧图片→旧 tool 结果→旧 rounds→按优先级删除 dynamic sections。"""
     tools = tools or []
 
-    def count() -> int:
-        messages = render_messages(assembly) if render_messages is not None else assembly.messages()
+    def count(current=assembly) -> int:
+        messages = render_messages(current) if render_messages is not None else current.messages()
         return count_tokens_fn(messages, tools)
 
     messages = flatten_context_rounds(assembly.history_rounds)
@@ -471,8 +475,9 @@ def prune_context_assembly_to_token_target(
         if any(isinstance(part, dict) and part.get('type') == 'image_url' for part in content):
             msg['content'] = '\n'.join(part for part in text_parts if part) or '[图片已移除]'
 
-    if count() <= target_tokens:
-        return ContextPruneResult(0, count(), target_tokens)
+    total = count()
+    if total <= target_tokens:
+        return ContextPruneResult(0, total, target_tokens)
 
     protect_n = max(min_rounds, int(len(assembly.history_rounds) * 0.6))
     compress_old_round_tool_results(
@@ -480,24 +485,41 @@ def prune_context_assembly_to_token_target(
         protect_n,
         summarize_fn=summarize_fn,
     )
-    removed = prune_context_rounds_to_token_target(
-        assembly.history_rounds,
-        target_tokens,
-        lambda _: count(),
-        min_rounds=min_rounds,
-        check_before_pop=True,
-    )
-    if removed:
-        assembly.summary_message = {
-            'role': 'system',
-            'content': f'[Context] 已自动压缩 {removed} 个早期对话轮次。',
-        }
-
+    rounds = assembly.history_rounds
+    if count_round_tokens is not None and 0 < min_rounds < len(rounds):
+        # Only for additive counters. The mandatory suffix owns the last user
+        # message (including attached context), prefix and schema overhead.
+        removed = len(rounds) - min_rounds
+        total = count(replace(assembly, history_rounds=rounds[removed:]))
+        while removed and total <= target_tokens:
+            total += count_round_tokens(rounds[removed - 1])
+            if total > target_tokens:
+                break
+            removed -= 1
+        del rounds[:removed]
+    else:
+        removed = prune_context_rounds_to_token_target(
+            rounds, target_tokens, lambda _: count(), min_rounds=min_rounds,
+        )
+    # The notice can push an otherwise fitting suffix back over budget.
+    # Account for it before giving up retrievals or rejecting the request.
+    while True:
+        if removed:
+            assembly.summary_message = {
+                'role': 'system',
+                'content': f'[Context] 已自动压缩 {removed} 个早期对话轮次。',
+            }
+        total = count()
+        if not removed or total <= target_tokens or len(rounds) <= min_rounds:
+            break
+        del rounds[0]
+        removed += 1
     for section in sorted(assembly.dynamic_sections, key=lambda item: item.degrade_priority):
-        if count() <= target_tokens:
+        if total <= target_tokens:
             break
         section.messages.clear()
-    return ContextPruneResult(removed, count(), target_tokens)
+        total = count()
+    return ContextPruneResult(removed, total, target_tokens)
 
 
 def plan_context_rounds(

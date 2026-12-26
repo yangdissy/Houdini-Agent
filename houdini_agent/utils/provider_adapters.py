@@ -142,20 +142,18 @@ class AnthropicRequestAdapter:
         if anthropic_msgs and anthropic_msgs[0]["role"] == "assistant":
             anthropic_msgs.insert(0, {"role": "user", "content": "请继续。"})
 
+        # All outgoing blocks were allocated above. Grow each run in place
+        # instead of copying the entire prefix for every adjacent turn.
+        def blocks(message):
+            content = message["content"]
+            return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
         merged: List[Dict[str, Any]] = []
         for message in anthropic_msgs:
             if merged and merged[-1]["role"] == message["role"]:
-                prev_content = merged[-1]["content"]
-                curr_content = message["content"]
-                if isinstance(prev_content, str):
-                    prev_content = [{"type": "text", "text": prev_content}]
-                if isinstance(curr_content, str):
-                    curr_content = [{"type": "text", "text": curr_content}]
-                if not isinstance(prev_content, list):
-                    prev_content = [prev_content]
-                if not isinstance(curr_content, list):
-                    curr_content = [curr_content]
-                merged[-1]["content"] = prev_content + curr_content
+                previous = merged[-1]
+                previous["content"] = blocks(previous)
+                previous["content"].extend(blocks(message))
             else:
                 merged.append(message)
 
