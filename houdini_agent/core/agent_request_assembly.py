@@ -15,6 +15,7 @@ from houdini_agent.utils.token_optimizer import (
     ContextAssembly,
     ContextPruneResult,
     DynamicContextSection,
+    TokenOptimizer,
     build_context_assembly,
     compress_old_round_tool_results,
     flatten_context_rounds,
@@ -52,8 +53,6 @@ class ToolExposureState:
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
                  capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
                  yolo_mode: bool = False):
-        from houdini_agent.utils.token_optimizer import TokenOptimizer
-
         self.registry = registry
         self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
         self._preferred = {"hom": "execute_python", "probe": "run_isolated_probe", "artist": "inspect_fx_controls"}.get(hom_route)
@@ -233,20 +232,18 @@ def normalize_history(
         elif role == 'assistant':
             normalized.append({k: v for k, v in msg.items() if k not in _INTERNAL_FIELDS})
         elif role == 'user':
-            content = msg.get('content')
+            content = clean_user_content(msg.get('content'))
             if isinstance(content, list) and not (idx == last_user_idx and supports_vision):
                 text_parts = [
-                    strip_ephemeral_context(part.get('text', '')) for part in content
+                    part.get('text', '') for part in content
                     if isinstance(part, dict) and part.get('type') == 'text'
                 ]
                 normalized.append({
                     'role': 'user',
                     'content': '\n'.join(text for text in text_parts if text) or image_placeholder,
                 })
-            elif isinstance(content, str) and '<retrieved_context>' in content:
-                cleaned_msg = msg.copy()
-                cleaned_msg['content'] = strip_ephemeral_context(content)
-                normalized.append(cleaned_msg)
+            elif content is not msg.get('content'):
+                normalized.append(dict(msg, content=content))
             else:
                 normalized.append(msg)
         elif role == 'system':
@@ -294,6 +291,26 @@ def strip_ephemeral_context(text: str) -> str:
     if not isinstance(text, str) or "<retrieved_context>" not in text:
         return text
     return _EPHEMERAL_CONTEXT_RE.sub("", text).strip()
+
+
+def clean_user_content(content):
+    """Strip prior retrievals from text and multimodal turns without copying images."""
+    if not isinstance(content, list):
+        return strip_ephemeral_context(content)
+    parts = []
+    changed = False
+    for part in content:
+        if isinstance(part, dict) and part.get('type') == 'text':
+            text = part.get('text', '')
+            cleaned = strip_ephemeral_context(text)
+            if not cleaned:
+                changed = True
+                continue
+            if cleaned != text:
+                changed = True
+                part = dict(part, text=cleaned)
+        parts.append(part)
+    return parts if changed else content
 
 
 def append_ephemeral_context_to_last_user(
@@ -449,6 +466,10 @@ def finalize_context_request(
         messages, _ = render_context(current, supports_vision, is_reasoning_model)
         return messages
 
+    def count_round(messages):
+        return count_tokens(normalize_provider_messages(messages, is_reasoning_model), None)
+
+    additive = getattr(count_tokens, '__func__', None) is TokenOptimizer.calculate_message_tokens
     tools = finalize_tools(selected_tools, registry_tools, supports_vision)
     budget_result = prune_context_assembly_to_token_target(
         assembly,
@@ -459,6 +480,7 @@ def finalize_context_request(
         summarize_fn=summarize_tool_content,
         keep_current_image=supports_vision,
         render_messages=render,
+        count_round_tokens=count_round if additive else None,
     )
     messages, retained_sections = render_context(assembly, supports_vision, is_reasoning_model)
     return AgentRequest(

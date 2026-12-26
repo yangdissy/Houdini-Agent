@@ -2,6 +2,7 @@
 """Send/run orchestration for AITab: _on_send, tool selection, and _run_agent."""
 
 import logging
+import re
 import threading
 import traceback
 
@@ -19,7 +20,7 @@ from houdini_agent.utils.ai_client import (
 )
 from houdini_agent.utils.ultra_optimizer import UltraOptimizer
 from houdini_agent.utils.visual_review_settings import is_auto_visual_review_enabled
-from houdini_agent.utils.token_optimizer import DynamicContextSection
+from houdini_agent.utils.token_optimizer import DynamicContextSection, message_content_text
 from houdini_agent.core.agent_request_assembly import (
     build_context,
     finalize_context_request,
@@ -28,10 +29,57 @@ from houdini_agent.core.agent_request_assembly import (
     has_prior_completed_turn,
     prepare_history_for_request,
     render_context,
+    strip_ephemeral_context,
 )
 from houdini_agent.utils.plan_manager import (
     PLAN_TOOL_UPDATE_STEP,
 )
+
+
+_HOST_CONTEXT = ('[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ')
+_ACK = r'(?:好的?|可以|行|没问题|确认|ok|yes)'
+_CONTINUE = re.compile(
+    rf'(?:{_ACK}|(?:{_ACK}[，, ]*)?(?:请|那就|就|还是)?'
+    r'(?:继续|接着(?:上次)?|开始|执行|下一步|就这样|照做|go ahead|continue|proceed|'
+    r'按(?:(?:刚才|之前|上面|上次|这个|原来|你说)(?:说的|的)?(?:方案|计划|步骤)?|方案|计划|步骤))'
+    r'(?:做|来|执行|操作|下一步|完成|往下做)?)(?:吧|一下)?[。.!！ ]*', re.I)
+_PROPOSAL = re.compile(
+    r"(?:我(?:会|将|准备|打算)?(?:使用|调用|用)|I(?: will|[’']ll) use)\s*`?([a-z]+_[a-z_]+)", re.I)
+
+
+def _selection_context(text, history):
+    """Build routing hints only. Never use historical text as permission."""
+    current = text.split('\nFX context ', 1)[0].strip()
+    if _CONTINUE.fullmatch(current):
+        text += _previous_task(history)
+    if re.search(r'报错|出错|排查|没(?:有)?生效|不生效|没反应|失败了', text):
+        text += '\n诊断'
+    if re.search(r'接起来|连起来|接到|连到|接上(?!次)', text):
+        text += '\n连接'
+    return text
+
+
+def _previous_task(history):
+    # The current user turn has already been appended. Skip host turns and
+    # tool output. Only explicit proposed tool names carry over from replies.
+    seen = 0
+    proposed = []
+    for message in reversed(history):
+        content = message.get('content')
+        if message.get('role') == 'assistant' and seen and isinstance(content, str):
+            proposed.extend(_PROPOSAL.findall(strip_ephemeral_context(content)[:2000]))
+        if message.get('role') != 'user':
+            continue
+        previous = strip_ephemeral_context(message_content_text(content)).strip()
+        if previous.startswith(_HOST_CONTEXT):
+            continue
+        seen += 1
+        if seen > 5:
+            break
+        if seen == 1 or _CONTINUE.fullmatch(previous):
+            continue
+        return '\n' + '\n'.join([previous[:2000]] + proposed[:3])
+    return ''
 
 
 def _confirmed_plan_tools(base_tools: List[dict]) -> List[dict]:
@@ -201,9 +249,7 @@ class SendOrchestratorMixin:
             content = message.get('content', '')
             # These user-role history entries are host instructions or scene data,
             # not permission to capture on retry or after a Plan confirmation.
-            if isinstance(content, str) and content.startswith((
-                '[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ',
-            )):
+            if isinstance(content, str) and content.startswith(_HOST_CONTEXT):
                 continue
             if isinstance(content, list):
                 return ' '.join(
@@ -254,27 +300,13 @@ class SendOrchestratorMixin:
         try:
             from ..utils.tool_registry import get_tool_registry
             reg = get_tool_registry()
-            # 「好，开始执行」这类短消息没有意图关键词，会丢掉上一轮已确定要用的工具（如 execute_python），
-            # 所以把上一条用户消息和上一条助手回复一并纳入意图判定。
-            context_parts = [user_message or ""]
             history = (self._agent_history if getattr(self, '_agent_session_id', None)
                        else getattr(self, '_conversation_history', []))
-
-            def _texts(role):
-                return [
-                    m['content'] for m in history
-                    if m.get('role') == role and isinstance(m.get('content'), str) and m['content']
-                ]
-
-            users, assistants = _texts('user'), _texts('assistant')
-            if assistants:
-                context_parts.append(assistants[-1][:2000])
-            if len(users) > 1:
-                context_parts.append(users[-2][:2000])
-
-            selected = reg.select_tools_for_request(
-                "\n".join(context_parts), mode=mode
-            )
+            selected = reg.select_tools_for_request(_selection_context(user_message or "", history), mode=mode)
+            if any(t['function']['name'] == 'remember_memory' for t in selected):
+                from ..utils.explicit_memory import ExplicitMemoryService
+                if not ExplicitMemoryService.has_explicit_save_intent(user_message):
+                    selected = [t for t in selected if t['function']['name'] != 'remember_memory']
         except Exception as e:
             raise RuntimeError("Tool selection unavailable; refusing unfiltered exposure") from e
 
