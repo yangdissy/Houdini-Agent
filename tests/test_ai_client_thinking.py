@@ -21,6 +21,18 @@ def _call(tool_name, args=None):
     return ("call_1", tool_name, args or {}, {})
 
 
+class AIClientStartupTest(unittest.TestCase):
+    def test_client_uses_session_without_loading_a_second_trust_store(self):
+        with mock.patch.object(AIClient, '_read_api_key', return_value='offline'), \
+                mock.patch('houdini_agent.utils.ai_client.WebSearcher'), \
+                mock.patch('houdini_agent.utils.ai_client.requests.Session') as session, \
+                mock.patch('ssl.create_default_context') as context:
+            client = AIClient()
+        context.assert_not_called()
+        session.assert_called_once_with()
+        self.assertIs(client._http_session, session.return_value)
+
+
 class AIClientThinkingHintTest(unittest.TestCase):
     def test_compaction_uses_actual_anchor_and_stops_after_no_gain(self):
         for native in (True, False):
