@@ -54,11 +54,20 @@ _NEGATIVE = re.compile(
     r'(?<![分特识区])别|(?<!要)不要|不用|不想|不许|禁止|先不|暂不|无需|(?<!能)不能|不需要|勿|不(?=删|改|做|连|接|保存|执行|创建)|'
     r"不是|取消|暂停|停止|\b(?:do not|don['’]t|never|without|avoid)\b", re.I)
 _STOP = re.compile(r'取消|停止|暂停|算了|不用了|(?:别|不要|不用|不再)(?:继续|做|执行了)')
-_READ_ONLY = re.compile(r'只读|(?:只|仅)(?:检查|查|看|读|预览|分析|诊断)|\bread.only\b', re.I)
+_READ_ONLY = re.compile(r'只读|改看|(?:只|仅)(?:检查|查|看|读|预览|分析|诊断)|\bread.only\b', re.I)
 _INSPECTION = re.compile(r'^(?:先|请|帮我|再)*(?:检查|查[看询]|看看|诊断|排查)')
 _REVISION = re.compile(
     r'(?:把|将)?(?:目标|名字?|名称|数值|值|间距|数量|颜色|尺寸|大小|路径|端口|方向|速度|参数)?'
     r'(?:改|换|调)(?:成|为|到)\s*[-+./\w:]+(?:\s*(?:个|帧|米|%))?', re.ASCII)
+_NODE_PATH = re.compile(
+    r'(?<![a-zA-Z0-9_./])/(?:obj|stage|mat|out|tasks|ch|img|cop|shop)(?:/[a-zA-Z0-9_]+)+(?![a-zA-Z0-9_./])')
+_RETARGET = re.compile(
+    rf'(?:不是\s*(?P<old>{_NODE_PATH.pattern})\s*[,，]?\s*(?:而)?是|'
+    r'(?:(?:刚才|刚刚|上面|前面|上一条)的?)?'
+    r'(?P<correction>更正|不对|(?:路径|节点|目标)?(?:说|写|弄)?错了)?[，,：:\s]*'
+    r'(?:把|将)?(?P<role>目标|对象|节点|路径|上游|下游)?\s*'
+    r'(?P<verb>改[成到为]|换[成到为]|改看|应该是|是|用))'
+    rf'\s*(?P<new>{_NODE_PATH.pattern})[。！! ]*')
 # Some intent groups share writes (e.g. rename/delete, create/connect).
 # Removing a negative clause alone does not remove these sibling schemas.
 _WRITE_EXCLUSIONS = (
@@ -111,10 +120,38 @@ def _clauses(text):
     return positive, negative
 
 
+def _target_change(text):
+    """A node reference can correct a task, but cannot introduce another action."""
+    if '/' not in text:
+        return None
+    parts = re.split(r'[,，]', text.strip())
+    if len(parts) > 1 and _CONTINUE.fullmatch(parts[-1].strip()):
+        parts.pop()
+    if len(parts) > 1 and _CONTINUE.fullmatch(parts[0].strip().lstrip('仍')):
+        parts.pop(0)
+    change = _RETARGET.fullmatch(','.join(parts).strip())
+    if change and (change['verb'] not in ('是', '用') or change['correction'] or change['role']):
+        return change
+    return None
+
+
+def _matches_target(change, task):
+    targets = set(_NODE_PATH.findall(task))
+    if change['old'] and (change['old'] not in targets or change['old'] == change['new']):
+        return False
+    if change['verb'] == '改看' and not _INSPECTION.search(task):
+        return False
+    if change['role'] in ('上游', '下游'):
+        return len(targets) == 2 and bool(re.search(r'连接|连到|接到', task))
+    if not targets:
+        return bool(re.search(r'节点|选中|参数|连接|接线', task))
+    return len(targets) == 1
+
+
 def _is_followup(text):
     if _STOP.search(text) or withdraws_task(text):
         return False
-    if _CONTINUE.fullmatch(text):
+    if _CONTINUE.fullmatch(text) or _target_change(text):
         return True
     positive, _ = _clauses(text)
     if len(positive) > 1 and positive[0] in ('不对', '更正', '说错了'):
@@ -129,8 +166,20 @@ def _selection_context(text, history, prior_task=None):
     """Build routing hints only. Never use historical text as permission."""
     current = text.split('\nFX context ', 1)[0].strip()
     follow = _is_followup(current)
+    inspection = None
     if follow:
-        text += _previous_task(history, current=current) if prior_task is None else prior_task
+        prior = _previous_task(history, current=current) if prior_task is None else prior_task
+        # Paths and correction verbs (e.g. 改成) are not tool requests. Only
+        # the preselection copy loses paths; preserve actual messages and limits.
+        task = []
+        parts = [current] + prior.splitlines()
+        for part in parts:
+            change = _target_change(part)
+            if not change:
+                task.append(part)
+            elif change['verb'] == '改看':
+                inspection = part
+        text = text + prior if len(task) == len(parts) else _NODE_PATH.sub('', '\n'.join(task))
     positive, negative = _clauses(text)
     if follow:
         positive = [part for part in positive if not _REVISION.fullmatch(part)]
@@ -142,6 +191,8 @@ def _selection_context(text, history, prior_task=None):
         text += '\n诊断'
     if _WIRE.search(text):
         text += '\n连接'
+    if inspection:
+        positive = [inspection]
     return text, '\n'.join(negative).lower(), positive
 
 
@@ -207,6 +258,9 @@ def _previous_task(history, anchor=None, current='', inherited=None):
         if anchor is not None and hash(previous) != anchor:
             break
         positive = '\n'.join(_clauses(previous)[0])
+        changes = [change for change in map(_target_change, [current] + constraints) if change]
+        if any(not _matches_target(change, positive) for change in changes):
+            break
         # Only omit a risky action when the current turn explicitly cancels
         # that same action. Do not revive a proposed script from that plan.
         if _RISK.search(positive):
@@ -223,7 +277,7 @@ def _previous_task(history, anchor=None, current='', inherited=None):
             break
         if any(_RISK.search(name) for name in proposed):
             break
-        if _NEGATIVE.search(previous) or constraints or _NEGATIVE.search(current):
+        if changes or _NEGATIVE.search(previous) or constraints or _NEGATIVE.search(current):
             proposed.clear()
         if inherited is not None:
             for text in [previous] + constraints:

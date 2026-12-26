@@ -274,11 +274,40 @@ def test_scene_bound_reference_expires_on_reload_session_or_history_change():
         assert _routing_anchor(tab, "继续") is None
 
 
+# Synthetic replacement targets, unrelated requests and ambiguous references.
+TARGETS = [
+    ("检查 /obj/a/old 的参数", "更正，节点是 /obj/a/new", "get_parameter_schema"),
+    ("给 /obj/source1 设置参数", "不是 /obj/source1，是 /obj/source2", "set_node_parameter"),
+    ("整理 /obj/treeA 的布局", "刚才说错了，换成 /obj/treeB", "layout_nodes"),
+    ("检查 /obj/red 的错误", "目标改为 /obj/green", "check_errors"),
+    ("给 /obj/n1 添加自定义参数", "对象换成 /obj/n2，其余不变", "upsert_spare_parameter"),
+    ("查看 /stage/sceneA 的图层", "应该是 /stage/sceneB，其他照旧", "get_usd_layer_stack"),
+    ("查看 /obj/old 的几何信息", "改看 /obj/new", "get_geometry_summary"),
+    ("把 /obj/geo1/in 连接到 /obj/geo1/out1", "下游改为 /obj/geo1/out2", "connect_nodes"),
+    ("检查 /obj/rock 的性能", "前面路径写错了，用 /obj/water", "perf_start_profile"),
+    ("修改 /obj/g/a 的参数", "不对，是 /obj/g/b", "set_node_parameter"),
+    ("调整 /obj/cam1 相机", "上一条的目标改成 /obj/cam2", "set_viewport_camera"),
+    ("分析 /obj/fx/cache1 的错误", "仍按刚才的方案，节点换成 /obj/fx/cache2", "check_errors"),
+]
+UNRELATED = [
+    ("创建节点", "帮我检查一下这份合同", "create_node"),
+    ("整理布局", "不是这个，换一个", "layout_nodes"),
+    ("调整参数", "不要继续，改看 /obj/next", "set_node_parameter"),
+    ("整理布局", "换个场景，目标改成 /obj/temp", "layout_nodes"),
+    ("调整参数", "目标换成合同里的地址", "set_node_parameter"),
+    ("检查错误", "不是 /obj/a，是 /obj/b 还是 /obj/c？", "check_errors"),
+    ("创建自定义参数", "不是这个任务，查一下天气", "upsert_spare_parameter"),
+    ("连接 /obj/old 到 /obj/u", "别连接了，节点改为 /obj/b", "connect_nodes"),
+    ("调整参数", "新任务，改成查看 USD 图层", "set_node_parameter"),
+    ("整理布局", "目标是明年完成项目", "layout_nodes"),
+]
+
+
 def test_worker_routes_without_guessing_endpoints_or_authorizing_writes():
     from queue import Queue
     from types import SimpleNamespace
     from tests.test_context_routing import AITab
-    from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+    from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin, _routing_anchor
 
     run = Mock(_agent_session_id="A", _pending_terminal_events=Queue(), _cached_prompt_core_no_think="base",
                _memory_initialized=False, _auto_optimize=False, _SILENT_TOOLS=set(), _PLAN_SILENT_TOOLS=set())
@@ -304,6 +333,29 @@ def test_worker_routes_without_guessing_endpoints_or_authorizing_writes():
         assert not any("tool_calls" in m for m in result.messages)
         return result
 
+    def retarget(previous, text, scene="same"):
+        tab = Mock(_agent_session_id="A", _routing_anchor=None)
+        tab._operation_identity.return_value = dict(scene_id="same", hip_path="synthetic")
+        _routing_anchor(tab, previous)
+        tab._operation_identity.return_value["scene_id"] = scene
+        return request(text, _routing_anchor(tab, text), previous)
+
+    for previous, current, required in TARGETS:
+        result = retarget(previous, current)
+        assert required in _tool_names(result.tools), current
+        assert result.messages[-3]["content"] == previous
+    for previous, current, forbidden in UNRELATED:
+        assert forbidden not in _tool_names(retarget(previous, current).tools), current
+    previous, current, required = TARGETS[1]
+    for result in (
+        retarget(previous, current, scene="changed"),
+        retarget(previous, "不是 /obj/other，是 /obj/replacement"),
+        retarget("调整 /obj/first 和 /obj/second 的参数", "目标换成 /obj/new"),
+        retarget("删除 /obj/old", "更正，节点是 /obj/new"),
+        retarget("检查合同文本", "更正，目标是 /obj/new"),
+    ):
+        assert "澄清" in result.messages[0]["content"]
+        assert not {required, "delete_node"} & _tool_names(result.tools)
     for message in WIRING:
         result = request(message)
         schema = next(t["function"] for t in result.tools if t["function"]["name"] == "connect_nodes")
