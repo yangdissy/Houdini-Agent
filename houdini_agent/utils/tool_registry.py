@@ -1215,19 +1215,9 @@ class ToolRegistry:
             mentioned.update({'visual_trial', 'get_parameter_schema', 'inspect_frame_range_risk', 'set_node_parameter'})
         if re.search(r'跨帧|跳变|闪烁|断帧|多帧检查|fx_review|flicker|frame.to.frame', message):
             mentioned.update({'cook_sample_frames', 'inspect_frame_range_risk'})
-        positive, excluded = _query_parts(message)
-        intents = self.classify_intent(positive)
-        if _wiring_request(positive):
-            intents.add("connection")
-        retained = set(extra_names or ())
-        selected = self.get_tools_for_intent(intents, mode=mode, extra_names=mentioned | retained)
-        if not excluded or mode != "agent":
-            return selected
-        # Keep prior tool/result pairs intact. New suggestions must not bring
-        # an explicitly excluded action back through dependency expansion.
-        retained = self._expand_tool_dependencies(retained)
-        return [schema for schema in selected if schema["function"]["name"] in retained
-                or not self._excluded_with_dependencies(schema["function"]["name"], excluded)]
+        return self.get_tools_for_intent(
+            self.classify_intent(user_message or ""), mode=mode, extra_names=mentioned | set(extra_names or ())
+        )
 
     def get_tools_for_intent(self, intents: Set[str], mode: str = 'agent',
                              extra_names: Optional[Iterable[str]] = None) -> List[dict]:

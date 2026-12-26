@@ -9,7 +9,6 @@ import traceback
 from typing import List
 
 from houdini_agent.qt_compat import QtWidgets
-from houdini_agent.utils.tool_registry import WIRE_INTENT as _WIRE
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
@@ -55,6 +54,7 @@ _UNRESOLVED = re.compile(
     r'\[(?:error|stopped)\]|\b(?:failed|cancelled|completed)\b', re.I)
 _RISK = re.compile(
     r'删|移除|清空|覆盖|保存|另存|脚本|执行代码|命令行|上传|发布|记住|delete|remove_|save_|shell|overwrite', re.I)
+_WIRE = re.compile(r'接起来|连起来|接到|连到|接上(?!次)|(?:节点|\bsop\b|/obj/).{0,36}?(?:连|接|拉|牵)一?[条根]线', re.I)
 _PROPOSAL = re.compile(
     r"(?:我(?:会|将|准备|打算)?(?:使用|调用|用)|I(?: will|[’']ll) use)\s*`?([a-z]+_[a-z_]+)", re.I)
 
@@ -83,6 +83,8 @@ def _selection_context(text, history, prior_task=None):
         text += _previous_task(history) if prior_task is None else prior_task
     if re.search(r'报错|出错|排查|没(?:有)?生效|不生效|没反应|失败了', text):
         text += '\n诊断'
+    if _WIRE.search(text) and not _NEGATIVE.search(text):
+        text += '\n连接'
     return text
 
 

@@ -38,6 +38,10 @@ class CountTokensTest(unittest.TestCase):
 
     @mock.patch.dict("os.environ", {}, clear=False)
     def test_default_counting_does_not_initialize_tiktoken(self):
+        # Exercise the default even when the surrounding suite opts into real tokenization.
+        import os
+        os.environ.pop("HOUDINI_AGENT_USE_TIKTOKEN", None)
+        token_optimizer._tiktoken = None
         with mock.patch.dict("sys.modules", {"tiktoken": mock.Mock()}):
             count_tokens("offline by default", "gpt-4")
 
