@@ -52,8 +52,10 @@ class ToolExposureState:
                  use_web: bool = True, supports_vision: bool = True,
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
                  capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
-                 yolo_mode: bool = False, required_tools: Sequence[str] = (), denied_effects=()):
+                 yolo_mode: bool = False, required_tools: Sequence[str] = (), denied_effects=(),
+                 allow_history: bool = False):
         self.registry = registry
+        self._allow_history = allow_history
         self._denied_effects = frozenset(denied_effects)
         self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
         self._preferred = {"hom": "execute_python", "probe": "run_isolated_probe", "artist": "inspect_fx_controls"}.get(hom_route)
@@ -109,6 +111,8 @@ class ToolExposureState:
                 raise ValueError(f"The minimum tool schemas exceed the request tool budget ({tokens} > {self.max_schema_tokens})")
 
     def _allowed(self, name: str) -> bool:
+        if name == "undo_redo" and not self._allow_history:
+            return False
         if self.yolo_mode and name == "ask_question":
             return False
         if self.registry.policy.error or not self.registry.is_tool_allowed_in_mode(name, self.mode):

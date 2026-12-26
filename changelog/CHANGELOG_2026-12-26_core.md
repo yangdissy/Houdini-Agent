@@ -187,3 +187,20 @@ python -m pytest -q -p no:cacheprovider -m "not houdini_integration" tests
 ```powershell
 python -m pytest -q -p no:cacheprovider tests/test_session_manifest.py tests/test_workspace_persistence.py tests/test_chat_panel_lifecycle.py tests/test_houdini_main_thread_executor.py tests/test_harness_execution_boundary.py tests/test_scene_actions.py
 ```
+
+## 第七轮 · 场景历史授权和计划拒绝
+
+以 75760a9 为基准，发送、解除暂停、按名加载和派发共用当前用户原句的完整指令判定。移除依靠分句内动作词和场景词拼成授权的逻辑。保留方向、权限、暂停、迟到确认和单轮一次限制。裸 Undo 或撤销缺少明确场景目标，复杂条件和未覆盖语序先澄清。普通编辑从明确的新动作恢复，路径和名称可以含历史或取消字样。
+
+用户拒绝制订计划时，快捷 Plan 退回只读问答，禁止加载和执行 create_plan。只拟计划不执行仍可起草，暂停状态不解除。
+
+- 独立构造 20 条中英文非指令，每个确认状态各尝试两个方向，模拟历史派发从 15/40 到 0/40，解除暂停判定及按名加载均从 15/20 到 0/20。7 条明确请求在两种设置下共派发 14 次，反向及同轮重复均被拒绝。
+- 首批 12 条明确拒绝从 8 次错误起草降至 0 次。扩展至 15 条均未调用计划管理器的创建方法。中英文快捷 Plan 共 12 组均生成待确认草案，场景写入零次。
+- 本轮 3 个产品 Python 文件物理行数 1,951 → 1,970，排除空行和整行注释后 1,672 → 1,690，其中 turn_constraints.py 为 311 → 319。新增成本来自完整请求语法、计划拒绝及工具加载约束。
+
+沿用隔离离线环境，HOUDINI_AGENT_USE_TIKTOKEN 分别取 0 和 1。全量各通过 2,045 项，各排除 21 项宿主测试。未启动 Houdini、GUI、真实模型或生产镜头，未读取或改动冻结评测。
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py tests/test_scene_actions.py tests/test_houdini_main_thread_executor.py
+python -m pytest -q -p no:cacheprovider -m "not houdini_integration" tests
+```

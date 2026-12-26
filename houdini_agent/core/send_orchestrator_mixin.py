@@ -12,7 +12,7 @@ from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.turn_constraints import (
-    conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate, withdraws_task,
+    conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate, task_intent, withdraws_task,
 )
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
@@ -615,8 +615,15 @@ class SendOrchestratorMixin:
         user_last_msg = str(agent_params.get('user_message') or '')
         stopped = withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
         paused = pending_paused(self) or stopped
-        if paused or (plan_mode and restrictions(user_last_msg)):
+        plan_limits = restrictions(user_last_msg) if plan_mode else frozenset()
+        if paused or plan_limits:
             run.yolo_mode = yolo = False
+        if "create_plan" in plan_limits:
+            # An explicit refusal overrides the planning shortcut, including its
+            # mandatory draft tool. Keep the request available for read-only help.
+            use_agent = plan_mode = confirmed_plan_execution = False
+            execution_context = {}
+            agent_params = dict(agent_params, use_agent=False, plan_mode=False, execution_context={})
         
         # ★ 保存 agent_params 供反思钩子使用
         self._last_agent_params = agent_params
@@ -893,6 +900,7 @@ class SendOrchestratorMixin:
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
                 required_tools=required,
+                allow_history=task_intent(user_last_msg) in ("undo", "redo"),
                 denied_effects=discovery_limits,
             )
             self._tool_exposure.fx_message = fx_message

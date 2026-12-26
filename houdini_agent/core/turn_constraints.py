@@ -11,25 +11,36 @@ _CONTROL = re.compile(
     r"暂停|中止|停止|终止|打住|停下?|搁置|搁一?搁|缓一?缓|放一?放|放着|到此为止|(?:先|就)到这[里儿]?|"
     r"(?<![估计])算[了啦]|不用了|不要了|不需要了|"
     r"(?:别|不要|不用|不必|不想|无需|不需要|不)(?:再)?(?:往下)?(?:继续|做|干|执行|操作|往下|弄|搞|进行|动手|处理)|"
-    r"(?<!/)\b(?:undo|redo|roll back|cancel|pause|stop|abort|withdraw|retract|discard|"
+    r"\b(?:undo|redo|roll back|cancel|pause|stop|abort|withdraw|retract|discard|"
     r"hold (?:off|on)|never\s*mind|forget|drop|(?:do not|don['’]t)\s+(?:continue|proceed|go ahead))\b",
     re.I | re.ASCII)
 _OBJECT = re.compile(
     r"请求|要求|任务|需求|指令|命令|提议|想法|待办|消息|问题|计划|方案|安排|工作|说的|说过|那句|这句|那条|这条|"
     r"\b(?:requests?|instructions?|messages?|plans?|tasks?|commands?|suggestions?)\b", re.I | re.ASCII)
 _HISTORY = re.compile(r"撤[销消]|重做|回滚|\b(?:undo|redo|roll back)\b", re.I | re.ASCII)
+# Match the *whole original utterance*, including any quotes and conditions.
+# A scene target is mandatory. A bare "undo" can also retract a pending request.
+_HISTORY_COMMAND = re.compile(
+    r"(?:(?:请|麻烦|劳驾)你?)?(?:帮我|替我|帮忙)?\s*(?:在\s*(?:场景|Houdini)\s*[中里])?"
+    r"(?:(?:撤[销消]|重做|回滚|undo|redo)\s*(?:一下)?(?:"
+    r"(?:上一步|上个步骤)(?:的?场景)?|(?:刚才[的对]|上一次的?)?场景(?:中|里|的)?"
+    r"(?:上一步|已(?:经)?(?:完成|执行)的)?)"
+    r"(?:修改|操作|编辑|更改)?|(?:执行)?(?:场景|Houdini|scene)\s*(?:撤销|重做|undo|redo))"
+    r"|(?:(?:(?P<polite>could|can|would) you )?please )?(?:undo|redo|roll back) "
+    r"(?:the )?(?:last|previous) (?:(?:scene|houdini) )?(?:edit|change|action|step|operation)"
+    r"(?: in (?:houdini|the scene))?(?:,? please)?(?(polite)\??)", re.I)
 _DRAFT_ONLY = re.compile(
-    r"(?:只|仅)(?:需|要|做|给|出|拟|制定|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
+    r"(?:只|仅)(?:需|要|做|给|出|拟定?|制[订定]|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
     r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
-_SCENE = re.compile(
-    r"场景|已(?:经)?(?:执行|完成|做|提交|修改)|上一步|上个步骤|刚才(?:对|做|改|创建|删除|添加|设置|连接)|"
-    r"\b(?:scene|houdini|hip|committed|applied|last (?:edit|change|action|step))\b", re.I | re.ASCII)
+_PLAN_TARGET = re.compile(
+    r"(?:再|帮我|给我|先)*(?:制[定订]|拟[定订]?|编写|生成|创建|起草|做|写|出|给)?(?:一个|一份|个|任何)?(?:计划|方案|规划)|"
+    r"(?:(?:draft|make|write|prepare|create|generate|draw up)\s+(?:\w+ ){0,2})?plan(?:s|ning)?\b", re.I)
 _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
     r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
     r"\b(?:it|that|this|previous|last|earlier|now|everything|actions?|operations?|jobs?|steps?)\b", re.I | re.ASCII)
 _INQUIRY = re.compile(
-    r"[?？]|意思|含义|定义|举例|翻译|区别|解释|说明|示例|讲解|介绍|演示|能否|是否|可以吗|怎么样|怎么|如何|什么|为何|"
+    r"[?？]|意思|含义|定义|举例|翻译|区别|解释|说明|示例|讲解|介绍|演示|能否|是否|可以吗|怎么|如何|什么|为何|哪些|"
     r"代表|指的是|啥|干嘛|讲讲|说说|告诉我|了解|(?:会|能|可以).{0,24}[吗么]|[吗呢]\s*[。!！]?$|"
     r"\b(?:what|why|how|when|where|which|explain|describe|meaning|means?|define|example|translate|tell me|show me|"
     r"(?:can|could|would|should|will|do|does|is)\s+(?:you|i|it|this|there|the|undo|redo))\b", re.I | re.ASCII)
@@ -42,42 +53,36 @@ def task_intent(text):
     """Classify live user text only. A pause or ambiguous undo stops pending writes."""
     if not isinstance(text, str):
         return ""
+    history = _HISTORY.search(text)
+    if history and _HISTORY_COMMAND.fullmatch(" ".join(text.split()).rstrip("。.!！ ")):
+        return "redo" if history.group().lower() in ("重做", "redo") else "undo"
     plain = _QUOTE.sub(" ", text).strip()
-    # Inspect both sides of a mention before accepting a history direction.
-    # Quoted examples and questions cannot authorize an operation.
     inquiry = _INQUIRY.search(plain)
-    quoted_history = _HISTORY.search(text) and not _HISTORY.search(plain) and not _IDENTIFIER.search(plain)
-    direction = ""
+    draft = _DRAFT_ONLY.search(plain)
     for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
         clause = clause.strip()
         if re.fullmatch(r"(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等|别了|不弄了)[啊吧哈呀]?", clause):
             return "pause"
         for match in _CONTROL.finditer(clause):
             before, after = clause[:match.start()], clause[match.end():].strip()
-            if _NEGATED_CONTROL.search(before) or (_IDENTIFIER.search(before) and not after):
+            if _NEGATED_CONTROL.search(before) or before.endswith("/") or (
+                    _IDENTIFIER.search(before) and (not after or after.startswith("的"))):
                 continue
             word = match.group().lower()
-            if _DRAFT_ONLY.search(plain) and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
+            if draft and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
                 continue
             if _OBJECT.search(clause) or re.search(r"没说|作废|作罢|不算|算[了啦]|到此为止|到这", word):
                 return "withdraw"
             if _HISTORY.fullmatch(word):
-                if inquiry:
-                    # A separate cancellation in this message still revokes pending work.
-                    continue
-                if not _SCENE.search(clause):
+                if not inquiry:
                     return "clarify"
-                action = "redo" if word in ("重做", "redo") else "undo"
-                if direction and direction != action:
-                    return "clarify"
-                direction = action
             elif _TAIL.fullmatch(after) or _RETRACT.search(after):
                 return "pause"
-    if quoted_history or ((inquiry or not plain) and _CONTROL.search(text)):
+    if history and not _HISTORY.search(plain) and not _IDENTIFIER.search(text[:history.start()].rstrip("“「‘\"'\x60")):
         return "query"
-    if _DRAFT_ONLY.search(plain):
-        return "draft"
-    return direction
+    if (inquiry or not plain) and _CONTROL.search(text):
+        return "query"
+    return "draft" if draft else ""
 
 
 def withdraws_task(text):
@@ -131,14 +136,16 @@ def new_user_goal(text):
     if _INQUIRY.search(plain):
         return False
     return any(
-        not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.search(
-            r"重[新启]|新任务|换个任务|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|改|调[整节]|移动|整理|搭建|"
-            r"\b(?:restart|create|add|connect|delete|save|set|move|modify|edit|build)\b", part, re.I)
-        for part in _CLAUSE.split(plain))
+        not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.match(
+            r"(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|先|只|仅|直接|重新)?(?:"
+            r"重新开始|重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
+            r"(?:把|将|在|对).+?(?:改|设|调|移动|创建|新建|删除|连接))|"
+            r"(?:please )?(?:restart|create|add|connect|delete|save|set|move|modify|edit|build)\b", part.strip(), re.I)
+        for part in _PATH_CLAUSE.split(plain))
 
 _NEGATION = re.compile(
     r"(?<!要)不要|不是|不准|不许|不允许|不可以|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
-    r"(?<![特分区识类级])别|不(?=新?建|创|加|搭|添|做|删|连|接|修?改|调整|动|碰|保存|写|执行|运行)|"
+    r"(?<![特分区识类级])别|拒绝|不(?=制[定订]|拟|规划|新?建|创|加|搭|添|做|删|连|接|修?改|调整|动|碰|保存|写|执行|运行)|"
     r"\b(?:do\s+not|don['’]t|never|no|without|avoid|must\s+not)\b", re.I | re.ASCII)
 _CLAUSE = re.compile(
     r"[,，;；。!！?？\n]|\.(?=\s|$)|但是?|不过|而是|然后|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"
@@ -307,7 +314,7 @@ def restrictions(user_message):
         paths = _PATH.findall(clause)
         target = _PATH.sub(" ", clause[negative.end():]).strip()
         blocked = {key for key, pattern in _ACTIONS.items() if pattern.search(target)}
-        if "create" in blocked and re.search(r"计划|方案|\bplan\b", target, re.I):
+        if _PLAN_TARGET.match(target) or ("create" in blocked and re.search(r"计划|方案|\bplan\b", target, re.I)):
             denied.add("create_plan")
         denied.update(re.findall(r"[a-z]\w*_\w+", target.lower(), re.ASCII))
         if not blocked and (_GENERAL.search(target) or paths):
@@ -339,7 +346,7 @@ def conflicts(name, args, meta, denied):
 
 def conflicts_with_turn(name, args, meta, context):
     text = context.get("user_message") or ""
-    if name == "undo_redo" and "user_message" in context:
+    if name == "undo_redo":
         direction = task_intent(text)
         if (context.get("mode", "agent") not in {"agent", "plan_executing"}
                 or direction not in {"undo", "redo"} or args.get("action") != direction):
