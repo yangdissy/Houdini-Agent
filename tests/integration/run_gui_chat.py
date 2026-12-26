@@ -264,7 +264,8 @@ def scenario(work, report):
     def send(window, case):
         tab = window.ai_tab
         task = "请创建一个盒子节点" if case in WRITES else "请用中文说明测试结果"
-        text = task + "，离线测试 " + case
+        # A trailing "cancel" withdraws the task before the Stop button can be tested.
+        text = f"{task}，离线测试 {len(report['turns']) + 1}"
         turn = tab.client.turn = dict(case=case, text=text, round=0, received=False, evidence=report,
                                       entered=threading.Event(), release=threading.Event())
         event = QtGui.QInputMethodEvent()

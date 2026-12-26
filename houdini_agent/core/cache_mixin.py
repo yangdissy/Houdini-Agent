@@ -11,6 +11,7 @@ from houdini_agent.core.cache_records import (
     build_session_cache_record,
 )
 from houdini_agent.core.session_state import SessionState
+from houdini_agent.core.runtime_state_mixin import RuntimeStateMixin
 from houdini_agent.core.workspace_persistence import (
     active_session_id,
     atomic_write_json,
@@ -21,6 +22,12 @@ from houdini_agent.core.workspace_persistence import (
 )
 from houdini_agent.qt_compat import QtCore, QtGui, QtWidgets
 from houdini_agent.ui.i18n import tr
+
+
+def _idle_tab_label(label):
+    """A running indicator belongs to the live window, never to a saved session."""
+    prefix = RuntimeStateMixin._TAB_RUNNING_PREFIX
+    return label[len(prefix):] if isinstance(label, str) and label.startswith(prefix) else label
 
 
 class CacheMixin:
@@ -128,7 +135,7 @@ class CacheMixin:
                 sid = self.session_tabs.tabData(i)
                 if not sid:
                     continue
-                tab_label = self.session_tabs.tabText(i)
+                tab_label = _idle_tab_label(self.session_tabs.tabText(i))
                 sdata = self._sessions.get(sid, {})
                 history = sdata.get('conversation_history', [])
                 if not history:
@@ -192,7 +199,7 @@ class CacheMixin:
                 use_backup = True
 
             tabs_info = getattr(self, '_tabs_backup', []) if use_backup else [
-                (self.session_tabs.tabData(i), self.session_tabs.tabText(i))
+                (self.session_tabs.tabData(i), _idle_tab_label(self.session_tabs.tabText(i)))
                 for i in range(self.session_tabs.count())
             ]
             if not tabs_info and use_backup:
@@ -269,6 +276,7 @@ class CacheMixin:
             first_tab = True
 
             for sid, tab_label, state in plan.sessions:
+                tab_label = _idle_tab_label(tab_label)
                 history = state.conversation_history
                 context_summary = state.context_summary
                 created_at = state.created_at
