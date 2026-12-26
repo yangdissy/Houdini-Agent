@@ -3,31 +3,33 @@ import re
 
 
 _NEGATION = re.compile(
-    r"不要|不准|不许|不允许|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
-    r"(?<![特分区识类级])别|不(?=新?建|创|加|删|连|接|改|动|保存|写|执行|运行)|"
+    r"(?<!要)不要|不是|不准|不许|不允许|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
+    r"(?<![特分区识类级])别|不(?=新?建|创|加|搭|添|做|删|连|接|改|动|碰|保存|写|执行|运行)|"
     r"\b(?:do\s+not|don['’]t|never|no|without|avoid|must\s+not)\b", re.I | re.ASCII)
 _CLAUSE = re.compile(
-    r"[,，;；。!！?？\n]|但是?|而是|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"
+    r"[,，;；。!！?？\n]|但是?|不过|而是|然后|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"
     r"(?<!不)可以|\b(?:but|instead|however|then)\b", re.I | re.ASCII)
 _READ_ONLY = re.compile(
-    r"只读|仅[做作]?检查|只[做作]?检查|只(?:需|要)?(?:看(?!到)|查|分析|预览|诊断|解释)|"
+    r"(?:仅|只)(?:需|要)?(?:做|作)?(?:读|看(?!到)|查|检查|分析|预览|诊断|解释)|"
     r"\bread[ -]?only\b|\b(?:only|just)\s+(?:inspect|check|read|preview|explain)\b", re.I | re.ASCII)
 _VERBS = {
-    "create": r"创建|新建|新增|生成|搭建|建(?:立|个|一|新|节点|网|图|$)|加(?:个|一|新|节点)|添加|复制|"
+    "create": r"创建|新建|新增|生成|搭(?:建|网|图)|建(?:立|个|一|新|节点|网|图|$)|加(?:个|一|新|节点)|添加|复制|"
               r"create|creati|add|build|make|new nodes?|duplicate|copy",
     "wire": r"接线|连线|连接|连到|接到|连上|接上|接起来|连起来|断开|断线|改线|布线|"
             r"[连拉牵接](?:一?[根条])?线|[连接](?:这|那|一下|节点)|(?:重|改|动|更改)(?:现有)?(?:线路|输入|输出)|"
-            r"[连接]$|接入|串联|connect|wir(?:e|ing)|link|hook up|setinput",
+            r"[连接](?:$|在一起)|接入|串联|connect|wir(?:e|ing)|link|hook up|setinput",
     "delete": r"删除|删掉|移除|清空|销毁|删|delete|remove|destroy",
     "save": r"保存|另存|覆盖|写盘|落盘|save|overwrite",
     "parameter": r"参数|数值|表达式|属性|parm|parameter|expression",
     "layout": r"布局|位置|排列|移动|整理|layout|move|position",
     "rename": r"改名|重命名|改名字|rename",
     "cook": r"烹饪|求值|计算|cook",
+    "camera": r"相机|镜头|camera|viewport",
+    "undo": r"撤销|重做|undo|redo",
     "code": r"代码|脚本|命令|python|shell|script",
 }
 _ACTIONS = {key: re.compile(value, re.I) for key, value in _VERBS.items()}
-_GENERAL = re.compile(r"编辑|写入|动|改|操作|执行|变化|变更|edit|change|modify|write|touch", re.I)
+_GENERAL = re.compile(r"编辑|写入|动|碰|改|调整|操作|执行|变化|变更|edit|change|modify|write|touch", re.I)
 _PATH = re.compile(r"/(?:obj|stage|mat|out|tasks|ch|img|cop|shop)(?:/[a-zA-Z0-9_]+)*")
 _CREATORS = {
     "create_node", "create_wrangle_node", "create_nodes_batch", "create_named_null",
@@ -42,6 +44,7 @@ _EFFECTS = {
     "insert_multiparm_instance": "parameter", "remove_multiparm_instance": "parameter",
     "upsert_spare_parameter": "parameter", "visual_trial": "parameter",
     "cook_node": "cook", "cook_sample_frames": "cook", "temporary_auto_validate_geometry": "cook",
+    "set_viewport_camera": "camera",
 }
 
 
@@ -78,38 +81,55 @@ def _effects(name, args, meta):
         return {_EFFECTS[name]}
     if name == "perf_stop_and_report" and args.get("save_path"):
         return {"save"}
-    if getattr(meta, "mutating", False) or name in ("set_update_mode", "set_viewport_camera"):
+    if name == "perf_start_profile" and args.get("force_cook_node"):
+        return {"cook"}
+    if getattr(meta, "mutating", False) or name == "set_update_mode":
         return {"edit"}
     return set()
 
 
-def conflicts_with_turn(name, args, meta, user_message):
-    """Use only the host's current user message, never model text or call arguments as consent."""
-    if not user_message:
-        return False
-    effects = _effects(name, args, meta)
-    if not effects:
-        return False
+def restrictions(user_message, path=None):
+    """Compile only denials. Keep no user text in run state or audit records."""
+    denied = set()
     clauses = _CLAUSE.split(user_message)
     for clause in clauses:
         negative = _NEGATION.search(clause)
         if not negative:
             if _READ_ONLY.search(clause):
-                return True
+                # "Only inspect the camera, then create a node" limits the
+                # inspection clause. A global read-only instruction still wins.
+                if re.search(r"只读|\bread[ -]?only\b", clause, re.I | re.ASCII):
+                    denied.add("*")
+                    continue
+                other = " ".join(c for c in clauses if not _NEGATION.search(c)
+                                 and not re.search(r"查|看|分析|诊断|inspect|read|check", c, re.I))
+                explicit = {key for key, pattern in _ACTIONS.items() if pattern.search(other)}
+                denied.update((set(_ACTIONS) | {"unknown", "edit"}) - explicit)
             continue
         target = clause[negative.end():].strip()
         # A prohibition scoped to an explicit node need not block a separately
         # requested edit to another node. Never infer disjointness from bare names.
-        path = args.get("node_path")
         paths = _PATH.findall(clause)
-        if (name in {"set_node_parameter", "rename_node", "set_node_position"} and paths
-                and isinstance(path, str) and _PATH.fullmatch(path)
+        if (paths and isinstance(path, str) and _PATH.fullmatch(path)
                 and not any(path == p or path.startswith(p + "/") for p in paths)
                 and any(not _NEGATION.search(c) and path in _PATH.findall(c) for c in clauses)):
             continue
         blocked = {key for key, pattern in _ACTIONS.items() if pattern.search(target)}
-        if name in target.lower() or blocked & effects or (blocked and "unknown" in effects):
-            return True
+        denied.update(re.findall(r"[a-z]\w*_\w+", target.lower(), re.ASCII))
+        denied.update(blocked)
         if not blocked and _GENERAL.search(target):
-            return True
-    return False
+            denied.add("*")
+    return frozenset(denied)
+
+
+def conflicts(name, args, meta, denied):
+    if not denied:
+        return False
+    effects = _effects(name, args, meta)
+    return bool(effects and ("*" in denied or "unknown" in effects or name in denied or effects & denied))
+
+
+def conflicts_with_turn(name, args, meta, context):
+    path = args.get("node_path") if name in {"set_node_parameter", "rename_node", "set_node_position"} else None
+    denied = restrictions(context.get("user_message") or "", path) | context.get("inherited_limits", frozenset())
+    return conflicts(name, args, meta, denied)

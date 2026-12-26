@@ -175,6 +175,7 @@ class HarnessRuntimeState:
     yolo_mode: bool = False
     yolo_plan_id: str = ""
     trace: List[Dict[str, Any]] = field(default_factory=list)
+    inherited_limits: frozenset = frozenset()
 
     def add_trace(self, event: str, **payload: Any):
         item = {"ts": round(time.time(), 3), "event": event}
@@ -473,7 +474,7 @@ class HarnessToolPolicyEngine:
                 for group in ("destructive_tools", "scene_mutation_tools", "code_exec_tools")):
             return self._decision("deny", f"Plan planning blocked tool: {tool_name}", required_control="deny")
         from .turn_constraints import conflicts_with_turn
-        if conflicts_with_turn(tool_name, safe_args, meta, context.get("user_message")):
+        if conflicts_with_turn(tool_name, safe_args, meta, context):
             return self._decision(
                 "deny", "本轮用户限制与操作冲突或范围不明。未执行，请先向用户澄清。",
                 required_control="deny",

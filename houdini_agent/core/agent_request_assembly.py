@@ -52,8 +52,9 @@ class ToolExposureState:
                  use_web: bool = True, supports_vision: bool = True,
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
                  capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
-                 yolo_mode: bool = False, required_tools: Sequence[str] = ()):
+                 yolo_mode: bool = False, required_tools: Sequence[str] = (), denied_effects=()):
         self.registry = registry
+        self._denied_effects = frozenset(denied_effects)
         self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
         self._preferred = {"hom": "execute_python", "probe": "run_isolated_probe", "artist": "inspect_fx_controls"}.get(hom_route)
         self.mode = mode
@@ -112,6 +113,10 @@ class ToolExposureState:
             return False
         if self.registry.policy.error or not self.registry.is_tool_allowed_in_mode(name, self.mode):
             return False
+        if self._denied_effects:
+            from .turn_constraints import conflicts
+            if conflicts(name, {}, self.registry.get_meta(name), self._denied_effects):
+                return False
         if name in CAPTURE_TOOLS and self.capture_permission is not None:
             if name not in self.capture_permission.allowed_tools:
                 return False
@@ -146,6 +151,9 @@ class ToolExposureState:
     def load(self, query: str = "", tags=None, mode: str = "", limit: int = 5) -> dict:
         if mode and mode != self.mode:
             return {"success": False, "error": "Discovery cannot change the host execution mode"}
+        exact = str(query or "").strip()
+        if self.registry.has_tool(exact) and not self._allowed(exact):
+            return {"success": False, "error": "Requested tool is unavailable for this turn"}
         contracts = self.registry.search_contracts(query=query, mode=self.mode, tags=set(tags or ()), limit=min(20, max(1, limit)), enabled_only=True)
         matches = [contract for contract in contracts if self._allowed(contract["name"])]
         if not matches:

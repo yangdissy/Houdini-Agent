@@ -169,7 +169,7 @@ def _scope_selection(reg, selected, mode, positive, negative):
     return [t for t in selected if t['function']['name'] not in blocked]
 
 
-def _previous_task(history, anchor=None, current=''):
+def _previous_task(history, anchor=None, current='', inherited=None):
     # Only user text and explicit assistant proposals are routing hints.
     seen = 0
     proposed = []
@@ -218,6 +218,10 @@ def _previous_task(history, anchor=None, current=''):
             break
         if _NEGATIVE.search(previous) or constraints or _NEGATIVE.search(current):
             proposed.clear()
+        if inherited is not None:
+            from .turn_constraints import restrictions
+            for text in [previous] + constraints:
+                inherited.update(restrictions(text))
         return '\n' + '\n'.join([previous] + constraints + proposed[:3])
     return ''
 
@@ -630,15 +634,18 @@ class SendOrchestratorMixin:
             sys_prompt += (f'\n\n[Run settings] Mode: {execution_mode}. Personal automatic visual review setting: {setting}. '
                            f'Automatic visual review this turn: {gate}. {capture_rule}')
             prior_task = ''
+            inherited = set()
             continuation = not confirmed_plan_execution and _is_followup(user_last_msg.strip())
             if continuation:
                 anchor = agent_params.get('routing_anchor')
                 if anchor is not None:
-                    prior_task = _previous_task(history, anchor, user_last_msg)
+                    prior_task = _previous_task(history, anchor, user_last_msg, inherited)
                 if not prior_task:
+                    inherited.add("*")
                     sys_prompt += '\n指代缺少本场景的明确任务。先向用户澄清，本轮禁止执行操作。'
                 else:
                     sys_prompt += '\n续接意图不代表授权。涉及高风险操作必须重新明确确认。'
+            run.inherited_limits = frozenset(inherited)
             if _WIRE.search(user_last_msg + prior_task):
                 sys_prompt += '\n连线前必须核实上下游节点、方向和端口，信息不足或涉及覆盖先询问，禁止猜测或直接写入。'
             if _NEGATIVE.search(user_last_msg) and not confirmed_plan_execution:
@@ -758,22 +765,26 @@ class SendOrchestratorMixin:
             tools = self._select_agent_tools_for_message(
                 fx_message, use_web=use_web, mode=exposure_mode, prior_task=prior_task,
             )
-            # Pin only tools explicitly named this turn and already permitted
-            # by preselection. A budget fallback must not remove their helpers.
-            named = set(re.findall(r'[a-z0-9_]+', user_last_msg.lower()))
-            required = [t['function']['name'] for t in tools if t['function']['name'] in named]
+            # A named tool that is disabled, filtered or too large must fail
+            # explicitly instead of disappearing before the budget check.
+            affirmative = "\n".join(_clauses(user_last_msg)[0])
+            named = set(re.findall(r'[a-z0-9_]+', affirmative.lower()))
+            registry = get_tool_registry()
+            required = {name for name in named if "_" in name and registry.has_tool(name)}
 
             def record_exposure(record):
                 payload = dict(record, run_id=self._harness_state.run_id)
                 if self._append_session_diagnostics_records([payload], session_id=self._harness_state.session_id) is False:
                     self._harness_state.audit_state['degraded'] = True
 
+            from .turn_constraints import restrictions
             self._tool_exposure = ToolExposureState(
-                get_tool_registry(), tools, mode=exposure_mode, use_web=use_web, yolo_mode=yolo,
+                registry, tools, mode=exposure_mode, use_web=use_web, yolo_mode=yolo,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
                 required_tools=required,
+                denied_effects=run.inherited_limits | restrictions(user_last_msg),
             )
             self._tool_exposure.fx_message = fx_message
             self._tool_exposure.fx_reference = brief.get("reference")
