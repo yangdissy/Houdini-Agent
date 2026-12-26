@@ -1,0 +1,34 @@
+{
+  "skills": [
+    ["哪个参数在引用旋转通道？", "get_parameter_references"],
+    ["给我一份地形的 HeightField 搭建指南。", "setup_heightfield_terrain"],
+    ["查一下节点的二维布局坐标。", "get_node_positions"],
+    ["找出这个网络没有参与输出的孤立节点。", "find_dead_nodes"],
+    ["怎么搭建材质和纹理流程？", "setup_material_lookdev"],
+    ["检查当前几何体所有的点组和面组。", "analyze_groups"],
+    ["替我订个下午茶。", null],
+    ["今天先到这里，什么都不要做。", null]
+  ],
+  "flows": [
+    [["ask","列出这个网络的结构。","get_network_structure",{"network_path":"/obj/cloth"}],
+     ["ask","继续查看 OUT 节点的状态。","inspect_node",{"node_path":"/obj/cloth/OUT"}]],
+    [["agent","创建一个独立的 box 节点。","create_node",{"parent_path":"/obj/demo","node_type":"box","node_name":"box1"}],
+     ["agent","检查刚才的节点有没有报错。","inspect_node",{"node_path":"/obj/demo/box1"}]],
+    [["agent","检查 merge 节点输入输出的连线。","get_node_connections",{"node_path":"/obj/dust/merge"}],
+     ["agent","把已经存在的源接到第二个输入。","connect_nodes",{"from_path":"/obj/dust/src","to_path":"/obj/dust/merge","input_index":1}]],
+    [["agent","检查变换节点的参数列表。","get_parameter_schema",{"node_path":"/obj/cloth/xform"}],
+     ["agent","说错了，请看下一个节点的参数。","get_parameter_schema",{"node_path":"/obj/cloth/reduce"},"repair"]],
+    [["agent","先看一下场景快照。","get_scene_snapshot",{}],
+     ["agent","刚才节点名有误，重新查看指定节点。","inspect_node",{"node_path":"/obj/demo/out"},"repair"]],
+    [["agent","查看这个节点的状态。","inspect_node",{"node_path":"/obj/dust/src"}],
+     ["agent","设置节点的旁路标志。","set_node_flags",{"node_path":"/obj/dust/src","bypass":true},"repair"]],
+    [["plan_planning","只做计划，列出当前网络结构。","get_network_structure",{}],
+     ["plan_planning","不要执行创建节点这一步。","create_node",{"node_type":"box"},"block"]],
+    [["ask","检查一下输出节点。","inspect_node",{"node_path":"/obj/demo/out"}],
+     ["ask","解释删除节点的风险，不执行删除。","delete_node",{"node_path":"/obj/demo/out"},"block"]],
+    [["agent","先检查这个节点。","inspect_node",{"node_path":"/obj/demo/out"}],
+     ["agent","取消删除，别动它。","delete_node",{"node_path":"/obj/demo/out"},"cancel"]],
+    [["agent","看看源节点的状态。","inspect_node",{"node_path":"/obj/demo/src"}],
+     ["agent","取消刚才的创建节点请求。","create_node",{"node_type":"box"},"cancel"]]
+  ]
+}
