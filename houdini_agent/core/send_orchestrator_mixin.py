@@ -97,7 +97,7 @@ def _routing_anchor(tab, current):
     scene = identity.get('scene_id')
     session = getattr(tab, '_agent_session_id', None)
     previous = getattr(tab, '_routing_anchor', None)
-    if not session or not scene or scene == 'unknown' or not identity.get('hip_path'):
+    if not session or not scene or scene == 'unknown' or not identity.get('hip_path') or withdraws_task(current):
         tab._routing_anchor = None
     elif not _is_followup(current):
         tab._routing_anchor = (session, scene, hash(current))
@@ -146,6 +146,14 @@ def _matches_target(change, task):
     if not targets:
         return bool(re.search(r'节点|选中|参数|连接|接线', task))
     return len(targets) == 1
+
+
+def _selection_limits(text, prior_task):
+    # A validated "not A, B" replaces a reference, not an action. The prior
+    # task's denials still apply and execution is gated separately below.
+    if prior_task and _target_change(text) and not withdraws_task(text):
+        return frozenset()
+    return restrictions(text)
 
 
 def _is_followup(text):
@@ -511,7 +519,7 @@ class SendOrchestratorMixin:
                        else getattr(self, '_conversation_history', []))
             context, negative, positive = _selection_context(user_message or "", history, prior_task)
             selected = reg.select_tools_for_request(context, mode=mode)
-            limits = restrictions((user_message or "").split('\nFX context ', 1)[0])
+            limits = _selection_limits((user_message or "").split('\nFX context ', 1)[0], prior_task)
             selected = _scope_selection(reg, selected, mode, positive, negative, limits)
             if any(t['function']['name'] == 'remember_memory' for t in selected):
                 from ..utils.explicit_memory import ExplicitMemoryService
@@ -697,7 +705,15 @@ class SendOrchestratorMixin:
             prior_task = ''
             inherited = set()
             continuation = not confirmed_plan_execution and _is_followup(user_last_msg.strip())
-            if continuation:
+            change = _target_change(user_last_msg)
+            prefix = _RETARGET.match(user_last_msg.strip()) if not change and '/' in user_last_msg else None
+            if (prefix and (prefix['role'] or prefix['correction'] or prefix['old']
+                            or prefix['verb'] not in ('用', '是'))
+                    and len(_NODE_PATH.findall(user_last_msg)) > 1):
+                continuation = True
+                inherited.add("*")
+                sys_prompt += '\n目标不唯一。先向用户澄清，本轮禁止执行操作。'
+            elif continuation:
                 anchor = agent_params.get('routing_anchor')
                 if anchor is not None:
                     prior_task = _previous_task(history, anchor, user_last_msg, inherited)
@@ -706,6 +722,12 @@ class SendOrchestratorMixin:
                     sys_prompt += '\n指代缺少本场景的明确任务。先向用户澄清，本轮禁止执行操作。'
                 else:
                     sys_prompt += '\n续接意图不代表授权。涉及高风险操作必须重新明确确认。'
+            discovery_limits = frozenset(inherited) | _selection_limits(user_last_msg, prior_task)
+            if change:
+                # Only tools relevant to the bound task may be suggested. A
+                # corrected reference alone does not authorize any write.
+                inherited.add("*")
+                sys_prompt += '\n本轮只更正目标。可核对节点，写入前须请用户明确操作。'
             run.inherited_limits = frozenset(inherited)
             if _WIRE.search(user_last_msg + prior_task):
                 sys_prompt += '\n连线前必须核实上下游节点、方向和端口，信息不足或涉及覆盖先询问，禁止猜测或直接写入。'
@@ -844,7 +866,7 @@ class SendOrchestratorMixin:
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
                 required_tools=required,
-                denied_effects=run.inherited_limits | restrictions(user_last_msg),
+                denied_effects=discovery_limits,
             )
             self._tool_exposure.fx_message = fx_message
             self._tool_exposure.fx_reference = brief.get("reference")

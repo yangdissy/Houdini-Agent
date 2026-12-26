@@ -322,6 +322,39 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._request_tool_confirmation.assert_called_once()
         tab._execute_tool_in_main_thread.assert_not_called()
 
+    def test_bound_target_correction_only_routes_and_never_authorizes_a_write(self):
+        from houdini_agent.core.send_orchestrator_mixin import _routing_anchor
+        previous = "设置 /obj/original 的参数"
+        correction = "不是 /obj/original，是 /obj/replacement"
+        tool = "set_node_parameter"
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            tab._operation_identity = lambda: dict(scene_id="synthetic", hip_path="synthetic")
+            for current, same_session, candidate in (
+                (correction, True, True), (correction, False, False),
+                ("目标改成 /obj/replacement 或 /obj/other", True, False),
+                ("撤回刚才的要求，目标换成 /obj/replacement", True, False),
+                ("不要修改参数，目标换成 /obj/replacement", True, False),
+            ):
+                tab._agent_session_id = tab._session_id if same_session else "old"
+                _routing_anchor(tab, previous)
+                tab._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="可以")]
+                tab._agent_session_id = tab._session_id
+                request(current, _routing_anchor(tab, current))
+                self.assertEqual(tool in tab._tool_exposure.exposed_names(), candidate, current)
+                if not candidate:
+                    self.assertFalse(load(tool)["success"], current)
+                for path in ("/obj/original", "/obj/replacement"):
+                    result = tab._execute_tool_with_todo(tool, node_path=path, param_name="tx", value=4)
+                    self.assertEqual(result.get("error_code"), "policy_denied", (current, result))
+            tab._execute_tool_in_main_thread.assert_not_called()
+            tab._request_tool_confirmation.assert_not_called()
+            request("现在把 /obj/replacement 的 tx 参数设置为 4")
+            result = tab._execute_tool_with_todo(tool, node_path="/obj/replacement", param_name="tx", value=4)
+            self.assertTrue(result["success"], result)
+            tab._execute_tool_in_main_thread.assert_called_once()
+
     def test_legacy_switch_cannot_bypass_governance(self):
         tab = self._make_tab()
         tab._harness_v2_enabled = False
