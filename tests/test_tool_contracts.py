@@ -19,6 +19,7 @@ for name in ("requests", "trafilatura"):
 
 from houdini_agent.utils.ai_client import AIClient, HOUDINI_TOOLS
 from houdini_agent.utils.tool_registry import ToolRegistry
+from houdini_agent.utils.tool_schemas import core_tool_schemas
 from houdini_agent.utils.mcp.client import HoudiniMCP, format_tool_usage_from_schema
 
 
@@ -26,6 +27,24 @@ class CoreToolContractTest(unittest.TestCase):
     def setUp(self):
         self.registry = ToolRegistry()
         self.registry.register_core_tools(HOUDINI_TOOLS)
+
+    def test_offline_catalog_matches_runtime_order_and_owns_all_mutable_fields(self):
+        catalog = core_tool_schemas()
+        self.assertEqual(json.dumps(catalog), json.dumps(HOUDINI_TOOLS))
+        seen = set()
+
+        def check_unique(value):
+            if isinstance(value, (list, dict)):
+                self.assertNotIn(id(value), seen)
+                seen.add(id(value))
+                for child in value.values() if isinstance(value, dict) else value:
+                    check_unique(child)
+
+        check_unique(catalog)
+        check_unique(HOUDINI_TOOLS)
+        for schema in catalog:
+            params = schema["function"]["parameters"]
+            self.assertTrue(set(params["required"]).issubset(params["properties"]))
 
     def test_tool_schema_names_match_registry_names(self):
         declared = [schema["function"]["name"] for schema in HOUDINI_TOOLS]

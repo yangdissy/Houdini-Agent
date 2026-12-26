@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 from pathlib import Path
 import sys
 
@@ -19,27 +18,15 @@ from houdini_agent.utils.mcp.capabilities import (
 )
 from houdini_agent.utils.mcp.settings import MCPSettings
 from houdini_agent.utils.tool_registry import ToolRegistry
+from houdini_agent.utils.tool_schemas import core_tool_schemas
 
 
 MANIFEST_PATH = REPO_ROOT / "config" / "external_mcp_manifest.json"
 
 
-def _literal_assignment(path: Path, target_name: str):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(target, ast.Name) and target.id == target_name for target in targets):
-                return ast.literal_eval(node.value)
-    raise RuntimeError(f"Literal assignment not found: {target_name}")
-
-
 def generate() -> str:
-    houdini_tools = _literal_assignment(
-        REPO_ROOT / "houdini_agent" / "utils" / "ai_client.py", "HOUDINI_TOOLS"
-    )
     registry = ToolRegistry()
-    registry.register_core_tools(houdini_tools)
+    registry.register_core_tools(core_tool_schemas())
     settings = MCPSettings()
     manifest = build_external_tool_manifest(
         registry,
