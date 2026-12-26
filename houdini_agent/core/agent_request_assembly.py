@@ -115,7 +115,7 @@ class ToolExposureState:
             return False
         if self._denied_effects:
             from .turn_constraints import conflicts
-            if conflicts(name, {}, self.registry.get_meta(name), self._denied_effects):
+            if conflicts(name, None, self.registry.get_meta(name), self._denied_effects):
                 return False
         if name in CAPTURE_TOOLS and self.capture_permission is not None:
             if name not in self.capture_permission.allowed_tools:

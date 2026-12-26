@@ -11,6 +11,7 @@ from typing import List
 from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
+from houdini_agent.core.turn_constraints import conflicts, restrictions, scoped_candidate, withdraws_task
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
 from houdini_agent.utils.ai_client import (
@@ -111,7 +112,7 @@ def _clauses(text):
 
 
 def _is_followup(text):
-    if _STOP.search(text):
+    if _STOP.search(text) or withdraws_task(text):
         return False
     if _CONTINUE.fullmatch(text):
         return True
@@ -144,10 +145,10 @@ def _selection_context(text, history, prior_task=None):
     return text, '\n'.join(negative).lower(), positive
 
 
-def _scope_selection(reg, selected, mode, positive, negative):
+def _scope_selection(reg, selected, mode, positive, negative, limits):
     """Filter only the initial candidates. Keep independent affirmative clauses."""
     read = [p for p in positive if _READ_ONLY.search(p) or (negative and _INSPECTION.search(p))]
-    if not read and not negative:
+    if not read and not negative and not limits:
         return selected
     no_writes = re.search(
         r'^\s*(?:再|做任何|进行任何)?(?:写入|改动?|修改|动|执行|操作)(?:原?场景|节点)?了?\s*$',
@@ -166,7 +167,12 @@ def _scope_selection(reg, selected, mode, positive, negative):
     for action, pattern in _WRITE_EXCLUSIONS:
         if re.search(action, negative):
             blocked.update(t['function']['name'] for t in selected if re.match(pattern, t['function']['name']))
-    return [t for t in selected if t['function']['name'] not in blocked]
+    def available(name):
+        meta = reg.get_meta(name)
+        return (not conflicts(name, None, meta, limits)
+                and (name not in blocked or scoped_candidate(name, meta, limits)))
+
+    return [t for t in selected if available(t['function']['name'])]
 
 
 def _previous_task(history, anchor=None, current='', inherited=None):
@@ -212,14 +218,14 @@ def _previous_task(history, anchor=None, current='', inherited=None):
                                  if not _RISK.search(part))
             positive = '\n'.join(_clauses(previous)[0])
             proposed.clear()
-        if not positive or _STOP.search(previous) or _UNRESOLVED.search(positive) or 'python' in positive.lower():
+        if (not positive or _STOP.search(previous) or withdraws_task(previous)
+                or _UNRESOLVED.search(positive) or 'python' in positive.lower()):
             break
         if any(_RISK.search(name) for name in proposed):
             break
         if _NEGATIVE.search(previous) or constraints or _NEGATIVE.search(current):
             proposed.clear()
         if inherited is not None:
-            from .turn_constraints import restrictions
             for text in [previous] + constraints:
                 inherited.update(restrictions(text))
         return '\n' + '\n'.join([previous] + constraints + proposed[:3])
@@ -451,7 +457,8 @@ class SendOrchestratorMixin:
                        else getattr(self, '_conversation_history', []))
             context, negative, positive = _selection_context(user_message or "", history, prior_task)
             selected = reg.select_tools_for_request(context, mode=mode)
-            selected = _scope_selection(reg, selected, mode, positive, negative)
+            limits = restrictions((user_message or "").split('\nFX context ', 1)[0])
+            selected = _scope_selection(reg, selected, mode, positive, negative, limits)
             if any(t['function']['name'] == 'remember_memory' for t in selected):
                 from ..utils.explicit_memory import ExplicitMemoryService
                 if not ExplicitMemoryService.has_explicit_save_intent(user_message):
@@ -777,7 +784,6 @@ class SendOrchestratorMixin:
                 if self._append_session_diagnostics_records([payload], session_id=self._harness_state.session_id) is False:
                     self._harness_state.audit_state['degraded'] = True
 
-            from .turn_constraints import restrictions
             self._tool_exposure = ToolExposureState(
                 registry, tools, mode=exposure_mode, use_web=use_web, yolo_mode=yolo,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),

@@ -139,7 +139,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertTrue(result["success"], result)
         self.assertIn("get_usd_prim_info", result["result"]["loaded_tools"])
 
-    def test_model_turns_cannot_reload_restricted_writes_until_new_user_request(self):
+    def _offline_request(self):
         from queue import Queue
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -165,10 +165,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._agent_run_limits = Mock(return_value={})
         tab._request_tool_confirmation = Mock(return_value=True)
         tab._execute_tool_in_main_thread = Mock(return_value={"success": True})
-        writes = {"create_node": dict(parent_path="/obj", node_type="geo"),
-                  "connect_nodes": dict(from_path="/obj/a", to_path="/obj/b")}
+        tab._agent_history = []
 
-        def request(text):
+        def request(text, anchor=None):
             tab._harness_state = HarnessRuntimeState(session_id=tab._session_id)
             tab._agent_history.append(dict(role="user", content=text))
             tab._run_session = SimpleNamespace(session_id=tab._session_id, context_anchor={},
@@ -177,13 +176,19 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                        return_value={"ok": True}) as send:
                 tab._run_agent(dict(provider="offline", model="offline", use_agent=True,
                                     use_web=False, use_think=False, confirm_mode=tab._confirm_mode,
-                                    context_limit=64000, user_message=text))
+                                    context_limit=64000, user_message=text, routing_anchor=anchor))
             send.assert_called_once()
             return send.call_args.kwargs["events"]
 
         def load(name):
             return tab._execute_tool_with_todo("search_tool_contracts", query=name, load=True, limit=1)
 
+        return tab, request, load
+
+    def test_model_turns_cannot_reload_restricted_writes_until_new_user_request(self):
+        tab, request, load = self._offline_request()
+        writes = {"create_node": dict(parent_path="/obj", node_type="geo"),
+                  "connect_nodes": dict(from_path="/obj/a", to_path="/obj/b")}
         for tab._confirm_mode in (False, True):
             tab._agent_history = []
             tab._execute_tool_in_main_thread.reset_mock()
@@ -210,6 +215,112 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             results = tab._execute_tools_batch_in_main_thread(list(writes.items()))
             self.assertEqual([r["success"] for r in results], [True, True])
             self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_task_withdrawal_blocks_reload_and_dispatch_but_allows_inspection(self):
+        writes = [
+            ("create_node", dict(parent_path="/obj", node_type="geo")),
+            ("connect_nodes", dict(from_path="/obj/a", to_path="/obj/b")),
+            ("create_nodes_batch", dict(nodes=[dict(type="null")])),
+            ("batch_set_parameters", dict(node_paths=["/obj/a"], param_name="tx", value=1)),
+            ("execute_python", dict(code="pass")), ("execute_shell", dict(command="example")),
+            ("run_skill", dict(skill_name="example", params={})), ("save_hip", {}),
+            ("perf_start_profile", {}), ("set_update_mode", dict(mode="manual")),
+        ]
+        names = {n for n, _ in writes}
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            previous = "给两个节点连线"
+            for text in ("算了，先看一下报错", "之前的先取消", "先暂停吧", "还是不用继续了",
+                         "刚才那件事不做了", "先停一下", "别再往下做了", "撤回刚才的要求",
+                         "Cancel the previous task", "never mind"):
+                tab._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="好")]
+                events = request(text, hash(previous))
+                exposure = tab._tool_exposure
+                self.assertTrue(exposure.exposed_names().isdisjoint(names), text)
+                tab._agent_history.append(dict(role="tool", content="继续执行"))
+                events.iteration(2)
+                with patch.dict(exposure.registry._TOOL_DEPENDENCIES, {"get_node_connections": names}):
+                    self.assertTrue(load("get_node_connections")["success"])
+                for name in names:
+                    self.assertFalse(load(name)["success"], (text, name))
+                self.assertTrue(exposure.exposed_names().isdisjoint(names))
+                with patch.object(tab, "_execute_tool_impl", side_effect=AssertionError) as adapter:
+                    for result in tab._execute_tools_batch_in_main_thread(writes):
+                        self.assertFalse(result["success"], text)
+                        self.assertEqual(result["error_code"], "policy_denied")
+                        self.assertEqual(result["execution_stage"], "not_started")
+                    adapter.assert_not_called()
+            tab._request_tool_confirmation.assert_not_called()
+            tab._execute_tool_in_main_thread.assert_not_called()
+            self.assertTrue(tab._execute_tool_with_todo("get_node_connections", node_path="/obj/a")["success"])
+            request("另一个任务，在 /obj 创建 geo 节点")
+            self.assertTrue(load("create_node")["success"])
+            self.assertTrue(tab._execute_tool_with_todo("create_node", **writes[0][1])["success"])
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_scoped_edits_require_every_target_to_be_explicit_and_disjoint(self):
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            tool = "set_node_parameter"
+            args = dict(param_name="tx", value=1)
+            protected, first, second = "/obj/A/OUT", "/obj/B/OUT", "/obj/C/OUT"
+            request("不要改 /obj/A/OUT 的参数，只改 /obj/B/OUT 和 /obj/C/OUT 的参数")
+            self.assertIn(tool, tab._tool_exposure.exposed_names())
+            self.assertTrue(load(tool)["success"])
+            self.assertTrue(load("batch_set_parameters")["success"])
+            for target in (protected, protected + "/child", "/obj/A", "OUT", "/obj/b/OUT",
+                           first + "/child", "/obj/B/../A/OUT", "/obj/other"):
+                self.assertFalse(tab._execute_tool_with_todo(tool, node_path=target, **args)["success"], target)
+            for targets in ([first, protected], [first, "OUT"], ["/obj/A", second], []):
+                result = tab._execute_tool_with_todo("batch_set_parameters", node_paths=targets, **args)
+                self.assertFalse(result["success"], targets)
+            tab._execute_tool_in_main_thread.assert_not_called()
+            tab._request_tool_confirmation.assert_not_called()
+            self.assertTrue(tab._execute_tool_with_todo(tool, node_path=first, **args)["success"])
+            self.assertTrue(tab._execute_tool_with_todo(
+                "batch_set_parameters", node_paths=[first, second], **args)["success"])
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+            for text in ("别动 /obj/A，把 /obj/A/OUT 的参数改成 5", "别动 /obj/A/OUT，修改 /obj/A",
+                         "不要改 /obj/A，只查看 /obj/B/OUT 的参数", "别动 /obj/A，修改 /obj/B/OUT 或 /obj/C/OUT",
+                         "不要修改 /obj/A，改一下 OUT 参数", "别改 /obj/A，/obj/B/OUT 和 /obj/C/OUT 二选一修改",
+                         "不要改 /obj/A，删除 /obj/B/OUT 并修改 /obj/C/OUT 的参数"):
+                request(text)
+                self.assertFalse(load(tool)["success"], text)
+                result = tab._execute_tool_with_todo(tool, node_path=first, **args)
+                self.assertFalse(result["success"], text)
+                self.assertIn("澄清", result["error"])
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_scope_checks_both_connection_endpoints_and_does_not_infer_subtrees(self):
+        tab, request, load = self._offline_request()
+        request("别碰 /obj/geo，把 /obj/geo2 的 tx 改成 10")
+        self.assertTrue(load("set_node_parameter")["success"])
+        self.assertTrue(tab._execute_tool_with_todo(
+            "set_node_parameter", node_path="/obj/geo2", param_name="tx", value=10)["success"])
+        request("不要连接 /obj/A，连接 /obj/B 和 /obj/C")
+        self.assertTrue(load("connect_nodes")["success"])
+        for src, dst, allowed in (("/obj/A", "/obj/B", False), ("/obj/B", "/obj/A", False),
+                                  ("/obj/B", "/obj/C/child", False), ("/obj/B", "/obj/C", True)):
+            result = tab._execute_tool_with_todo("connect_nodes", from_path=src, to_path=dst)
+            self.assertEqual(result["success"], allowed, result)
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_task_withdrawal_is_distinct_from_specific_stop_or_confirmation(self):
+        from houdini_agent.core.turn_constraints import withdraws_task
+        for text in ("停止性能分析", "取消选中节点", "不要停止", "do not cancel", "检查 /obj/stop", "不要做删除操作"):
+            self.assertFalse(withdraws_task(text), text)
+        tab, request, _ = self._offline_request()
+        tab._confirm_mode = True
+        tab._request_tool_confirmation.return_value = False
+        for text, expected in (("不用继续了", "policy_denied"), ("删除 /obj/a", "confirmation_cancelled")):
+            request(text)
+            result = tab._execute_tool_with_todo("delete_node", node_path="/obj/a")
+            self.assertEqual(result["error_code"], expected)
+        tab._request_tool_confirmation.assert_called_once()
+        tab._execute_tool_in_main_thread.assert_not_called()
 
     def test_legacy_switch_cannot_bypass_governance(self):
         tab = self._make_tab()

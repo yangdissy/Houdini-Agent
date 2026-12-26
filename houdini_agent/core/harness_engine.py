@@ -790,7 +790,10 @@ class GovernedToolExecutor:
             }
 
         if action == "deny":
-            return {"success": False, "error": reason or f"Tool blocked by policy: {tool_name}"}
+            # Match the audit receipt. Only a real negative confirmation
+            # response below may produce confirmation_cancelled.
+            return {"success": False, "error": reason or f"Tool blocked by policy: {tool_name}",
+                    "error_code": "policy_denied", "execution_stage": "not_started"}
 
         # Only an actual scene read releases the inspection requirement. An identical
         # partial batch remains unsafe to replay for the rest of the run.
