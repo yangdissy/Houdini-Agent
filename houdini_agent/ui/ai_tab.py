@@ -335,6 +335,7 @@ class AITab(
             emit_tool_request=_emit_tool_request,
             emit_batch_request=_emit_batch_request,
             result_queue=self._tool_result_queue,
+            pending_requests=self._pending_tool_request_queue,
             main_timeout=self._TOOL_MAIN_THREAD_TIMEOUT,
             batch_timeout=60.0,
             record_event=lambda event: self._append_session_diagnostics_records(

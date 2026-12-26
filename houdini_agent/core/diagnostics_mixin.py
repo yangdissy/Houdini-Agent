@@ -221,7 +221,7 @@ class DiagnosticsMixin:
             key: row.get(key)
             for key in (
                 'protocol_version', 'request_ref', 'operation_id', 'kind', 'tool_name', 'state', 'created_at',
-                'updated_at', 'batch_size', 'wait_status', 'thread_still_running',
+                'updated_at', 'batch_size', 'wait_status', 'thread_still_running', 'execution_stage',
                 'scene_consistency', 'success', 'error_code', 'error_detail', 'result_available',
                 'session_id', 'arguments_sha256', 'contract_version', 'executor_id',
                 'houdini_version', 'scene_id', 'hip_path', 'revision', 'recorded_at',
@@ -234,7 +234,12 @@ class DiagnosticsMixin:
         projected = dict(receipt)
         if projected.get('state') in {'accepted', 'running'}:
             projected['state'] = 'abandoned'
-            projected['wait_status'] = 'process_interrupted'
+            if projected.get('wait_status') == 'owner_shutdown':
+                # Older versions did not record whether the GUI had begun executing.
+                projected['execution_stage'] = 'unknown'
+                projected['thread_still_running'] = None
+            else:
+                projected['wait_status'] = 'process_interrupted'
             projected['scene_consistency'] = 'unknown'
             projected['success'] = None
         return projected

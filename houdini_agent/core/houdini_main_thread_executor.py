@@ -35,10 +35,13 @@ class HoudiniMainThreadExecutor:
         session_id_provider: Optional[Callable[[], str]] = None,
         identity_provider: Optional[Callable[[], dict]] = None,
         max_receipts: int = 32,
+        pending_requests: Optional[queue.Queue] = None,
     ):
         self._emit_tool_request = emit_tool_request
         self._emit_batch_request = emit_batch_request
         self._result_queue = result_queue
+        self._pending_requests = pending_requests
+        self._started_operation_id = None
         self._main_timeout = main_timeout
         self._batch_timeout = batch_timeout
         self._record_event_callback = record_event
@@ -246,6 +249,9 @@ class HoudiniMainThreadExecutor:
         self_tracking_tools,
         error_formatter: Callable[[Exception], str],
     ) -> ToolResult:
+        # One request at a time per executor. Keep evidence of actual GUI entry
+        # even when shutdown clears the active waiter before the result returns.
+        self._started_operation_id = self._active_operation_id
         result: ToolResult = {"success": False, "error": "Unknown error"}
         semantics = self._tool_semantics(tool_name, kwargs)
         use_undo_group = semantics["undo"]
@@ -393,9 +399,37 @@ class HoudiniMainThreadExecutor:
                 return None
             return self._update_receipt_locked(receipt, **changes)
 
+    def _still_queued(self, public_id: str) -> bool:
+        pending = self._pending_requests
+        if pending is None:
+            return False
+        # The GUI is the only consumer. Inspect without removing or replaying any entry.
+        with pending.mutex:
+            return any(self._receipt_ids_by_correlation.get(args.get(OPERATION_ID_KEY)) == public_id
+                       for _, args in pending.queue)
+
     def _update_receipt_locked(self, receipt: dict, **changes) -> dict:
-        if receipt["state"] in {"completed", "failed"} and changes.get("state"):
+        if receipt["state"] in {"completed", "failed"}:
             return dict(receipt)
+        if receipt["state"] == "abandoned":
+            if changes.get("state") not in {"completed", "failed"}:
+                return dict(receipt)
+            changes["execution_stage"] = "finished"
+        elif changes.get("wait_status") == "owner_shutdown" or (
+                self._shutdown and changes.get("state") == "running"):
+            # Closing the waiter cannot certify that HOM stopped. Only a request
+            # still in this panel's GUI queue is known never to have started.
+            started = self._receipt_ids_by_correlation.get(self._started_operation_id) == receipt["operation_id"]
+            queued = not started and self._still_queued(receipt["operation_id"])
+            changes.update(
+                state="failed" if queued else "abandoned",
+                wait_status="owner_shutdown",
+                scene_consistency="known" if queued else "unknown",
+                execution_stage="not_started" if queued else ("started" if started else "unknown"),
+                success=False if queued else None,
+                thread_still_running=False if queued else None,
+                error_code="cancelled_before_start" if queued else "",
+            )
         receipt.update(changes)
         receipt["updated_at"] = time.time()
         receipt["revision"] += 1
