@@ -4,10 +4,9 @@
 import unittest
 from unittest.mock import patch
 
-from tests.test_import_smoke import _install_hou_stub, _install_thirdparty_stubs
+from tests.test_import_smoke import _install_thirdparty_stubs
 
 
-_install_hou_stub()
 _install_thirdparty_stubs()
 
 import houdini_agent.utils.mcp.client as mcp_client
@@ -58,12 +57,12 @@ class ParameterReferenceTest(unittest.TestCase):
         mcp = HoudiniMCP()
         snapshot = {"old_value": 1.0, "new_value": {"expr": 'ch("../box1/sizex")'}}
 
-        with patch.object(
+        with patch.object(mcp_client, "hou") as host, patch.object(
             mcp,
             "set_parameter_expression",
             return_value=(True, "ok", snapshot),
         ) as writer, patch.object(
-            mcp_client.hou.text,
+            host.text,
             "relpath",
             return_value="../box1/sizex",
         ):

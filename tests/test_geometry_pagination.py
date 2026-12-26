@@ -2,11 +2,11 @@
 """Bounded geometry pagination contract tests."""
 
 import unittest
+from unittest.mock import patch
 
-from tests.test_import_smoke import _install_hou_stub, _install_thirdparty_stubs
+from tests.test_import_smoke import _install_thirdparty_stubs
 
 
-_install_hou_stub()
 _install_thirdparty_stubs()
 
 import houdini_agent.utils.mcp.client as mcp_client
@@ -86,6 +86,9 @@ class _Node:
 
 class GeometryPaginationTest(unittest.TestCase):
     def setUp(self):
+        host = patch.object(mcp_client, "hou")
+        host.start()
+        self.addCleanup(host.stop)
         self.client = object.__new__(mcp_client.HoudiniMCP)
         self.geometry = _Geometry()
         self.node = _Node(self.geometry)
