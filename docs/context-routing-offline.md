@@ -84,3 +84,29 @@ python -m pytest -q tests/test_context_parity.py tests/test_context_routing.py t
 ```
 
 回退全套 1948 项通过，排除 20 项宿主集成。启用真实分词的上述 122 项通过。未启动 Houdini、模型或生产镜头。
+
+## 第四轮局部更正、否定和工具预算
+
+基准为专用临时目录内的 `7de23a4` 源码，覆盖 `236bd06` 的 main_window、send_orchestrator_mixin、token_optimizer 和上下文测试。对照副本仅再覆盖本轮两份核心文件和测试，未读取冻结题。两边使用同一份 `test_context_corrections.py` 的 `misses` 统计所需工具齐全、指定无关工具未出现的请求。合成题只衡量候选集。
+
+| 合成组 | 集成基准 | 本轮 |
+| --- | ---: | ---: |
+| 续接和本轮修正 | 2/10 | 10/10 |
+| 明确否定及范围 | 0/14 | 14/14 |
+| 第二组混合变体 | 0/12 | 12/12 |
+| 追加变体 | 2/12 | 12/12 |
+
+整句匹配遗漏了局部更正，布局修饰词也可能触发参数写入。现在仅在有效前文上续接局部修正，保留其他明确要求。否定分句剔除后，共享工具组仍可能带回相关写工具，因此预选再按范围过滤。当前句及历史原文、执行策略、工具注册和检索保持不变。自然语言规则可能误判复杂并列或隐含指代，预选层无法保证实际执行安全。
+
+原 12/12、16/16 和 14/14 保持，12 题回退工具估算由 65468 降至 65124。两种模式下共 96 个边界请求及两份 384 轮请求的序列化快照完全相同。三次中位耗时回退 10.053 → 9.391 ms，真实分词 72.384 → 71.090 ms，未据此判断性能提升。
+
+合成工具定义校准至 10781 Token。cl100k_base 下固定全量组装加系统指令共 10795，超过 10000 时 `within_budget=False`，保持原有拒发。另测可选工具预选，预算同为 10000，旧版仅余发现工具 31 Token，新版保留指定的连线工具、依赖和发现工具共 155 Token。生产路径固定本轮点名且通过预选的工具，可由调用者显式指定 `required_tools`。必需工具超限或依赖不可用会报错。未点名的能力仍可能需要按需发现。上述数字来自合成定义，不代表真实工具的固定开销。
+
+```powershell
+$env:HOUDINI_AGENT_USE_TIKTOKEN='0'
+python -m pytest -q -p no:cacheprovider -m "not houdini_integration"
+# 集成副本中分别设置 0 和 1 运行
+python -m pytest -q -p no:cacheprovider tests/test_context_corrections.py tests/test_context_parity.py tests/test_context_routing.py tests/test_agent_tool_selection.py tests/test_agent_request_assembly.py tests/test_harness_execution_boundary.py tests/test_runtime_session_ownership.py tests/test_tool_contracts.py
+```
+
+分支全套 1951 项通过，排除 20 项宿主集成。集成副本上述两种模式各 144 项通过。未启动真实模型、宿主或生产镜头，独立保留题分数仍待验证。

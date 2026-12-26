@@ -291,14 +291,14 @@ def test_worker_routes_without_guessing_endpoints_or_authorizing_writes():
     run.client.is_stop_requested.return_value = False
     run.token_optimizer = TokenOptimizer()
 
-    def request(text, anchor=None, previous="创建参数界面"):
+    def request(text, anchor=None, previous="创建参数界面", limit=64000):
         run._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="可以"),
                               dict(role="user", content=text)]
         run._run_session = SimpleNamespace(session_id="A", context_anchor={}, context_summary="",
                                            conversation_history=run._agent_history)
         with patch("houdini_agent.core.send_orchestrator_mixin.execute_agent_request", return_value={}) as send:
             SendOrchestratorMixin._run_agent(run, dict(provider="offline", model="offline", use_agent=True,
-                use_web=False, use_think=False, context_limit=64000, user_message=text, routing_anchor=anchor))
+                use_web=False, use_think=False, context_limit=limit, user_message=text, routing_anchor=anchor))
         result = send.call_args.args[1]
         assert result.messages[-1]["content"] == text
         assert not any("tool_calls" in m for m in result.messages)
@@ -316,6 +316,12 @@ def test_worker_routes_without_guessing_endpoints_or_authorizing_writes():
     assert "重新明确确认" in valid.messages[0]["content"]
     modified = request("接着，按照之前那套方案执行", hash("创建参数界面"))
     assert "upsert_spare_parameter" in _tool_names(modified.tools)
+    correction = "继续，名字换成 emit_rate"
+    assert "upsert_spare_parameter" in _tool_names(request(correction, hash("创建参数界面")).tools)
+    assert "澄清" in request(correction).messages[0]["content"]
+    explicit = request("使用 connect_nodes 连接两个节点，再整理布局并检查错误", limit=15000)
+    assert {"connect_nodes", "get_node_connections", "search_tool_contracts"} <= _tool_names(explicit.tools)
+    assert TokenOptimizer().calculate_message_tokens([], explicit.tools) <= 5000
     for anchor, previous in ((None, "创建参数界面"), (hash("删除节点"), "删除节点")):
         refused = request(current, anchor, previous)
         assert "澄清" in refused.messages[0]["content"]

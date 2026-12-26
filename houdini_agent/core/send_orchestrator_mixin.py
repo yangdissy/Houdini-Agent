@@ -46,9 +46,31 @@ _CONTINUE = re.compile(
     rf'(?:{_ACK}|(?:{_ACK}[，, ]*)?(?:那就?|就|还是)?(?:请你?|麻烦你?)?(?:现在|直接|先)?'
     rf'(?:(?:继续|接着)(?:(?:把|完成|做完)?{_REFERENCE})?|'
     rf'(?:(?:继续|接着)[，, ]*)?(?:按|按照|照|依照){_REFERENCE}|'
-    r'开始|执行|下一步|就这样|照做|go ahead|continue|proceed)'
+    r'开始|执行|下一步|就这样|照做|(?:其余|其他)(?:照旧|不变)|go ahead|continue|proceed)'
     r'(?:继续|接着|往下)?(?:做完|做|办|来|执行|操作|下一步|完成|推进)?)(?:一下)?(?:吧|啊)?[。.!！ ]*', re.I)
-_NEGATIVE = re.compile(r'(?<![分特识区])别|不要|不用|不想|不许|禁止|取消|停止|暂停|先不|暂不|无需|不能|勿')
+_CLAUSE = re.compile(r'[，,。；;！!\n]|不过|只是|但是?|而是|然后|(?=只[查读看需]|仅[查读看需])|\bbut\b', re.I)
+_NEGATIVE = re.compile(
+    r'(?<![分特识区])别|(?<!要)不要|不用|不想|不许|禁止|先不|暂不|无需|(?<!能)不能|不需要|勿|不(?=删|改|做|连|接|保存|执行|创建)|'
+    r"不是|取消|暂停|停止|\b(?:do not|don['’]t|never|without|avoid)\b", re.I)
+_STOP = re.compile(r'取消|停止|暂停|算了|不用了|(?:别|不要|不用|不再)(?:继续|做|执行了)')
+_READ_ONLY = re.compile(r'只读|(?:只|仅)(?:检查|查|看|读|预览|分析|诊断)|\bread.only\b', re.I)
+_INSPECTION = re.compile(r'^(?:先|请|帮我|再)*(?:检查|查[看询]|看看|诊断|排查)')
+_REVISION = re.compile(
+    r'(?:把|将)?(?:目标|名字?|名称|数值|值|间距|数量|颜色|尺寸|大小|路径|端口|方向|速度|参数)?'
+    r'(?:改|换|调)(?:成|为|到)\s*[-+./\w:]+(?:\s*(?:个|帧|米|%))?', re.ASCII)
+# Some intent groups share writes (e.g. rename/delete, create/connect).
+# Removing a negative clause alone does not remove these sibling schemas.
+_WRITE_EXCLUSIONS = (
+    (r'删|移除|清除|delete|remove', r'delete_|remove_'),
+    (r'改名|重命名|rename', r'rename_'),
+    (r'保存|另存|save', r'save_'),
+    (r'断开|disconnect', r'disconnect_'),
+    (r'连接|[连接牵拉]一?[条根]?线|(?<!dis)connect|wire', r'connect_'),
+    (r'创建|新建|生成|create', r'create_'),
+    (r'布局|移动|位置|layout|move', r'layout_|set_node_position'),
+    (r'(?:修改|调整|设|改|动|写).{0,24}参数|parm|parameter', r'(?:set|batch|upsert|insert|remove)_.*(?:parameter|multiparm)'),
+    (r'脚本|代码|python|script', r'execute_python|execute_shell|create_wrangle_node'),
+)
 _UNRESOLVED = re.compile(
     r'[?？]|还是|或|二选一|哪个|哪种|请确认|已(?:经)?(?:完成|执行)|取消|失败|超时|报错|无法|你确定|'
     r'\[(?:error|stopped)\]|\b(?:failed|cancelled|completed)\b', re.I)
@@ -67,7 +89,7 @@ def _routing_anchor(tab, current):
     previous = getattr(tab, '_routing_anchor', None)
     if not session or not scene or scene == 'unknown' or not identity.get('hip_path'):
         tab._routing_anchor = None
-    elif not _CONTINUE.fullmatch(current):
+    elif not _is_followup(current):
         tab._routing_anchor = (session, scene, hash(current))
     elif previous and previous[:2] == (session, scene):
         return previous[2]
@@ -76,22 +98,82 @@ def _routing_anchor(tab, current):
     return None
 
 
+def _clauses(text):
+    positive, negative = [], []
+    for part in _CLAUSE.split(text):
+        match = _NEGATIVE.search(part)
+        if match:
+            negative.append(part[match.end():])
+            part = part[:match.start()]
+        if part.strip() not in ('', '先', '请', '这次'):
+            positive.append(part.strip())
+    return positive, negative
+
+
+def _is_followup(text):
+    if _STOP.search(text):
+        return False
+    if _CONTINUE.fullmatch(text):
+        return True
+    positive, _ = _clauses(text)
+    if len(positive) > 1 and positive[0] in ('不对', '更正', '说错了'):
+        positive = positive[1:]
+        if all(_REVISION.fullmatch(part) for part in positive):
+            return True
+    return (any(_CONTINUE.fullmatch(part) for part in positive)
+            and all(_CONTINUE.fullmatch(part) or _REVISION.fullmatch(part) for part in positive))
+
+
 def _selection_context(text, history, prior_task=None):
     """Build routing hints only. Never use historical text as permission."""
     current = text.split('\nFX context ', 1)[0].strip()
-    if _CONTINUE.fullmatch(current):
-        text += _previous_task(history) if prior_task is None else prior_task
+    follow = _is_followup(current)
+    if follow:
+        text += _previous_task(history, current=current) if prior_task is None else prior_task
+    positive, negative = _clauses(text)
+    if follow:
+        positive = [part for part in positive if not _REVISION.fullmatch(part)]
+    if negative or follow:
+        text = '\n'.join(positive)
+    text = re.sub(r'(?:继续|接着)?改[成为](?=查|看|检查|诊断|整理|创建|搜索)', '', text)
+    text = re.sub(r'(?:修改|调整|更改|设置)(?=(?:节点|网络图)?(?:布局|位置|分组|排列|接线|连接))', '', text)
     if re.search(r'报错|出错|排查|没(?:有)?生效|不生效|没反应|失败了', text):
         text += '\n诊断'
-    if _WIRE.search(text) and not _NEGATIVE.search(text):
+    if _WIRE.search(text):
         text += '\n连接'
-    return text
+    return text, '\n'.join(negative).lower(), positive
 
 
-def _previous_task(history, anchor=None):
+def _scope_selection(reg, selected, mode, positive, negative):
+    """Filter only the initial candidates. Keep independent affirmative clauses."""
+    read = [p for p in positive if _READ_ONLY.search(p) or (negative and _INSPECTION.search(p))]
+    if not read and not negative:
+        return selected
+    no_writes = re.search(
+        r'^\s*(?:再|做任何|进行任何)?(?:写入|改动?|修改|动|执行|操作)(?:原?场景|节点)?了?\s*$',
+        negative, re.M)
+    if read or no_writes:
+        allowed = reg.get_tool_names_for_mode('ask') | {'create_plan', 'ask_question', 'update_plan_step'}
+        other = '\n'.join(p for p in positive if p not in read and not _CONTINUE.fullmatch(p)
+                          and not p.startswith('FX context '))
+        if read and other and not no_writes:
+            allowed.update(t['function']['name'] for t in reg.select_tools_for_request(other, mode=mode))
+        selected = [t for t in selected if t['function']['name'] in allowed]
+    blocked = set(re.findall(r'[a-z0-9_]+', negative))
+    negative = re.sub(r'[a-z]\w*_\w+', '', negative, flags=re.ASCII)
+    if _WIRE.search(negative):
+        blocked.add('connect_nodes')
+    for action, pattern in _WRITE_EXCLUSIONS:
+        if re.search(action, negative):
+            blocked.update(t['function']['name'] for t in selected if re.match(pattern, t['function']['name']))
+    return [t for t in selected if t['function']['name'] not in blocked]
+
+
+def _previous_task(history, anchor=None, current=''):
     # Only user text and explicit assistant proposals are routing hints.
     seen = 0
     proposed = []
+    constraints = []
     replied = False
     for message in reversed(history):
         content = message.get('content')
@@ -107,22 +189,36 @@ def _previous_task(history, anchor=None):
         if previous.startswith(_HOST_CONTEXT):
             continue
         seen += 1
-        if seen > 5:
-            break
         if seen == 1:
             continue
-        if not replied:
+        if seen > 5 or not replied or len(previous) > 2000:
             break
-        if _CONTINUE.fullmatch(previous):
+        if _is_followup(previous):
+            if not _CONTINUE.fullmatch(previous):
+                constraints.append(previous)
             replied = False
             continue
-        if (not previous or (anchor is not None and hash(previous) != anchor)
-                or _NEGATIVE.search(previous) or _UNRESOLVED.search(previous)
-                or _RISK.search(previous) or 'python' in previous.lower()):
+        if anchor is not None and hash(previous) != anchor:
+            break
+        positive = '\n'.join(_clauses(previous)[0])
+        # Only omit a risky action when the current turn explicitly cancels
+        # that same action. Do not revive a proposed script from that plan.
+        if _RISK.search(positive):
+            denied = '\n'.join(_clauses('\n'.join([current] + constraints))[1])
+            cancelled = set(_RISK.findall(denied))
+            if not set(_RISK.findall(positive)) <= cancelled:
+                break
+            previous = '\n'.join(part for part in re.split(r'并且?|然后|[，,。；;\n]', previous)
+                                 if not _RISK.search(part))
+            positive = '\n'.join(_clauses(previous)[0])
+            proposed.clear()
+        if not positive or _STOP.search(previous) or _UNRESOLVED.search(positive) or 'python' in positive.lower():
             break
         if any(_RISK.search(name) for name in proposed):
             break
-        return '\n' + '\n'.join([previous[:2000]] + proposed[:3])
+        if _NEGATIVE.search(previous) or constraints or _NEGATIVE.search(current):
+            proposed.clear()
+        return '\n' + '\n'.join([previous] + constraints + proposed[:3])
     return ''
 
 
@@ -349,8 +445,9 @@ class SendOrchestratorMixin:
             reg = get_tool_registry()
             history = (self._agent_history if getattr(self, '_agent_session_id', None)
                        else getattr(self, '_conversation_history', []))
-            context = _selection_context(user_message or "", history, prior_task)
+            context, negative, positive = _selection_context(user_message or "", history, prior_task)
             selected = reg.select_tools_for_request(context, mode=mode)
+            selected = _scope_selection(reg, selected, mode, positive, negative)
             if any(t['function']['name'] == 'remember_memory' for t in selected):
                 from ..utils.explicit_memory import ExplicitMemoryService
                 if not ExplicitMemoryService.has_explicit_save_intent(user_message):
@@ -533,17 +630,19 @@ class SendOrchestratorMixin:
             sys_prompt += (f'\n\n[Run settings] Mode: {execution_mode}. Personal automatic visual review setting: {setting}. '
                            f'Automatic visual review this turn: {gate}. {capture_rule}')
             prior_task = ''
-            continuation = not confirmed_plan_execution and _CONTINUE.fullmatch(user_last_msg.strip())
+            continuation = not confirmed_plan_execution and _is_followup(user_last_msg.strip())
             if continuation:
                 anchor = agent_params.get('routing_anchor')
                 if anchor is not None:
-                    prior_task = _previous_task(history, anchor)
+                    prior_task = _previous_task(history, anchor, user_last_msg)
                 if not prior_task:
                     sys_prompt += '\n指代缺少本场景的明确任务。先向用户澄清，本轮禁止执行操作。'
                 else:
                     sys_prompt += '\n续接意图不代表授权。涉及高风险操作必须重新明确确认。'
             if _WIRE.search(user_last_msg + prior_task):
                 sys_prompt += '\n连线前必须核实上下游节点、方向和端口，信息不足或涉及覆盖先询问，禁止猜测或直接写入。'
+            if _NEGATIVE.search(user_last_msg) and not confirmed_plan_execution:
+                sys_prompt += '\n本轮否定和更正优先于旧计划。范围不明或指令冲突时先核实，不得写入。'
             prefix_messages = [{'role': 'system', 'content': sys_prompt}]
             
             # ================================================================
@@ -659,6 +758,10 @@ class SendOrchestratorMixin:
             tools = self._select_agent_tools_for_message(
                 fx_message, use_web=use_web, mode=exposure_mode, prior_task=prior_task,
             )
+            # Pin only tools explicitly named this turn and already permitted
+            # by preselection. A budget fallback must not remove their helpers.
+            named = set(re.findall(r'[a-z0-9_]+', user_last_msg.lower()))
+            required = [t['function']['name'] for t in tools if t['function']['name'] in named]
 
             def record_exposure(record):
                 payload = dict(record, run_id=self._harness_state.run_id)
@@ -670,6 +773,7 @@ class SendOrchestratorMixin:
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
+                required_tools=required,
             )
             self._tool_exposure.fx_message = fx_message
             self._tool_exposure.fx_reference = brief.get("reference")

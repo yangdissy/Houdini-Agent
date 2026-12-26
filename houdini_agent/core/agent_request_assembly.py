@@ -52,7 +52,7 @@ class ToolExposureState:
                  use_web: bool = True, supports_vision: bool = True,
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
                  capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
-                 yolo_mode: bool = False):
+                 yolo_mode: bool = False, required_tools: Sequence[str] = ()):
         self.registry = registry
         self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
         self._preferred = {"hom": "execute_python", "probe": "run_isolated_probe", "artist": "inspect_fx_controls"}.get(hom_route)
@@ -70,9 +70,12 @@ class ToolExposureState:
         initial_names = registry._expand_tool_dependencies(initial_names)
         self._names = [meta["name"] for meta in registry.list_all()
                        if meta["name"] in initial_names and self._allowed(meta["name"])]
+        required = registry._expand_tool_dependencies(set(required_tools))
+        if required.difference(self._names):
+            raise ValueError("Required tools or dependencies are unavailable for this request")
         initial_tokens = self._counter([], tools=self.snapshot())
         if initial_tokens > self.max_schema_tokens:
-            minimum = {"search_tool_contracts"}
+            minimum = required | {"search_tool_contracts"}
             if mode == "plan_planning":
                 minimum.update(("create_plan", "ask_question"))
             elif mode == "plan_executing":
