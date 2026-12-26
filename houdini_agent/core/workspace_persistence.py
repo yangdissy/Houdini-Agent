@@ -67,7 +67,7 @@ def _manifest_for_save(cache_dir: Path, tabs: Sequence[dict], requested_id: str)
 def atomic_write_json(path: Path, data: dict, indent: int = 2) -> None:
     staged = _stage_json(path, data, indent)
     try:
-        os.replace(str(staged), str(path))
+        replace_file(staged, path)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -105,7 +105,14 @@ def _stage_json(path: Path, data: dict, indent: int = 2) -> Path:
 
 
 def replace_file(source: Path, target: Path) -> None:
-    os.replace(str(source), str(target))
+    try:
+        os.replace(str(source), str(target))
+    except PermissionError as exc:
+        # A short-lived Windows read handle can deny rename. Reuse the same
+        # staged bytes once under the writer lock, without sleeping or unlinking.
+        if target.name != MANIFEST_NAME or getattr(exc, 'winerror', None) not in (5, 32, 33):
+            raise
+        os.replace(str(source), str(target))
 
 
 def _revision(record: dict) -> str:
@@ -173,9 +180,9 @@ def write_manifest(cache_dir: Path, manifest_tabs: Sequence[dict], requested_id:
 def save_workspace(cache_dir: Path, states: Mapping[str, SessionState],
                    tabs: Sequence[Tuple[str, str]], requested_id: str,
                    replace: Callable[[Path, Path], None] = replace_file, *, versions=None,
-                   conflicts=None) -> bool:
+                   conflicts=None, blocking=True) -> bool:
     # Include the read, publication, rollback and empty-session cleanup in one lock.
-    with publication_lock(cache_dir / MANIFEST_NAME):
+    with publication_lock(cache_dir / MANIFEST_NAME, blocking=blocking):
         return _save_locked(cache_dir, states, tabs, requested_id, replace, versions, conflicts)
 
 

@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from houdini_agent.qt_compat import QtWidgets, QtGui, QtCore
 from houdini_agent.ui.ai_tab import AITab
+from houdini_agent.ui.i18n import tr
+from .workspace_persistence import atomic_write_json
 from shared.user_paths import UserPaths, is_user_allowed
 
 
@@ -88,11 +90,8 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "切换用户", "当前用户未启用访问权限。")
             return
 
-        try:
-            # 先保存当前用户的会话与窗口状态
-            self._save_workspace()
-        except Exception:
-            pass
+        if self._save_workspace() is False:
+            return
 
         self._username = username
         self.setWindowTitle(f"Houdini Agent [{self._username}]")
@@ -260,6 +259,8 @@ class MainWindow(QtWidgets.QMainWindow):
             tab_count = 0
             if hasattr(self, 'ai_tab') and self.ai_tab:
                 has_sessions = self.ai_tab._save_all_sessions()
+                if has_sessions is None:
+                    return False
                 tab_count = self.ai_tab.session_tabs.count()
             
             workspace_data = {
@@ -272,13 +273,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 }
             }
             
-            with open(self._workspace_file, 'w', encoding='utf-8') as f:
-                json.dump(workspace_data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(self._workspace_file, workspace_data)
             
             print(f"[Workspace] Saved: window({window_state['width']}x{window_state['height']}), {tab_count} session tabs")
+            return True
             
         except Exception as e:
             print(f"[Workspace] Save failed: {str(e)}")
+            return False
     
     def _load_workspace(self):
         """加载工作区（窗口状态 + 上下文缓存）"""
@@ -345,18 +347,48 @@ class MainWindow(QtWidgets.QMainWindow):
         """确保退出时只保存一次（aboutToQuit / atexit / closeEvent 都可能触发）"""
         if self._already_saved:
             return
-        self._already_saved = True  # ★ 不在 finally 中重置，确保只执行一次
+        self._already_saved = True
         try:
-            self._save_workspace()
+            if self._save_workspace() is not False:
+                return True
         except Exception as e:
             print(f"[Workspace] Exit save failed: {e}")
+        self._already_saved = False
+        return False
+
+    def _warn_unsaved(self):
+        # No nested Qt event loop while a tool may be waiting for the GUI.
+        box = QtWidgets.QMessageBox(self)
+        self._save_warning = box
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setText(tr('cache.close_unsaved'))
+        box.setStandardButtons(QtWidgets.QMessageBox.Cancel | QtWidgets.QMessageBox.Discard)
+        box.setDefaultButton(QtWidgets.QMessageBox.Cancel)
+
+        def finished(_result):
+            discard = box.clickedButton() is box.button(QtWidgets.QMessageBox.Discard)
+            self._save_warning = None
+            box.deleteLater()
+            if discard:
+                self._already_saved = True  # Explicitly discard without another write.
+                self.close()
+
+        box.finished.connect(finished)
+        box.open()
     
     def closeEvent(self, event):
         # ★ 使用 _save_workspace_once() 而不是 _save_workspace()：
         #   当 show_tool() 替换旧窗口时会预先设 _already_saved=True，
         #   防止旧窗口 closeEvent 用旧数据覆盖新窗口刚写好的 manifest。
         #   普通关闭（用户点 X）时 _already_saved=False，行为与之前完全一致。
-        self._save_workspace_once()
+        if self.__dict__.get('_save_warning') is not None:
+            event.ignore()
+            return
+        if self._save_workspace_once() is False:
+            event.ignore()
+            self.ai_tab.client.request_stop()
+            self._warn_unsaved()
+            return
         self.ai_tab.cleanup()
         try:
             from ..utils.mcp.server import clear_external_mcp_adapter, stop_mcp_server
