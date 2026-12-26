@@ -8,7 +8,6 @@ import os
 import sys
 import json
 import copy
-import ssl
 import time
 import re
 from typing import List, Dict, Optional, Any, Callable, Generator, Tuple
@@ -839,7 +838,6 @@ class AIClient:
             'of3d': self._read_api_key('of3d') or self._site_of3d_key(),
             'custom': self._read_api_key('custom'),
         }
-        self._ssl_context = self._create_ssl_context()
         self._web_searcher = WebSearcher()
         self._tool_executor: Optional[Callable[[str, dict], dict]] = None
         self._batch_tool_executor: Optional[Callable[[list], list]] = None
@@ -1970,19 +1968,6 @@ class AIClient:
         except Exception as e:
             print(f"[AI Client] LLM 摘要异常: {e}")
             return working_messages
-
-    def _create_ssl_context(self):
-        """创建 SSL 上下文。验证失败时回退到未验证模式（带警告）。"""
-        try:
-            context = ssl.create_default_context()
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
-            return context
-        except Exception as e:
-            print(f"[AI Client] ⚠️ SSL 证书验证失败 ({e})，回退到未验证模式。这可能存在安全风险。")
-            try:
-                return ssl._create_unverified_context()
-            except Exception:
-                return None
 
     def _read_api_key(self, provider: str) -> Optional[str]:
         provider = (provider or 'openai').lower()
