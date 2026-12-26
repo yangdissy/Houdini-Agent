@@ -143,6 +143,7 @@ class AITab(
     _appendContent = QtCore.Signal(str)
     _streamAttempt = QtCore.Signal(str, bool)
     _addStatus = QtCore.Signal(str)
+    _toolResultReady = QtCore.Signal(str, str)
     _updateThinkingTime = QtCore.Signal()
     _agentFinished = QtCore.Signal()
     _updateTodo = QtCore.Signal(str, str, str)  # (todo_id, text, status)
@@ -309,6 +310,8 @@ class AITab(
         self._appendContent.connect(self._on_append_content)
         self._streamAttempt.connect(self._on_stream_attempt)
         self._addStatus.connect(self._on_add_status)
+        self._toolResultReady.connect(self._add_tool_result_ui, QtCore.Qt.QueuedConnection)
+        self._queued_slots = {"_add_tool_result_ui": self._toolResultReady}
         self._updateThinkingTime.connect(self._on_update_thinking)
         self._agentFinished.connect(self._on_agent_finished)
         self._updateTodo.connect(self._on_update_todo)

@@ -103,10 +103,10 @@ def invoke_on_main(receiver, slot_name: str, *args):
     """线程安全地在主线程调用 slot（兼容 PySide2 / PySide6）
 
     PySide6 支持 QMetaObject.invokeMethod + Q_ARG，
-    PySide2 不支持 Q_ARG，改用 QTimer.singleShot(0, lambda)。
+    PySide2 不支持 Q_ARG。工作线程没有事件循环，使用接收方注册的排队信号。
 
     Args:
-        receiver: 目标 QObject（仅 PySide6 使用）
+        receiver: 目标 QObject
         slot_name: slot 方法名
         *args: 传递给 slot 的参数
     """
@@ -118,6 +118,10 @@ def invoke_on_main(receiver, slot_name: str, *args):
             *q_args
         )
     else:
-        # PySide2: 通过 QTimer.singleShot 排队到主线程
+        signal = getattr(receiver, "_queued_slots", {}).get(slot_name)
+        if signal is not None:
+            signal.emit(*args)
+            return
+        # 保留未注册槽在原线程事件循环内延迟调用的兼容行为。
         method = getattr(receiver, slot_name)
         QtCore.QTimer.singleShot(0, lambda: method(*args))
