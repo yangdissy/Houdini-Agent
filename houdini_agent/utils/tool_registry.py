@@ -351,6 +351,11 @@ _DOMAIN_WORDS = {
     "图层": "layer", "堆栈": "stack", "工作项": "work item", "错误": "error",
     "失败": "error", "报错": "error", "风险": "risk", "多帧": "frame", "跨帧": "frame",
     "概要": "summary", "摘要": "summary", "属性": "attribute",
+    "节点": "node", "性能": "perf", "相机": "camera", "视口": "viewport",
+    "输入": "input", "输出": "output", "端口": "port", "缓存": "cache",
+    "脚本": "python", "文档": "doc", "记忆": "memory", "布局": "layout",
+    "工程": "hip", "网络框": "network box", "显示标记": "display flag", "渲染": "render",
+    "截图": "capture", "几何点": "point", "颜色": "color", "表达式": "expression",
 }
 _ACTIONS = {
     "删除": "delete", "删掉": "delete", "移除": "remove", "保存": "save",
@@ -377,6 +382,22 @@ _STOP_WORDS = frozenset(
     "the and for from with to of is me please do use an on it "
     "一下 帮我 请帮 能否 可以 想要 如何 需要 当前 获取 读取 查看 查询 检查 想知 知道 一个".split()
 )
+_GENERIC = frozenset(
+    "check show find create make list get read use look what how are you my your "
+    "this that please only just help 查看 看看 推荐 创建 新建 整理 分析 查询 检查 "
+    "一个 一份 列出 帮我 这个 一下 给我 当前 可以 如何 信息 详细 需要 获取".split()
+)
+
+
+def _discovery_evidence(terms):
+    """A request verb or an incidental two-character overlap is not a subject."""
+    for word in terms:
+        if word in _GENERIC:
+            continue
+        if word.isascii() or word in _DOMAIN_WORDS:
+            yield word
+        elif len(word) >= 3 and word[:2] not in _GENERIC and word[-2:] not in _GENERIC:
+            yield word
 
 
 def _query_parts(text):
@@ -436,7 +457,9 @@ def _search_fields(name, description, tags):
     components = set(identifier.split("_"))
     singular = {part[:-1] for part in components if part.endswith("s")}
     haystack = " ".join((identifier, description, " ".join(sorted(tags))))
-    return identifier, frozenset(components | singular), description.split("。", 1)[0], haystack
+    title = description.split("。", 1)[0]
+    title_words = frozenset(re.findall(r"[a-z0-9_]+", title))
+    return identifier, frozenset(components | singular), title, title_words, haystack
 
 
 class ToolRegistry:
@@ -683,6 +706,7 @@ class ToolRegistry:
         terms = _query_terms(positive)
         if _wiring_request(positive):
             terms.add("connect")
+        evidence = set(_discovery_evidence(terms))
         read_only = _READ_ONLY.search(positive)
         intents = self.classify_intent(positive)
         intent_names = set().union(*(self._INTENT_TOOL_GROUPS.get(i, ()) for i in intents))
@@ -705,23 +729,28 @@ class ToolRegistry:
             score = int(name in intent_names)
             if needle:
                 description = str(meta.schema.get("function", {}).get("description") or "")
-                identifier, components, title, haystack = _search_fields(name, description, frozenset(meta.tags))
+                identifier, components, title, title_words, haystack = _search_fields(
+                    name, description, frozenset(meta.tags))
                 if positive == identifier:
                     score += 10000
                 elif identifier in terms:
                     score += 1000
-                elif positive in haystack and (positive.isascii() or len(positive) > 2):
+                elif positive in haystack and (positive in meta.tags or positive in title_words
+                                                or " " in positive or not positive.isascii() and len(positive) >= 2):
                     score += 100
                 # The tool name and lead sentence describe its purpose. Later
                 # caveats often mention other tools, so they only break ties.
+                matched = score >= 100
                 for term in terms:
-                    if term in components:
+                    if term in components or (term.endswith("s") and term[:-1] in components):
                         score += 12
+                        matched |= term in evidence
                     elif term in title:
                         score += 6
+                        matched |= term in evidence and (not term.isascii() or term in title_words)
                     elif term in haystack:
                         score += 1
-                if not score or (score < 5 and name not in intent_names):
+                if not matched:
                     continue
                 if "readonly" in meta.tags and not meta.mutating:
                     score += 8 if "query" in intents else 2

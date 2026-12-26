@@ -130,3 +130,16 @@ def test_wiring_discovery_respects_negation_and_scope(registry):
     for text in ("别给节点拉条线", "不要连接两个节点", "do not connect the nodes", "只查连线，别用 connect_nodes"):
         assert "connect_nodes" not in {c["name"] for c in registry.search_contracts(text)}
     assert "perf_stop_and_report" in {c["name"] for c in registry.search_contracts("停止性能分析")}
+
+
+def test_generic_words_and_partial_english_matches_do_not_load_unrelated_tools(registry):
+    exposure = ToolExposureState(registry, [])
+    for query in ("查看明天的天气", "推荐一部电影", "给家人创建一份午餐食谱", "看看这个菜单的价格",
+                  "帮我把相册里的照片整理好", "check my unread mail", "translate this text",
+                  "what is the weather today", "show me a list of restaurants"):
+        assert not registry.search_contracts(query), query
+        assert not exposure.load(query)["success"]
+    assert not exposure.exposed_names()
+    for query, name in [("怎么保存工程", "save_hip"), ("搜索节点类型", "search_node_types"),
+                        ("检查场景", "get_scene_snapshot"), ("给我列出几何点", "get_geometry_points")]:
+        assert name in {c["name"] for c in registry.search_contracts(query, limit=3)}
