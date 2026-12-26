@@ -3,7 +3,9 @@
 
 import queue
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from tests.test_import_smoke import _install_qt_stubs, _install_thirdparty_stubs
 
@@ -227,6 +229,61 @@ class HoudiniMainThreadExecutorTest(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("已关闭", result["error"])
         self.assertEqual(emitted, [])
+
+    def test_close_does_not_wait_for_a_sender_blocked_on_gui_delivery(self):
+        entered, released = threading.Event(), threading.Event()
+
+        def emit(*args):
+            entered.set()
+            released.wait(3)
+
+        for batch in (False, True):
+            entered.clear()
+            released.clear()
+            executor = HoudiniMainThreadExecutor(emit, emit, queue.Queue(), main_timeout=2, batch_timeout=2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sender = (pool.submit(executor.execute_batch, [("create_node", {})]) if batch
+                          else pool.submit(executor.execute, "create_node", {}))
+                try:
+                    self.assertTrue(entered.wait(1))
+                    pool.submit(executor.shutdown).result(timeout=1)
+                finally:
+                    released.set()
+                answer = sender.result(timeout=1)
+                self.assertFalse((answer[0] if batch else answer)["success"])
+
+    def test_stop_or_session_switch_between_emit_and_slot_suppresses_tool(self):
+        for reason in ("stop", "switch", "closed"):
+            for batch in (False, True):
+                tab = _BatchSlotStub(None)
+                tab._agent_session_id = "one"
+                tab.client = _ClientStub()
+                tab._pending_tool_request_queue = queue.Queue()
+                tab._pending_tool_batch_queue = queue.Queue()
+
+                def deliver(*args):
+                    if reason == "stop":
+                        tab.client.request_stop()
+                    elif reason == "switch":
+                        tab._agent_session_id = "two"
+                    else:
+                        tab._ai_tab_active = False
+                    if batch:
+                        tab._pending_tool_batch_queue.put(args[0])
+                        tab._on_execute_tool_batch_main_thread()
+                    else:
+                        tab._pending_tool_request_queue.put(args)
+                        tab._on_execute_tool_main_thread()
+
+                executor = tab._houdini_main_thread_executor = HoudiniMainThreadExecutor(
+                    deliver, deliver, tab._tool_result_queue, main_timeout=1, batch_timeout=1,
+                    session_id_provider=lambda: tab._agent_session_id)
+                request = ("connect_nodes", {"from_path": "/obj/a", "to_path": "/obj/b"})
+                result = executor.execute_batch([request])[0] if batch else executor.execute(*request)
+                self.assertEqual(result["execution_stage"], "not_started")
+                self.assertFalse(result["success"])
+                self.assertEqual(tab.mcp.calls, [])
+                self.assertEqual((tab.cook_count, tab.refresh_count), (0, 0))
 
     def test_executor_records_timeout_guard_shutdown_and_stale_events(self):
         result_queue = queue.Queue()

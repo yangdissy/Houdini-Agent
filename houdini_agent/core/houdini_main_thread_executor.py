@@ -21,6 +21,10 @@ OPERATION_ID_KEY = "_ha_operation_id"
 RECEIPT_PROTOCOL_VERSION = 1
 
 
+class _OwnerClosed(Exception):
+    pass
+
+
 class HoudiniMainThreadExecutor:
     """Owns queueing state for Houdini tools dispatched to the Qt main thread."""
 
@@ -51,6 +55,7 @@ class HoudiniMainThreadExecutor:
         self._receipts = {}
         self._receipt_ids_by_correlation = {}
         self._active_operation_id = None
+        self._active_session_id = None
         self._blocked = False
         self._shutdown = False
         self._explicit_update_mode = None
@@ -67,7 +72,12 @@ class HoudiniMainThreadExecutor:
         return self._shutdown
 
     def shutdown(self):
+        # The sender holds _lock while emitting a blocking Qt signal. Waiting
+        # on that lock from closeEvent would prevent the GUI from delivering it.
         with self._receipt_lock:
+            if self._shutdown:
+                return
+            self._shutdown = self._blocked = True
             for receipt in self._receipts.values():
                 if receipt["state"] in {"accepted", "running"}:
                     self._update_receipt_locked(
@@ -75,12 +85,27 @@ class HoudiniMainThreadExecutor:
                         wait_status="owner_shutdown",
                         scene_consistency="unknown",
                     )
-        with self._lock:
-            self._shutdown = True
-            self._blocked = True
+        if self._active_operation_id is not None:
             self._active_operation_id = None
-            self._drain_results()
-            self._record_event("main_thread_executor_shutdown", state="shutdown")
+            try:
+                self._result_queue.put_nowait(None)  # wake an asynchronous waiter
+            except queue.Full:
+                pass
+        self._record_event("main_thread_executor_shutdown", state="shutdown")
+
+    def owns_pending_request(self, operation_id):
+        if self._blocked or operation_id is None or operation_id != self._active_operation_id:
+            return False
+        return self._session_id_provider is None or (
+            self._active_session_id != "unknown" and self._active_session_id == self._current_session())
+
+    def _current_session(self):
+        try:
+            if self._session_id_provider is not None:
+                return str(self._session_id_provider() or "unknown")
+        except Exception:
+            pass
+        return "unknown"
 
     def execute(self, tool_name: str, kwargs: dict) -> ToolResult:
         with self._lock:
@@ -92,6 +117,7 @@ class HoudiniMainThreadExecutor:
             receipt = self._create_receipt(operation_id, tool_name, 1, kwargs)
             if receipt is None:
                 return {"success": False, "error": "Operation receipt capacity reached; refusing new Houdini execution"}
+            self._active_session_id = receipt["session_id"]
             self._active_operation_id = operation_id
             self._drain_results()
             request_kwargs = dict(kwargs or {})
@@ -135,6 +161,8 @@ class HoudiniMainThreadExecutor:
                 )
                 result = self._attach_receipt_to_result(operation_id, result)
                 return result
+            except _OwnerClosed:
+                return self._attach_receipt_to_result(operation_id, self._guard_result(tool_name))
             except queue.Empty:
                 self._blocked = True
                 self._active_operation_id = operation_id
@@ -173,6 +201,7 @@ class HoudiniMainThreadExecutor:
                 return [guard for _ in batch]
 
             operation_id = next(self._operation_ids)
+            self._active_session_id = self._current_session()
             self._active_operation_id = operation_id
             self._drain_results()
             request_batch = [
@@ -209,6 +238,8 @@ class HoudiniMainThreadExecutor:
                 return [results] if isinstance(results, dict) else [
                     {"success": False, "error": "批量工具主线程执行返回了无效结果"}
                 ]
+            except _OwnerClosed:
+                return [self._guard_result("batch") for _ in batch]
             except queue.Empty:
                 self._blocked = True
                 self._active_operation_id = operation_id
@@ -341,12 +372,7 @@ class HoudiniMainThreadExecutor:
                 return None
             now = time.time()
             public_id = uuid.uuid4().hex
-            session_id = "unknown"
-            if self._session_id_provider is not None:
-                try:
-                    session_id = str(self._session_id_provider() or "unknown")
-                except Exception:
-                    session_id = "unknown"
+            session_id = self._current_session()
             identity = {}
             if self._identity_provider is not None:
                 try:
@@ -517,10 +543,14 @@ class HoudiniMainThreadExecutor:
     def _get_matching_result(self, operation_id: int, timeout: float):
         deadline = time.monotonic() + timeout
         while True:
+            if self._shutdown:
+                raise _OwnerClosed
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise queue.Empty
             item = self._result_queue.get(timeout=remaining)
+            if self._shutdown:
+                raise _OwnerClosed
             if isinstance(item, dict) and "operation_id" in item and "result" in item:
                 if item.get("operation_id") != operation_id:
                     self._record_event(

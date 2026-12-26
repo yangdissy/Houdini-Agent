@@ -692,6 +692,22 @@ class ToolExecutionMixin:
             ]
         return [self._execute_tool_with_todo(tool_name, **dict(kwargs or {})) for tool_name, kwargs in batch]
 
+    def _queued_tool_cancelled(self, executor, operation_id, queued):
+        if getattr(self, "_ai_tab_active", True) is False or (executor and executor.is_blocked()):
+            return True
+        if queued and (executor is None or not executor.owns_pending_request(operation_id)):
+            return True
+        return bool(getattr(self, "_agent_session_id", None) and (
+            getattr(self, "_discard_run_output", False) or self.client.is_stop_requested()))
+
+    def _reject_pending_tool(self, operation_id, batch_size=None):
+        result = {"success": False, "error": "请求已取消或会话已更换，未执行工具。", "execution_stage": "not_started"}
+        if batch_size is not None:
+            result = [result.copy() for _ in range(batch_size)]
+        if operation_id is not None:
+            result = {"operation_id": operation_id, "result": result}
+        self._tool_result_queue.put(result)
+
     @QtCore.Slot()
     def _on_execute_tool_batch_main_thread(self, batch=None):
         """在主线程批量执行只读工具的槽函数
@@ -699,7 +715,8 @@ class ToolExecutionMixin:
         所有工具在主线程依次执行（它们是快速的只读查询），
         然后将结果列表一次性放入队列返回给调用线程。
         """
-        if batch is None:
+        queued = batch is None
+        if queued:
             pending_q = getattr(self, '_pending_tool_batch_queue', None)
             if pending_q is not None:
                 try:
@@ -718,6 +735,9 @@ class ToolExecutionMixin:
                 operation_id = item_operation_id
             request_batch.append((tool_name, request_kwargs))
 
+        if self._queued_tool_cancelled(executor, operation_id, queued):
+            return self._reject_pending_tool(operation_id, len(batch))
+
         # ★ 读取前 Cook（v1.4.4）：批量读取也需要确保数据新鲜
         try:
             from ..utils.tool_registry import get_tool_registry
@@ -733,6 +753,9 @@ class ToolExecutionMixin:
         
         results = []
         for tool_name, kwargs in request_batch:
+            if self._queued_tool_cancelled(executor, operation_id, queued):
+                results.append({"success": False, "error": "请求已取消，未执行工具。"})
+                continue
             try:
                 result = self.mcp.execute_tool(tool_name, kwargs, mode=self._registry_execution_mode())
             except Exception as e:
@@ -902,7 +925,8 @@ class ToolExecutionMixin:
         执行完毕后恢复原模式。这样 setDisplayFlag/connect 等操作不会
         立即触发耗时的场景 cook，避免阻塞主线程导致死锁。
         """
-        if tool_name is None and kwargs is None:
+        queued = tool_name is None and kwargs is None
+        if queued:
             pending_q = getattr(self, '_pending_tool_request_queue', None)
             if pending_q is None:
                 return
@@ -910,16 +934,19 @@ class ToolExecutionMixin:
                 tool_name, kwargs = pending_q.get_nowait()
             except Exception:
                 return
+        executor = getattr(self, '_houdini_main_thread_executor', None)
+        operation_id = (kwargs or {}).get(OPERATION_ID_KEY)
+        if self._queued_tool_cancelled(executor, operation_id, queued):
+            return self._reject_pending_tool(operation_id)
         # ★ 主线程断言（调试辅助：如果在非主线程执行，输出警告）
         _app = QtWidgets.QApplication.instance()
         if _app and _app.thread() != QtCore.QThread.currentThread():
             print(f"[⚠️ THREAD SAFETY] _on_execute_tool_main_thread 不在主线程执行! "
                   f"tool={tool_name}, current_thread={QtCore.QThread.currentThread()}")
         
-        executor = getattr(self, '_houdini_main_thread_executor', None)
         if executor is not None:
             kwargs = dict(kwargs or {})
-            operation_id = kwargs.pop('_ha_operation_id', None)
+            kwargs.pop(OPERATION_ID_KEY, None)
             execute_tool = lambda name, args: self.mcp.execute_tool(
                 name, args, mode=self._registry_execution_mode()
             )
