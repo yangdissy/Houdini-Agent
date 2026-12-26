@@ -12,12 +12,27 @@ Plan Manager — Plan 模式的数据模型与文件管理
 import json
 import os
 import uuid
+from functools import wraps
+from threading import RLock
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from .plan_runtime import PlanQualityGate, PlanRuntime
 from ..core.task_evidence import CHECK_SCHEMA, describe_checks, validate_checks
+
+
+_TRANSITION = RLock()
+_UNBOUND = object()
+
+
+def _transition(method):
+    """Serialize review and publication across panels sharing a plan directory."""
+    @wraps(method)
+    def apply(*args, **kwargs):
+        with _TRANSITION:
+            return method(*args, **kwargs)
+    return apply
 
 
 def validate_plan_questions(questions: Any) -> None:
@@ -148,17 +163,19 @@ class PlanManager:
         return self._plans_dir / f"plan_{session_id}.json"
 
     def _archive_path(self, session_id: str) -> Path:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid.uuid4().hex
         return self._plans_dir / f"plan_{session_id}_archived_{ts}.json"
 
     # ------------------------------------------------------------------
     # CRUD
     # ------------------------------------------------------------------
 
-    def create_plan(self, session_id: str, plan_data: dict, *, selection_binding=None, approval=None) -> dict:
+    @_transition
+    def create_plan(self, session_id: str, plan_data: dict, *, selection_binding=None, approval=None,
+                    expected_current=_UNBOUND) -> dict:
         """创建新 Plan 并持久化
 
-        如果该 session 已有 active plan，旧 plan 自动归档。
+        仅在发起请求时的版本仍匹配时归档。替换待审草稿必须重新授权。
 
         Args:
             session_id: 会话 ID
@@ -222,10 +239,20 @@ class PlanManager:
         # 归档旧 plan。必须在新 plan 通过 quality gate 后执行，避免坏计划删除 active plan。
         old_path = self._plan_path(session_id)
         archive_path = None
+        old = self.load_plan(session_id)
+        if expected_current is not _UNBOUND and expected_current != old:
+            raise StalePlanTarget()
         if old_path.exists():
-            old = self.load_plan(session_id)
-            if old and old.get("status") == "draft" and (old.get("approval") or self.requires_renewal(session_id, old)):
-                raise ValueError("Review or reject the pending draft before replacing it.")
+            if (not old or not old.get("plan_id") or old.get("session_id") != session_id
+                    or old.get("status") not in ("draft", "rejected", "completed")):
+                raise StalePlanTarget()
+            if old["status"] == "draft":
+                if expected_current is _UNBOUND:
+                    # Legacy direct callers may only revise their own unrestricted live draft.
+                    if old.get("approval") or self.requires_renewal(session_id, old):
+                        raise ValueError("Review or reject the pending draft before replacing it.")
+                elif approval != "draft_only":
+                    raise StalePlanTarget()
             archive_path = self._archive_path(session_id)
             old_path.rename(archive_path)
 
@@ -317,6 +344,7 @@ class PlanManager:
             self._save(session_id, plan)
         return report
 
+    @_transition
     def hold_draft(self, session_id):
         """Remember revocation without modifying or deleting the original draft."""
         from ..core.workspace_persistence import atomic_write_json
@@ -338,6 +366,7 @@ class PlanManager:
         except (OSError, ValueError, KeyError, TypeError):
             return True
 
+    @_transition
     def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None,
                      automatic=False, renewed=False) -> Optional[dict]:
         """将 plan 状态设为 confirmed"""
@@ -368,10 +397,13 @@ class PlanManager:
             self._save(session_id, plan)
         return plan
 
-    def reject_plan(self, session_id: str) -> Optional[dict]:
+    @_transition
+    def reject_plan(self, session_id: str, *, expected_id=None) -> Optional[dict]:
         """将 plan 状态设为 rejected"""
         plan = self.load_plan(session_id)
         if plan:
+            if expected_id is not None and (plan.get("plan_id") != expected_id or plan.get("status") != "draft"):
+                raise StalePlanTarget()
             if plan.get("status", "draft") not in ("draft", "confirmed"):
                 raise ValueError(f"Plan cannot be rejected from status '{plan.get('status')}'.")
             plan["status"] = "rejected"

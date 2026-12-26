@@ -140,7 +140,7 @@ def start_action(tab, selection, goal=None):
     """Submit an explicit Ask or Plan turn independently of the message draft."""
     from ..ui.i18n import tr
     from .runtime_state_mixin import run_admission_closed
-    from .turn_constraints import pause_pending, new_user_goal
+    from .turn_constraints import may_draft, new_user_goal, pause_pending, task_intent
     if goal and pause_pending(tab, goal):
         return False
     if run_admission_closed(tab) or getattr(tab, '_main_thread_busy', False):
@@ -148,19 +148,20 @@ def start_action(tab, selection, goal=None):
     if not selection or selection.count > MAX_TARGETS or selection != current_selection():
         tab._show_toast(tr('scene.changed'))
         return False
-    planning = goal is not None
-    if planning:
+    intent = task_intent(goal)
+    planning = may_draft(intent, None)
+    if goal is not None:
         if not goal.strip():
             return False
         existing = tab._get_plan_manager().load_plan(tab._session_id)
-        if existing and existing.get('status') not in ('completed', 'rejected'):
+        if existing and intent not in ("answer", "inspect", "query") and not may_draft(intent, existing):
             tab._show_toast(tr('scene.existing'))
             return False
     if not tab.client.has_api_key(tab._current_provider()):
         tab._on_set_key()
         return False
-    task = (tr('scene.plan_prompt', goal.strip()) if planning
-            else tr('scene.ask_prompt', tr('scene.' + selection.kind + '.question')))
+    task = (tr('scene.plan_prompt', goal.strip()) if planning else
+            goal or tr('scene.ask_prompt', tr('scene.' + selection.kind + '.question')))
     text = tr('scene.target', selection.describe()) + '\n' + task
     options = {'use_agent': False, 'plan_mode': planning, 'use_web': False,
                'quick_selection': selection.binding()}
@@ -172,10 +173,10 @@ def start_action(tab, selection, goal=None):
     # Retry must not become a write-capable Agent turn if the toolbar was on Agent.
     # The model needs the translated instructions and selected paths. Policy
     # needs only the user's own goal, also on retry and plan confirmation.
-    source = goal.strip() if planning else text
+    source = goal.strip() if goal is not None else text
     tab._sessions[tab._session_id]['retry_turn'] = (entry, source)
     tab._sessions[tab._session_id]['quick_turn'] = (entry, options, text, source)
-    if planning and new_user_goal(goal):
+    if planning and new_user_goal(goal, intent=intent):
         tab._sessions[tab._session_id].pop("writes_paused", None)
     tab._start_agent_run(options, user_message=source, inject_scene=False)
     return True

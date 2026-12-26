@@ -39,7 +39,7 @@ from houdini_agent.qt_compat import QtCore, QtWidgets
 from ..ui.i18n import tr
 from ..utils.plan_manager import StalePlanTarget, PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
 from ..utils.plan_runtime import PlanRuntime
-from .turn_constraints import AUTO_PLAN_INTENTS, RENEWAL_INTENTS, pending_paused, restrictions, task_intent
+from .turn_constraints import AUTO_PLAN_INTENTS, RENEWAL_INTENTS, may_draft, pending_paused, restrictions, task_intent
 from ..ui.cursor_plan_widgets import AskQuestionCard, PlanViewer, StreamingPlanCard
 
 
@@ -116,15 +116,23 @@ class PlanMixin:
                 return {"success": False, "error": "Plan creation is not authorized for this request."}
             binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
             options = {'selection_binding': binding} if binding is not None else {}
-            if source and intent not in AUTO_PLAN_INTENTS:
-                options["approval"] = "draft_only" if intent == "draft" else "manual"
+            if isinstance(source, str) and source and intent not in AUTO_PLAN_INTENTS:
+                options["approval"] = "draft_only" if intent in {"draft", "replace_plan"} else "manual"
             manager = self._get_plan_manager()
             session = getattr(self, '_sessions', {}).get(session_id, {})
-            if session.get("plan_blocked") is True:
-                existing = manager.load_plan(session_id)
-                if existing and existing.get("status") not in ("completed", "rejected"):
-                    return {"success": False, "error": "Previous plan retained. Clarify before replacing it."}
+            if getattr(self, '_run_session', None) is not None and isinstance(getattr(run, "session_id", None), str):
+                from .send_orchestrator_mixin import _last_submission
+                request = getattr(run, "plan_request", None)
+                if (not request or run.session_id != session_id or self._run_session.session_id != session_id
+                        or request[0] is None or request[0] is not _last_submission(self._run_session.conversation_history)
+                        or not may_draft(intent, request[1])):
+                    raise StalePlanTarget()
+                options["expected_current"] = request[1]
+            elif isinstance(source, str) and source and not may_draft(intent, manager.load_plan(session_id)):
+                raise StalePlanTarget()
             plan_data = manager.create_plan(session_id, kwargs, **options)
+            if run is not None:
+                run.plan_request = None
             if getattr(run, 'writes_paused', False) is True:
                 manager.hold_draft(session_id)
             elif "*" not in limits:
@@ -147,6 +155,8 @@ class PlanMixin:
                 "status": "queued_for_execution" if automatic else "awaiting_confirmation",
                 "result": "Plan saved. End planning now. YOLO will start execution automatically." if automatic else f"Plan '{plan_data.get('title', '')}' created with {len(plan_data.get('steps', []))} steps. Waiting for user confirmation."
             }
+        except StalePlanTarget:
+            return {"success": False, "error": "Plan request expired or not authorized. Current plan retained."}
         except PlanQualityError as exc:
             return {"success": False, "error_kind": "plan_quality", "error": str(exc),
                     "diagnostics": exc.diagnostics}
@@ -486,19 +496,18 @@ class PlanMixin:
                 card = self._streaming_plan_card
                 card.finalize_with_data(plan_data)
                 card.planConfirmed.connect(self._on_plan_confirmed)
-                card.planRejected.connect(self._on_plan_rejected)
                 self._active_plan_viewer = card
                 self._streaming_plan_card = None  # 不再追踪为流式卡片
             else:
                 # 边缘情况：没有流式卡片时直接创建 PlanViewer
                 viewer = PlanViewer(plan_data, parent=self.chat_container)
                 viewer.planConfirmed.connect(self._on_plan_confirmed)
-                viewer.planRejected.connect(self._on_plan_rejected)
                 self._active_plan_viewer = viewer
                 if index >= 0:
                     self.chat_layout.removeWidget(previous)
                     previous.deleteLater()
                 self.chat_layout.insertWidget(index if index >= 0 else self.chat_layout.count() - 1, viewer)
+            self._active_plan_viewer.planRejected.connect(lambda: self._on_plan_rejected(plan_key))
             self._active_plan_viewer._plan_projection_key = plan_key
             self._projected_plan_key = plan_key
             if index < 0:
@@ -635,10 +644,14 @@ class PlanMixin:
             },
         }, user_message=user_message)
 
-    def _on_plan_rejected(self):
+    def _on_plan_rejected(self, plan_key=None):
         """用户点击 Reject 按钮 → 持久化拒绝并保留 Plan 文件"""
         try:
-            plan = self._get_plan_manager().reject_plan(self._session_id)
+            if plan_key and (plan_key[0] != self._session_id or not plan_key[1]):
+                return
+            plan = self._get_plan_manager().reject_plan(self._session_id, expected_id=plan_key[1] if plan_key else None)
+        except StalePlanTarget:
+            return
         except Exception as exc:
             print(f"[Plan] Reject failed: {exc}")
             QtWidgets.QMessageBox.critical(

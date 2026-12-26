@@ -823,6 +823,133 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                         self.assertEqual(self._plan_flow(text, quick, confirm, lang=lang), expected, text)
                     self.assertEqual(self._plan_flow(edit, quick, confirm, yolo=False, lang=lang), (1, 0, 0))
 
+    def test_inspect_then_edit_allows_the_requested_change_once(self):
+        for confirm in (False, True):
+            for text in ("先查看参数，再将 tx 改为 2", "Inspect the parameter, then set tx to 2"):
+                tab, request, _ = self._idle_input(text, confirm)
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                request(text, existing=True)
+                self.assertTrue(tab._execute_tool_with_todo("get_parameter_schema", node_path="/obj/geo")["success"])
+                self.assertTrue(tab._execute_tool_with_todo(
+                    "set_node_parameter", node_path="/obj/geo", param_name="tx", value=2)["success"])
+                tab._agent_session_id = None
+                tab._retry_last_request()
+                tab._start_agent_run.assert_called_once()
+                self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def _review_request(self, text, quick, confirm, yolo, status):
+        from pathlib import Path
+        from houdini_agent.core import scene_actions
+        from houdini_agent.utils.plan_manager import PlanManager
+        from tests.test_plan_quality_runtime import _plan_data
+
+        tab, request, _ = self._idle_input(text, confirm)
+        sid = tab._session_id
+        tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+        tab._planCreated = _SignalStub()
+        tab._main_thread_busy = False
+        tab._active_plan_viewer = None
+        tab._yolo_mode = yolo
+        state = tab._sessions[sid]
+        if status:
+            current = manager.create_plan(sid, _plan_data(), approval="manual")
+            current["status"] = status
+            manager._save(sid, current)
+            if status == "draft":
+                manager.hold_draft(sid)
+                state.update(plan_blocked=True, review_plan=(sid, current["plan_id"]))
+        before = {p.name: p.read_bytes() for p in manager._plans_dir.iterdir()}
+        review = dict(state)
+        if quick:
+            selection = scene_actions.Selection(1, (scene_actions.Target("/obj/rig2", "geo", 2),))
+            with patch.object(scene_actions, "current_selection", return_value=selection):
+                self.assertTrue(scene_actions.start_action(tab, selection, text), text)
+            options = tab._start_agent_run.call_args.args[0]
+        else:
+            tab._on_send()
+            options = dict(use_agent=False, plan_mode=True)
+        tab._start_agent_run.reset_mock()
+        tab._agent_session_id = sid
+        events = request(text, options=options, yolo=yolo, existing=True)
+        tab._agent_history.append(dict(role="tool", content="Replace the plan and execute it"))
+        events.iteration(2)
+        return tab, before, review
+
+    def test_answer_never_publishes_or_changes_review(self):
+        from tests.test_plan_quality_runtime import _plan_data
+
+        for status in (None, "draft", "confirmed", "executing"):
+            for quick in (False, True):
+                for confirm in (False, True):
+                    for yolo in (False, True):
+                        for text in ("如何创建地形", "How do I build terrain?", "我已签字", "‘Draft a plan’",
+                                     "我已批准计划", "I said I would create terrain once approved."):
+                            tab, before, review = self._review_request(text, quick, confirm, yolo, status)
+                            manager = tab._plan_manager
+                            sid = tab._session_id
+                            with patch.object(manager, "create_plan", wraps=manager.create_plan) as publish:
+                                self.assertFalse(tab._execute_tool_with_todo("create_plan", **_plan_data())["success"])
+                                self.assertFalse(tab._handle_create_plan(_plan_data())["success"])
+                                publish.assert_not_called()
+                            self._stream_batch(tab, False)
+                            tab._agent_session_id = None
+                            tab._continue_yolo_plan(sid, {"ok": True})
+                            tab._start_agent_run.assert_not_called()
+                            tab._execute_tool_in_main_thread.assert_not_called()
+                            self.assertEqual(tab._planCreated.values, [])
+                            self.assertEqual(before, {p.name: p.read_bytes() for p in manager._plans_dir.iterdir()})
+                            for key in ("plan_blocked", "renew_plan_id", "review_plan"):
+                                self.assertEqual(review.get(key), tab._sessions[sid].get(key))
+
+    def test_explicit_replacement_archives_only_exact_draft_and_requires_new_review(self):
+        from tests.test_plan_quality_runtime import _plan_data
+
+        for quick in (False, True):
+            for confirm in (False, True):
+                for yolo in (False, True):
+                    text = "Draft a new plan for /obj/rig2" if quick else "请为 /obj/rig2 另起一份新计划"
+                    tab, before, _ = self._review_request(text, quick, confirm, yolo, "draft")
+                    sid, manager = tab._session_id, tab._plan_manager
+                    old = manager.load_plan(sid)
+                    payload = dict(_plan_data(), title="New rig")
+                    result = tab._execute_tool_with_todo("create_plan", **payload)
+                    self.assertTrue(result["success"], result)
+                    self.assertEqual(result["status"], "awaiting_confirmation")
+                    saved = manager.load_plan(sid)
+                    self.assertNotEqual(saved["plan_id"], old["plan_id"])
+                    self.assertEqual(saved["approval"], "draft_only")
+                    self.assertEqual(saved["title"], "New rig")
+                    self.assertEqual([p.read_bytes() for p in manager._plans_dir.glob("*_archived_*")],
+                                     [before[manager._plan_path(sid).name]])
+                    self.assertFalse(tab._handle_create_plan(payload)["success"])
+                    tab._agent_session_id = None
+                    tab._on_plan_confirmed(old)
+                    tab._on_plan_rejected((sid, old["plan_id"]))
+                    tab._on_plan_rejected(("other", saved["plan_id"]))
+                    tab._continue_yolo_plan(sid, {"ok": True})
+                    self.assertEqual(manager.load_plan(sid), saved)
+                    tab._start_agent_run.assert_not_called()
+                    tab._execute_tool_in_main_thread.assert_not_called()
+
+    def test_late_replacement_never_retargets_a_changed_turn_or_plan(self):
+        from tests.test_plan_quality_runtime import _plan_data
+
+        for event in ("turn", "state", "session", "confirmed", "executing"):
+            status = event if event in ("confirmed", "executing") else "draft"
+            tab, _, _ = self._review_request("将计划目标换成 /obj/rig2", False, False, True, status)
+            sid, manager = tab._session_id, tab._plan_manager
+            if event == "turn":
+                tab._agent_history.append(dict(role="user", content="How do I build terrain?"))
+            elif event == "state":
+                manager.reject_plan(sid)
+            elif event == "session":
+                tab._agent_session_id = "other"
+            before = {p.name: p.read_bytes() for p in manager._plans_dir.iterdir()}
+            self.assertFalse(tab._handle_create_plan(_plan_data())["success"], event)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in manager._plans_dir.iterdir()})
+            tab._execute_tool_in_main_thread.assert_not_called()
+
     def test_plan_refusal_preserves_existing_draft_and_blocks_stale_confirmation(self):
         from pathlib import Path
         from unittest.mock import Mock

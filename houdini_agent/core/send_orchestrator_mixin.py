@@ -13,7 +13,7 @@ from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_re
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.turn_constraints import (
     READ_ONLY_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
-    task_intent, withdraws_task,
+    may_draft, task_intent, withdraws_task,
 )
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
@@ -380,11 +380,18 @@ class SendOrchestratorMixin:
         agent_params['confirm_mode'] = bool(getattr(self, '_confirm_mode', False))
         # A plan handoff or retry cannot override the current user's privacy setting.
         agent_params['auto_visual_review'] = is_auto_visual_review_enabled(getattr(self, '_user_paths', None))
-        if agent_params['plan_mode'] and not agent_params.get('execution_context'):
-            self._plan_phase = 'planning'
         current_user_message = (
             user_message if user_message is not None else self._latest_user_message()
         )
+        if agent_params['plan_mode'] and not agent_params.get('execution_context'):
+            intent = task_intent(current_user_message)
+            if may_draft(intent, None):
+                current_plan = self._get_plan_manager().load_plan(self._session_id)
+                agent_params['initial_plan'] = current_plan
+                if may_draft(intent, current_plan):
+                    self._plan_phase = 'planning'
+                else:
+                    self._show_toast(tr('scene.existing'))
         self._current_user_message = current_user_message
         agent_params['user_message'] = current_user_message
         from ..utils.fx_direction import production_brief
@@ -644,6 +651,14 @@ class SendOrchestratorMixin:
         stopped = intent in READ_ONLY_INTENTS or getattr(run, "writes_paused", False) is True
         paused = pending_paused(self, plan=confirmed_plan_execution) or stopped or run.plan_approval_pending
         plan_limits = restrictions(user_last_msg, intent=intent) if plan_mode or confirmed_plan_execution else frozenset()
+        if plan_mode and not confirmed_plan_execution:
+            current = agent_params.get('initial_plan')
+            if 'initial_plan' not in agent_params and intent == "replace_plan":
+                current = self._get_plan_manager().load_plan(session_id)
+            if may_draft(intent, current):
+                run.plan_request = (_last_submission(history), current)
+            else:
+                plan_limits |= {"create_plan", "*"}
         if paused or plan_limits or needs_card or not immediate:
             run.yolo_mode = yolo = False
         if "create_plan" in plan_limits or (confirmed_plan_execution and "*" in plan_limits):
