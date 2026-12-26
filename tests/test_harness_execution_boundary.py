@@ -378,7 +378,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._current_provider = Mock(return_value="offline")
         tab.client.has_api_key = Mock(return_value=True)
         tab._fire_session_hook = tab._add_user_message = tab._auto_rename_tab = Mock()
-        tab._slash_command_reply = tab._show_toast = Mock()
+        tab._slash_command_reply, tab._show_toast = Mock(), Mock()
         tab._start_agent_run = Mock()
         return tab, request, load
 
@@ -455,7 +455,35 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"][0]
             self.assertEqual(result["success"], expected, result)
 
-    def _plan_flow(self, text, quick, confirm, yolo=True, lang="zh", check_card=False):
+    def _switch_to_empty_and_back(self, tab, card, blocked):
+        from unittest.mock import Mock
+        sid = tab._session_id
+        tab._sessions[sid].update(scroll_area=Mock(), chat_container=Mock(), chat_layout=Mock(),
+                                  conversation_history=tab._conversation_history, todo_list=Mock())
+        tab._auto_save_cache = False
+        tab._session_counter = 1
+        tab.session_tabs, tab.session_stack = Mock(), Mock()
+        tab._create_session_widgets = Mock(return_value=(Mock(), Mock(), Mock()))
+        tab._save_current_session_state = tab._save_edit_state = tab._load_edit_state = Mock()
+        tab._create_todo_list = tab._update_run_buttons = tab._sync_tabs_backup = Mock()
+        tab._update_manifest = tab._update_context_stats = Mock()
+        tab._plan_mode = True
+        tab._new_session()
+        self.assertNotEqual(tab._session_id, sid)
+        self.assertIsNone(tab._plan_manager.load_plan(tab._session_id))
+        self.assertIsNone(tab._active_plan_viewer)
+        self.assertIsNone(tab._projected_plan_key)
+        self.assertEqual(tab._plan_phase, "idle")
+        self.assertEqual(tab._registry_execution_mode(), "plan_planning")
+        self.assertFalse(tab._sessions[tab._session_id].get("plan_blocked"))
+        self.assertNotIn("renew_plan_id", tab._sessions[tab._session_id])
+        tab._on_plan_confirmed(card)
+        tab._start_agent_run.assert_not_called()
+        self.assertTrue(tab._load_session_state(sid))
+        self.assertEqual(tab._plan_phase, "awaiting_confirmation")
+        self.assertEqual(bool(tab._sessions[sid].get("plan_blocked")), blocked)
+
+    def _plan_flow(self, text, quick, confirm, yolo=True, lang="zh", check_card=False, cold=False):
         from pathlib import Path
         from houdini_agent.core import scene_actions as actions
         from houdini_agent.ui import i18n
@@ -506,14 +534,20 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 tab._execute_tool_in_main_thread.assert_not_called()
                 # Reopen the stored draft. A forged model approval or stale
                 # card from another tab must leave the original draft intact.
-                tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+                if cold:
+                    tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+                    tab._sessions = {sid: {}}
                 tab._renderPlanViewer = _SignalStub()
                 tab._restore_plan_projection()
                 self.assertEqual(len(tab._renderPlanViewer.values), 1)
                 card = tab._pending_plan_viewer_queue.get_nowait()
-                tab._session_id = "other"
-                tab._on_plan_confirmed(card)
-                tab._session_id = sid
+                self._switch_to_empty_and_back(tab, card, cold)
+                if cold:
+                    tab._on_plan_confirmed(card)
+                    tab._start_agent_run.assert_not_called()
+                    tab.input_edit.toPlainText.return_value = "Execute this plan"
+                    tab._on_send()
+                    tab._slash_command_reply.assert_called_once()
                 tab._on_plan_confirmed(dict(card, plan_id="stale"))
                 tab._on_plan_confirmed(card, automatic=True)
                 tab._start_agent_run.assert_not_called()
@@ -540,8 +574,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 for confirm in (False, True):
                     for yolo in (False, True):
                         with self.subTest(text=text, quick=quick, confirm=confirm, yolo=yolo):
-                            self.assertEqual(self._plan_flow(text, quick, confirm, yolo,
-                                lang="en" if text.isascii() else "zh", check_card=True), (1, 1, 1))
+                            for cold in (False, True):
+                                self.assertEqual(self._plan_flow(text, quick, confirm, yolo,
+                                    lang="en" if text.isascii() else "zh", check_card=True, cold=cold), (1, 1, 1))
 
     def test_real_plan_lifecycle_obeys_user_goal_in_both_entry_points(self):
         refusals = (
@@ -646,6 +681,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             tab._sessions = {sid: {}}
             tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
             tab._conversation_history = [{"role": "user", "content": "Move another node"}]
+            tab._renderPlanViewer = _SignalStub()
+            tab._restore_plan_projection()
+            self.assertTrue(tab._sessions[sid]["plan_blocked"])
+            self._switch_to_empty_and_back(tab, saved, True)
             tab._on_plan_confirmed(saved)
             tab._start_agent_run.assert_not_called()
             with self.assertRaises(ValueError):
@@ -661,6 +700,41 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             tab._on_plan_confirmed(saved)
             tab._start_agent_run.assert_called_once()
             self.assertEqual(manager.load_plan(sid)["status"], "confirmed")
+
+    def test_failed_hold_and_unproven_drafts_need_fresh_version_specific_consent(self):
+        from pathlib import Path
+        from houdini_agent.core.turn_constraints import pause_pending
+        from houdini_agent.utils.plan_manager import PlanManager, StalePlanTarget
+        from tests.test_plan_quality_runtime import _plan_data
+
+        for approval in (None, "manual", "draft_only"):
+            tab, _, _ = self._idle_input("Execute the plan", False)
+            sid = tab._session_id
+            tab._renderPlanViewer = _SignalStub()
+            tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+            card = manager.create_plan(sid, _plan_data(), approval=approval)
+            with patch("houdini_agent.core.workspace_persistence.atomic_write_json", side_effect=OSError):
+                pause_pending(tab, "不要制订计划")
+            tab._show_toast.assert_called_once()
+            for tab._plan_manager in (manager, PlanManager(Path(tab._cache_dir))):
+                tab._sessions = {sid: {}}
+                tab._restore_plan_projection()
+                self.assertTrue(tab._sessions[sid]["plan_blocked"])
+                tab._on_plan_confirmed(card)
+                for auto in (False, True):
+                    with self.assertRaises(StalePlanTarget):
+                        tab._plan_manager.confirm_plan(sid, expected_id=card["plan_id"], automatic=auto)
+                self.assertEqual(manager.load_plan(sid), card)
+            tab._on_send()
+            self.assertEqual(tab._sessions[sid]["renew_plan_id"], card["plan_id"])
+            manager.reject_plan(sid)
+            replacement = manager.create_plan(sid, _plan_data(), approval="draft_only")
+            tab._restore_plan_projection()
+            self.assertNotIn("renew_plan_id", tab._sessions[sid])
+            tab._on_plan_confirmed(card)
+            tab._on_plan_confirmed(replacement)
+            tab._start_agent_run.assert_not_called()
+            tab._execute_tool_in_main_thread.assert_not_called()
 
     def test_quick_plan_uses_bound_goal_and_preserves_readonly_drafts(self):
         from unittest.mock import Mock

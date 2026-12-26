@@ -17,12 +17,12 @@ class ToolExecutionMixin:
     def _registry_execution_mode(self) -> str:
         params = getattr(self, '_last_agent_params', {})
         execution_context = params.get('execution_context') or {}
-        if execution_context.get('type') == 'confirmed_plan':
+        if getattr(self, '_agent_session_id', None) and execution_context.get('type') == 'confirmed_plan':
             return "plan_executing"
         if getattr(self, '_agent_session_id', None) and isinstance(params, dict) and 'plan_mode' in params:
             return 'plan_planning' if params['plan_mode'] else ('agent' if params['use_agent'] else 'ask')
         if self._plan_mode:
-            return "plan_planning" if self._plan_phase == "planning" else "plan_executing"
+            return "plan_executing" if self._plan_phase == "executing" else "plan_planning"
         return "agent" if self._agent_mode else "ask"
 
     def _authorize_registry_dispatch(self, tool_name: str, runtime: str = None) -> dict:

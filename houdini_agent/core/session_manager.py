@@ -113,7 +113,6 @@ class SessionManagerMixin:
         # 每个会话独立的 TodoList
         todo = self._create_todo_list(chat_container)
         self.todo_list = todo
-        self._restore_plan_projection()
         
         # 存入 sessions 字典
         self._sessions[session_id] = {
@@ -128,6 +127,7 @@ class SessionManagerMixin:
             'current_response': self._current_response,
             'token_stats': self._token_stats,
         }
+        self._restore_plan_projection()
         self._sync_tabs_backup()
     
     def _create_todo_list(self, parent=None) -> TodoList:
@@ -242,6 +242,7 @@ class SessionManagerMixin:
         self.chat_container = chat_container
         self.chat_layout = chat_layout
         self.todo_list = todo
+        self._restore_plan_projection()
         
         # 切换 UI
         self.session_tabs.blockSignals(True)

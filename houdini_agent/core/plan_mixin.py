@@ -59,7 +59,8 @@ class PlanMixin:
             and self._streaming_plan_session != self._session_id):
             self._streaming_plan_card.deleteLater()
             self._streaming_plan_card = None
-        plan = self._get_plan_manager().load_plan(self._session_id)
+        manager = self._get_plan_manager()
+        plan = manager.load_plan(self._session_id)
         status = plan.get('status', 'draft') if plan else ''
         plan_key = (
             (self._session_id, plan.get('plan_id'))
@@ -73,6 +74,13 @@ class PlanMixin:
             'blocked': 'blocked',
         }
         self._plan_phase = phase_by_status.get(status, 'idle')
+        state = getattr(self, '_sessions', {}).get(self._session_id, {})
+        if status != 'draft' or state.get('renew_plan_id') != plan.get('plan_id'):
+            state.pop('renew_plan_id', None)
+        if status == 'draft' and not state.get('renew_plan_id') and manager.requires_renewal(self._session_id, plan):
+            state['plan_blocked'] = True
+        else:
+            state.pop('plan_blocked', None)
         already_projected = (
             plan_key is not None
             and getattr(self, '_projected_plan_key', None) == plan_key
@@ -537,7 +545,11 @@ class PlanMixin:
             expected, run.yolo_plan_id = run.yolo_plan_id, ""
             if not expected or plan_data.get('plan_id') != expected or run.writes_paused:
                 return
-        if run_admission_closed(self) or pending_paused(self, plan=True):
+        if run_admission_closed(self):
+            return
+        if pending_paused(self, plan=True):
+            if not automatic:
+                self._show_toast("计划已暂停。请先明确请求执行当前计划，再核对并确认。")
             return
         # Validate before the manager changes the persisted draft status. Tool
         # output, a generated title and a later user turn cannot approve it.
@@ -581,6 +593,7 @@ class PlanMixin:
             return
         if not automatic:
             self._manual_plan_handoff = plan_data
+            getattr(self, '_sessions', {}).get(self._session_id, {}).pop('renew_plan_id', None)
         self._plan_phase = 'executing'
         # Plan 已确认后使用 Agent 执行；同步顶部模式控件及其内部状态。
         if hasattr(self, 'mode_combo'):

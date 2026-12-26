@@ -136,6 +136,9 @@ class PlanManager:
         self._plans_dir = cache_dir / "plans"
         self._plans_dir.mkdir(parents=True, exist_ok=True)
         self._runtime = PlanRuntime()
+        # A file alone cannot prove that a later revocation was saved. Only
+        # this manager's live draft may proceed without a fresh user request.
+        self._live_drafts = {}
 
     # ------------------------------------------------------------------
     # 路径工具
@@ -221,7 +224,7 @@ class PlanManager:
         archive_path = None
         if old_path.exists():
             old = self.load_plan(session_id)
-            if old and old.get("status") == "draft" and (old.get("approval") or self._held(session_id, old)):
+            if old and old.get("status") == "draft" and (old.get("approval") or self.requires_renewal(session_id, old)):
                 raise ValueError("Review or reject the pending draft before replacing it.")
             archive_path = self._archive_path(session_id)
             old_path.rename(archive_path)
@@ -234,6 +237,7 @@ class PlanManager:
                     old_path.unlink()
                 archive_path.rename(old_path)
             raise
+        self._live_drafts[session_id] = plan["plan_id"]
         return plan
 
     def load_plan(self, session_id: str) -> Optional[dict]:
@@ -316,23 +320,33 @@ class PlanManager:
     def hold_draft(self, session_id):
         """Remember revocation without modifying or deleting the original draft."""
         from ..core.workspace_persistence import atomic_write_json
+        self._live_drafts.pop(session_id, None)
         plan = self.load_plan(session_id)
         if plan and plan.get("status") == "draft":
-            atomic_write_json(self._plan_path(session_id).with_suffix(".hold"), {"plan_id": plan["plan_id"]})
+            atomic_write_json(self._plan_path(session_id).with_suffix(".hold"), {"plan_id": plan.get("plan_id")})
 
-    def _held(self, session_id, plan):
+    def requires_renewal(self, session_id, plan):
+        if (not plan.get("plan_id") or plan.get("session_id") != session_id
+                or self._live_drafts.get(session_id) != plan["plan_id"]
+                or plan.get("approval") not in (None, "manual")):
+            return True
         hold = self._plan_path(session_id).with_suffix(".hold")
-        return hold.exists() and json.loads(hold.read_text(encoding="utf-8"))["plan_id"] == plan["plan_id"]
+        try:
+            return json.loads(hold.read_text(encoding="utf-8"))["plan_id"] == plan["plan_id"]
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
 
     def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None,
                      automatic=False, renewed=False) -> Optional[dict]:
         """将 plan 状态设为 confirmed"""
         plan = self.load_plan(session_id)
         if plan:
-            revoked = self._held(session_id, plan)
+            revoked = self.requires_renewal(session_id, plan)
             if plan.get("approval") or revoked:
                 if (automatic or not expected_id or plan.get("session_id") != session_id
-                        or ((revoked or plan.get("approval") != "manual") and not renewed)):
+                        or (revoked and not renewed)):
                     raise StalePlanTarget()
                 plan["approval"] = "manual"
             if expected_id is not None and plan.get('plan_id') != expected_id:

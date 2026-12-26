@@ -177,6 +177,10 @@ def pause_pending(tab, text):
         session.pop("plan_blocked", None)
         existing = manager.load_plan(tab._session_id) if manager is not None else None
         if existing and existing.get("status") == "draft":
+            if not existing.get("plan_id") or existing.get("session_id") != tab._session_id:
+                session["plan_blocked"] = True
+                tab._show_toast("无法核对草稿身份，请先检查当前会话的计划。")
+                return True
             # A new request can reopen approval for this exact draft. It is
             # not itself a click on the confirmation card.
             session["renew_plan_id"] = existing["plan_id"]

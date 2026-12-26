@@ -461,6 +461,13 @@ class CacheMixin:
             QtWidgets.QMessageBox.warning(self, "错误", f"存档失败: {str(e)}")
             return False
     
+    def _render_loaded_session(self):
+        self._render_conversation_history()
+        if hasattr(self, '_restore_plan_projection'):
+            self._restore_plan_projection()
+        self._update_token_stats_display()
+        self._update_context_stats()
+
     def _load_cache(self, cache_file: Path, silent: bool = False) -> bool:
         """从缓存文件加载对话历史（在新标签页中打开）
         
@@ -525,6 +532,7 @@ class CacheMixin:
                     # 旧 session_id 已经变了，需要重新映射
                     old_id = list(self._sessions.keys())[0]
                     sdata = self._sessions.pop(old_id)
+                    sdata.pop('renew_plan_id', None)
                     sdata['conversation_history'] = self._conversation_history
                     sdata['created_at'] = created_at
                     sdata['fx_brief'] = record.fx_brief
@@ -536,9 +544,7 @@ class CacheMixin:
                         if self.session_tabs.tabData(i) == old_id:
                             self.session_tabs.setTabData(i, self._session_id)
                             break
-                self._render_conversation_history()
-                self._update_token_stats_display()
-                self._update_context_stats()
+                self._render_loaded_session()
                 # 自动重命名标签
                 if history:
                     for msg in history:
@@ -608,9 +614,7 @@ class CacheMixin:
             self.session_tabs.blockSignals(False)
             self.session_stack.setCurrentWidget(scroll_area)
             
-            self._render_conversation_history()
-            self._update_token_stats_display()
-            self._update_context_stats()
+            self._render_loaded_session()
             
             if not silent:
                 QtWidgets.QMessageBox.information(self, "加载完成", f"缓存已加载: {cache_file.name}")
