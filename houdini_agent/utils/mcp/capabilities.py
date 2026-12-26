@@ -8,6 +8,44 @@ import importlib.util
 from typing import Dict, Iterable, List, Optional, Set
 
 
+def build_tool_dispatch() -> Dict[str, str]:
+    """Build a fresh internal dispatch table for the client or offline manifest."""
+    # Explicit allowlist. Helpers and obsolete _tool_* methods are not dispatchable.
+    return {
+        name: "_tool_" + name for name in (
+            "create_wrangle_node", "get_network_structure",
+            "build_fx_study", "preview_fx_versions", "revise_fx_layer", "preview_fx_motion",
+            "fx_versions", "build_fx_branch", "inspect_fx_controls",
+            "get_node_parameters", "get_parameter_schema", "find_parameter_references",
+            "list_multiparm_instances", "upsert_spare_parameter", "insert_multiparm_instance",
+            "remove_multiparm_instance", "create_object_merges_batch", "get_node_card",
+            "inspect_node", "set_node_parameter", "set_parameter_expression",
+            "set_parameter_reference",
+            "create_node", "create_nodes_batch", "connect_nodes", "disconnect_nodes",
+            "get_node_connections", "suggest_connection", "preview_node_operation",
+            "create_named_null", "validate_node_network", "preview_layout_nodes",
+            "inspect_frame_range_risk", "cook_sample_frames", "cook_node", "delete_node",
+            "rename_node",
+            "search_node_types", "semantic_search_nodes", "list_children", "find_nodes",
+            "get_geometry_summary", "get_geometry_points", "get_geometry_primitives",
+            "get_usd_prim_info", "get_usd_layer_stack", "get_top_network_status",
+            "analyze_top_dependencies", "list_top_work_items", "get_top_errors",
+            "build_pdg_expression",
+            "temporary_auto_validate_geometry", "set_update_mode", "get_scene_snapshot",
+            "read_selection", "set_display_flag", "set_node_flags", "copy_node",
+            "batch_set_parameters", "find_nodes_by_param", "save_hip", "undo_redo",
+            "inspect_python", "execute_python", "execute_shell", "check_errors", "verify_network",
+            "search_local_doc", "get_houdini_node_doc", "get_node_inputs", "run_skill",
+            "list_skills",
+            "layout_nodes", "get_node_positions", "create_network_box", "add_nodes_to_box",
+            "set_network_box_comment", "list_network_boxes",
+            "perf_start_profile", "perf_stop_and_report", "search_memory", "remember_memory",
+            "set_viewport_camera", "set_node_position", "visual_trial", "capture_viewport",
+            "visual_review", "capture_network",
+        )
+    }
+
+
 def build_external_tool_manifest(
     registry,
     dispatch: Dict[str, str],

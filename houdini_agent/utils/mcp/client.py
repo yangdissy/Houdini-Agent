@@ -19,6 +19,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Optional, Dict, List, Tuple
 from pathlib import Path
+from houdini_agent.utils.mcp.capabilities import build_tool_dispatch
 from houdini_agent.utils.undo_guard import (
     capture_parameter, check_references, creation_state, deletion_guard, internal_wires,
     plain_values, record_created,
@@ -7772,103 +7773,7 @@ class HoudiniMCP:
     # 工具分派表 & 用法提示 & 安全检查
     # ========================================
 
-    # 工具名称 -> 处理方法名的映射表
-    _TOOL_DISPATCH: Dict[str, str] = {
-        "create_wrangle_node": "_tool_create_wrangle_node",
-        "get_network_structure": "_tool_get_network_structure",
-        "build_fx_study": "_tool_build_fx_study",
-        "preview_fx_versions": "_tool_preview_fx_versions",
-        "revise_fx_layer": "_tool_revise_fx_layer",
-        "preview_fx_motion": "_tool_preview_fx_motion",
-        "fx_versions": "_tool_fx_versions",
-        "build_fx_branch": "_tool_build_fx_branch",
-        "inspect_fx_controls": "_tool_inspect_fx_controls",
-        "get_node_parameters": "_tool_get_node_parameters",
-        "get_parameter_schema": "_tool_get_parameter_schema",
-        "find_parameter_references": "_tool_find_parameter_references",
-        "list_multiparm_instances": "_tool_list_multiparm_instances",
-        "upsert_spare_parameter": "_tool_upsert_spare_parameter",
-        "insert_multiparm_instance": "_tool_insert_multiparm_instance",
-        "remove_multiparm_instance": "_tool_remove_multiparm_instance",
-        "create_object_merges_batch": "_tool_create_object_merges_batch",
-        "get_node_card": "_tool_get_node_card",
-        "inspect_node": "_tool_inspect_node",
-        "set_node_parameter": "_tool_set_node_parameter",
-        "set_parameter_expression": "_tool_set_parameter_expression",
-        "set_parameter_reference": "_tool_set_parameter_reference",
-        "create_node": "_tool_create_node",
-        "create_nodes_batch": "_tool_create_nodes_batch",
-        "connect_nodes": "_tool_connect_nodes",
-        "disconnect_nodes": "_tool_disconnect_nodes",
-        "get_node_connections": "_tool_get_node_connections",
-        "suggest_connection": "_tool_suggest_connection",
-        "preview_node_operation": "_tool_preview_node_operation",
-        "create_named_null": "_tool_create_named_null",
-        "validate_node_network": "_tool_validate_node_network",
-        "preview_layout_nodes": "_tool_preview_layout_nodes",
-        "inspect_frame_range_risk": "_tool_inspect_frame_range_risk",
-        "cook_sample_frames": "_tool_cook_sample_frames",
-        "cook_node": "_tool_cook_node",
-        "delete_node": "_tool_delete_node",
-        "rename_node": "_tool_rename_node",
-        "search_node_types": "_tool_search_node_types",
-        "semantic_search_nodes": "_tool_semantic_search_nodes",
-        "list_children": "_tool_list_children",
-        "find_nodes": "_tool_find_nodes",
-        "get_geometry_summary": "_tool_get_geometry_summary",
-        "get_geometry_points": "_tool_get_geometry_points",
-        "get_geometry_primitives": "_tool_get_geometry_primitives",
-        "get_usd_prim_info": "_tool_get_usd_prim_info",
-        "get_usd_layer_stack": "_tool_get_usd_layer_stack",
-        "get_top_network_status": "_tool_get_top_network_status",
-        "analyze_top_dependencies": "_tool_analyze_top_dependencies",
-        "list_top_work_items": "_tool_list_top_work_items",
-        "get_top_errors": "_tool_get_top_errors",
-        "build_pdg_expression": "_tool_build_pdg_expression",
-        "temporary_auto_validate_geometry": "_tool_temporary_auto_validate_geometry",
-        "set_update_mode": "_tool_set_update_mode",
-        "get_scene_snapshot": "_tool_get_scene_snapshot",
-        # "get_geometry_info" 已移除，由 skill 替代
-        "read_selection": "_tool_read_selection",
-        "set_display_flag": "_tool_set_display_flag",
-        "set_node_flags": "_tool_set_node_flags",
-        "copy_node": "_tool_copy_node",
-        "batch_set_parameters": "_tool_batch_set_parameters",
-        "find_nodes_by_param": "_tool_find_nodes_by_param",
-        "save_hip": "_tool_save_hip",
-        "undo_redo": "_tool_undo_redo",
-        "inspect_python": "_tool_inspect_python",
-        "execute_python": "_tool_execute_python",
-        "execute_shell": "_tool_execute_shell",
-        "check_errors": "_tool_check_errors",
-        "verify_network": "_tool_verify_network",
-        "search_local_doc": "_tool_search_local_doc",
-        "get_houdini_node_doc": "_tool_get_houdini_node_doc",
-        "get_node_inputs": "_tool_get_node_inputs",
-        "run_skill": "_tool_run_skill",
-        "list_skills": "_tool_list_skills",
-        # 节点布局
-        "layout_nodes": "_tool_layout_nodes",
-        "get_node_positions": "_tool_get_node_positions",
-        # NetworkBox
-        "create_network_box": "_tool_create_network_box",
-        "add_nodes_to_box": "_tool_add_nodes_to_box",
-        "set_network_box_comment": "_tool_set_network_box_comment",
-        "list_network_boxes": "_tool_list_network_boxes",
-        # PerfMon 性能分析
-        "perf_start_profile": "_tool_perf_start_profile",
-        "perf_stop_and_report": "_tool_perf_stop_and_report",
-        # 长期记忆主动搜索
-        "search_memory": "_tool_search_memory",
-        "remember_memory": "_tool_remember_memory",
-        # 视口与网络编辑器交互
-        "set_viewport_camera": "_tool_set_viewport_camera",
-        "set_node_position": "_tool_set_node_position",
-        "visual_trial": "_tool_visual_trial",
-        "capture_viewport": "_tool_capture_viewport",
-        "visual_review": "_tool_visual_review",
-        "capture_network": "_tool_capture_network",
-    }
+    _TOOL_DISPATCH: Dict[str, str] = build_tool_dispatch()
 
     @contextlib.contextmanager
     def _undo_group(self, tool_name: str, args=None):

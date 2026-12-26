@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from houdini_agent.utils.mcp.capabilities import (
     build_external_tool_manifest,
+    build_tool_dispatch,
     render_external_manifest_json,
 )
 from houdini_agent.utils.mcp.settings import MCPSettings
@@ -33,34 +34,16 @@ def _literal_assignment(path: Path, target_name: str):
     raise RuntimeError(f"Literal assignment not found: {target_name}")
 
 
-def _literal_class_attribute(path: Path, class_name: str, attribute_name: str):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            for item in node.body:
-                targets = item.targets if isinstance(item, ast.Assign) else (
-                    [item.target] if isinstance(item, ast.AnnAssign) else []
-                )
-                if any(isinstance(target, ast.Name) and target.id == attribute_name for target in targets):
-                    return ast.literal_eval(item.value)
-    raise RuntimeError(f"Literal class attribute not found: {class_name}.{attribute_name}")
-
-
 def generate() -> str:
     houdini_tools = _literal_assignment(
         REPO_ROOT / "houdini_agent" / "utils" / "ai_client.py", "HOUDINI_TOOLS"
-    )
-    dispatch = _literal_class_attribute(
-        REPO_ROOT / "houdini_agent" / "utils" / "mcp" / "client.py",
-        "HoudiniMCP",
-        "_TOOL_DISPATCH",
     )
     registry = ToolRegistry()
     registry.register_core_tools(houdini_tools)
     settings = MCPSettings()
     manifest = build_external_tool_manifest(
         registry,
-        dispatch=dispatch,
+        dispatch=build_tool_dispatch(),
         allowed_tools=settings.allowed_tools,
         denied_tools=settings.denied_tools,
     )
