@@ -175,3 +175,15 @@ python -m pytest -q -p no:cacheprovider -m "not houdini_integration" tests
 ```
 
 本轮涉及的 10 个产品 Python 文件有效行数为 14,030 → 14,039 → 14,078（2762470 → d98efcf → 7ac1475）。规则不覆盖全部自然语言，已经进入 HOM 的操作可能完成，撤回不自动回滚。本轮仅做离线模拟，未运行 Houdini、GUI、真实模型或生产镜头。
+
+### 统一验收候选的存储增量
+
+42790b9 从 0fb04e8 无冲突合入 fa05ac1，保留场景切换时清理路由锚点的改动。存储涉及的 5 个产品 Python 文件有效行数从 2,878 变为 2,925。
+
+清单发布遇到特定 Windows 占用错误时只用原暂存文件再试一次，写锁忙时不阻塞界面。发布失败时拒绝关窗，请求停止当前任务，保留内存中的尾条和原有磁盘版本。模拟测试覆盖手动重试保存尾条、重复关闭不重复请求停止、取消或关闭提示框留窗、主动放弃后退出不再保存。模拟使用临时目录和合成会话。
+
+两种计量分别执行上节全量命令，各通过 2,042 项，排除 21 项宿主测试。下列重点测试各通过 119 项。独立宿主报告的 d98efcf 验证仅覆盖该提交，合并候选仍待真实宿主及冻结验收。
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_session_manifest.py tests/test_workspace_persistence.py tests/test_chat_panel_lifecycle.py tests/test_houdini_main_thread_executor.py tests/test_harness_execution_boundary.py tests/test_scene_actions.py
+```

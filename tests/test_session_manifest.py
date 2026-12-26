@@ -45,6 +45,36 @@ class _Noop:
 
 
 class SessionManifestTest(unittest.TestCase):
+    def test_unsaved_warning_requires_explicit_discard_and_never_replays_save(self):
+        for choice in (None, "cancel", "discard"):
+            with self.subTest(choice=choice), mock.patch(
+                    "houdini_agent.core.main_window.QtWidgets.QMessageBox") as dialog:
+                window = mock.Mock(_already_saved=False)
+                window._save_workspace.return_value = False
+                window._save_workspace_once.side_effect = lambda: MainWindow._save_workspace_once(window)
+                window._warn_unsaved.side_effect = lambda: MainWindow._warn_unsaved(window)
+                box = dialog.return_value
+                box.clickedButton.return_value = {
+                    None: None, "cancel": mock.sentinel.cancel, "discard": box.button.return_value,
+                }[choice]
+                event = mock.Mock()
+                MainWindow.closeEvent(window, event)
+                MainWindow.closeEvent(window, event)
+                self.assertEqual(event.ignore.call_count, 2)
+                box.open.assert_called_once()
+                box.setDefaultButton.assert_called_once_with(dialog.Cancel)
+                window.ai_tab.client.request_stop.assert_called_once()
+                box.finished.connect.call_args.args[0](0)
+                self.assertIsNone(window._save_warning)
+                if choice == "discard":
+                    window.close.assert_called_once()
+                    self.assertTrue(window._already_saved)
+                    MainWindow._atexit_save(window)
+                else:
+                    window.close.assert_not_called()
+                    self.assertFalse(window._already_saved)
+                window._save_workspace.assert_called_once()
+
     def test_failed_close_keeps_live_tab_and_only_manual_close_saves_tail_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
