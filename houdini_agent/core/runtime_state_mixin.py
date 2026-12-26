@@ -420,6 +420,9 @@ class RuntimeStateMixin:
             return
         if '_pending_acceptance' in result:
             self._finish_task_acceptance(result)
+        if result.get('fx_delivery'):
+            self._on_append_content('\n\n' + result['fx_delivery'])
+            result['acceptance_note'] = (result.get('acceptance_note', '') + '\n\n' + result['fx_delivery']).strip()
         self._fire_session_hook('on_session_end', self._agent_session_id or self._session_id)
 
         response = self._agent_response or self._current_response

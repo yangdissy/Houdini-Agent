@@ -65,7 +65,10 @@ def guidance(text):
     lines = ["FX production guidance. The user's scope and restrictions take precedence. "
              "Explain the chosen route and one alternative briefly. Check the actual output and scale first."]
     lines.append("Compare the original and revised SOP with preview_fx_motion on matching frames. "
-                 "Use front and side or perspective to verify depth. Projections cannot verify final shading.")
+                 "For dynamic references use playblast=true with 8-12 consecutive active frames on an isolated cache. "
+                 "For A/B pass both SOP paths, baseline first, with one view. Inspect turn_deg_p50, straightness_p50 "
+                 "and residual_accel_p50 jointly. Preserve strong aspects on separate branches. "
+                 "Do not script viewport settings. Use front and side or perspective to verify depth. Projections cannot verify final shading.")
     lines.append("Use fx_versions approve only on explicit approval. Check status on later turns. "
                  "Fork downstream for local edits. If the result regresses restore the approved display "
                  "when authorized. Never release protection to get around a blocked edit.")
@@ -96,3 +99,62 @@ def guidance(text):
                  "Compare again in the same view. Defer controls, ROPs, glow and custom skill development until the core works. "
                  "Do not infer approval from a successful cook. Respect analysis-only requests.")
     return "\n".join(lines)
+
+
+# Only fixed production vocabulary may survive a turn. Never carry instructions or grants.
+_FOCUS = {"turbulence": r"扰动|湍流|turbulence", "filaments": r"拉丝|丝束|filament|trail",
+          "motion": r"动态|运动|gif|视频|motion", "depth": r"三维|立体|3d|depth",
+          "DOP": r"dop", "cache": r"缓存|cache", "shield": r"护盾|shield"}
+_TAGS = set(_FOCUS) | {"particles", "pyro", "flip", "pop", "rbd", "vellum", "simulation",
+                       "procedural only", "preserve cache", "avoid pop", "avoid flip", "avoid pyro"}
+
+
+def production_brief(previous, text):
+    text = str(text or "")[:6000]
+    previous = previous if isinstance(previous, dict) else {}
+    old = previous.get("tags")
+    tags = {t for t in old if isinstance(t, str) and t in _TAGS} if isinstance(old, list) else set()
+    follow = bool(tags and re.search(
+        r"继续|接着|再|这版|上版|之前|调整|改|不够|加强|减弱|保留|参考|扰动|拉丝|动态|"
+        r"continue|more|less|adjust|again|keep|tweak|refine", text, re.I))
+    route = direction(text)
+    if (re.search(r"新任务|换个|重新开始|另做|不做护盾|新镜头|new (task|shot)|start over", text, re.I)
+            or (route and not route["particles"] and "particles" in tags)
+            or (route and route["shield"] and "shield" not in tags)
+            or (not route and re.search(r"安装|插件|脚本|文档|报错|hda|python|bug", text, re.I))):
+        follow = False
+    if not follow:
+        tags.clear()
+    if not route and not tags:
+        return {}, text
+    if _NO_SOLVE.search(text) or re.search(r"(?:不用|不要|别用)\s*DOP", text, re.I):
+        tags.difference_update({"pop", "flip", "pyro", "simulation", "DOP"})
+        tags.add("procedural only")
+    elif _SOLVE.search(text) or _requested(text, "dop"):
+        tags.discard("procedural only")
+        tags.add("simulation")
+    if route:
+        if route["particles"]:
+            tags.add("particles")
+        if route["preserve"]:
+            tags.add("preserve cache")
+        for solver in route["excluded"]:
+            tags.discard(solver)
+            tags.add("avoid "+solver)
+        if not route["particles"] or route["solver"]:
+            if not follow or any(_requested(text, m) for m in ("pop","flip","pyro")) or _LIQUID.search(text):
+                tags.difference_update({"pop","flip","pyro","rbd","vellum"})
+                method = route["method"]
+                if method != "sop" and "procedural only" not in tags:
+                    tags.discard("avoid "+method)
+                    tags.add(method)
+    tags.update(k for k,v in _FOCUS.items() if re.search(v, text, re.I))
+    if "procedural only" in tags:
+        tags.discard("DOP")
+    state = {"tags": sorted(tags)}
+    if follow and isinstance(previous.get("reference"), dict) and not re.search(r"不用参考|取消参考|忽略参考|ignore reference", text, re.I):
+        from ..core.fx_compare import FIX
+        import math
+        state["reference"] = {k:v for k,v in previous["reference"].items()
+                              if k in FIX and type(v) in (float, int) and 0 <= v <= 100 and math.isfinite(v)}
+    return state, (text + "\nFX context " + ", ".join(sorted(tags)) if follow else text)

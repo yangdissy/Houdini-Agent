@@ -681,6 +681,18 @@ def fx_production(test_root):
                  views=["front", "side", "perspective"])
     assert motion["success"] and motion["_viewport_image"], str(motion)[:600]
     assert motion["data"]["samples"][-1]["extent"] == [3., 3., 3.]
+    for f in range(4, 13):
+        point.setPosition((f, f, f))
+        geo.saveToFile(pattern.replace("$F", str(f)))
+    blast = run("preview_fx_motion", node_paths=[file_sop.path()], frame_range=[1,12],
+                views=["front"], playblast=True)
+    assert blast["success"] and blast["data"]["consecutive"] and len(blast["data"]["frames"]) == 12
+    assert blast["data"]["samples"][0]["kind"] == "open_curves"
+    from houdini_agent.utils.fx_reference import sample
+    gif = bytes.fromhex("47494638396101000100800000000000ffffff" + "".join(
+        "21f904000a0000002c0000000001000100000202"+n+"0100" for n in ("44","4c"))+"3b")
+    duration, samples = sample(gif, "")
+    assert duration == .2 and [im.pixelColor(0,0).red() for im in samples] == [0]*6+[255]*6
     assert before == (hou.frame(), hou.updateModeSetting())
     try:
         hou.setUpdateMode(hou.updateMode.Manual)
@@ -724,6 +736,13 @@ def fx_production(test_root):
     hou.Geometry().saveToFile(pattern.replace("$F", "1"))
     assert not version("restore")["success"]
     assert version("release")["success"]
+    working = Path(saved).read_bytes()
+    marker = hou.node("/obj").createNode("geo", "CHECKPOINT_ONLY").path()
+    version_result = run("save_hip", checkpoint=True)
+    assert version_result["success"], version_result
+    assert Path(hou.hipFile.path()) == Path(saved) and Path(saved).read_bytes() == working
+    hou.hipFile.load(version_result["data"]["path"], suppress_save_prompt=True, ignore_load_warnings=True)
+    assert hou.node(marker) is not None
     return {"frames": motion["data"]["frames"], "branch": built["data"], "reference": review}
 
 

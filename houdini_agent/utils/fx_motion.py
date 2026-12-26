@@ -3,19 +3,23 @@ import json
 import math
 
 from .fx_preview import SIZE, _tile, _sheet, _play
-from .fx_review import cache_geometry
+from .fx_review import cache_geometry, _tracks, motion_stats, _trails
 
 
 def choose_frames(hou, args):
+    blast = args.get("playblast") is True
     frames = args.get("frames")
     if frames is None:
         start, end = args.get("frame_range") or hou.playbar.playbackRange()
         frames = sorted({math.ceil(start), round((start+end)/2), math.floor(end)})
+        if blast:
+            a, b = math.ceil(start), math.floor(end)
+            frames = sorted({round(a+(b-a)*i/11) for i in range(12)})
         if start >= end or min(frames) < start or max(frames) > end:
             raise ValueError("Specify an active range with at least two integer frames")
-    if not (2 <= len(frames) <= 3 and all(type(f) is int for f in frames)
+    if not (2 <= len(frames) <= (12 if blast else 3) and all(type(f) is int and abs(f) <= 101000 for f in frames)
             and list(frames) == sorted(set(frames))):
-        raise ValueError("Expected two or three increasing integer frames")
+        raise ValueError("Expected 2–12 increasing frames" if blast else "Expected two or three increasing integer frames")
     return list(frames)
 
 
@@ -55,10 +59,55 @@ def _project(xyz, view, center, span):
     return x, y
 
 
+def _curves(geo):
+    """Sample actual open polylines, never infer connectivity from point order."""
+    import numpy as np
+    n = geo.intrinsicValue("primitivecount")
+    attrs = {k: geo.findPointAttrib(k) for k in ("Cd", "Alpha", "width")}
+    curves = []
+    for i in np.linspace(0, n-1, min(n, 240), dtype=int):
+        prim = geo.prim(int(i))
+        if prim.type().name() != "Polygon" or prim.isClosed() or not 2 <= prim.numVertices() <= 256:
+            continue
+        points = prim.points()
+        xyz = np.asarray([tuple(pt.position()) for pt in points])
+        mid = points[len(points)//2]
+        def value(key, size, default):
+            attr = attrs[key]
+            return mid.attribValue(attr) if attr and attr.size() == size else default
+        cd = np.clip(value("Cd", 3, (1., 1., 1.)), 0, 1).tolist()
+        alpha = float(np.clip(value("Alpha", 1, .85), 0, 1))
+        width = float(value("width", 1, 0.))
+        if not np.isfinite(xyz).all() or not np.isfinite([*cd, alpha, width]).all():
+            raise ValueError("Invalid polyline data")
+        curves.append((xyz, cd, alpha, width))
+    return curves
+
+
+def _draw_curves(curves, view, center, span):
+    from houdini_agent.qt_compat import QtGui, QtCore
+    image = _tile([], (0, 0, 1))
+    scale = SIZE*.78/span
+    painter = QtGui.QPainter(image)
+    try:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        for xyz, color, alpha, width in curves:
+            x, y = _project(xyz, view, center, span)
+            pen = QtGui.QPen(QtGui.QColor.fromRgbF(*color, alpha))
+            pen.setWidthF(min(12., max(.8, width*scale)))
+            painter.setPen(pen)
+            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(SIZE/2+u*scale, SIZE/2-v*scale)
+                                                  for u,v in zip(x,y)]))
+    finally:
+        painter.end()
+    return image
+
+
 def preview(client, hou, args):
     previous = None
     try:
         paths = args["node_paths"]
+        blast = args.get("playblast") is True
         frames = choose_frames(hou, args)
         views = args.get("views", ["front", "side"] if len(paths) == 1 else ["front"])
         if not (1 <= len(paths) <= 2 and 1 <= len(views)*len(paths) <= 3
@@ -66,9 +115,10 @@ def preview(client, hou, args):
             raise ValueError("Use 1-2 SOP paths and up to three rows in total")
         nodes = []
         for path in paths:
-            ok, risk = client.inspect_frame_range_risk(path, frames)
-            if not ok or risk.get("risk_level") != "low" or not risk.get("scan_complete"):
-                raise ValueError("Use an isolated existing cache. Risk scan blocked " + path)
+            for start in range(0, len(frames), 3):
+                ok, risk = client.inspect_frame_range_risk(path, frames[start:start+3])
+                if not ok or risk.get("risk_level") != "low" or not risk.get("scan_complete"):
+                    raise ValueError("Use an isolated existing cache. Risk scan blocked " + path)
             node = hou.node(path)
             if node.type().category().name() != "Sop":
                 raise ValueError("Expected a SOP output")
@@ -80,9 +130,9 @@ def preview(client, hou, args):
             previous = hou.updateModeSetting()
             hou.setUpdateMode(hou.updateMode.AutoUpdate)
         import numpy as np
-        clouds, metrics = [], []
+        clouds, metrics, motion = [], [], {}
         for node, disk in nodes:
-            samples = []
+            samples, tracks = [], []
             for frame in frames:
                 stop = getattr(client, "_stop_event", None)
                 if stop is not None and stop.is_set():
@@ -95,9 +145,29 @@ def preview(client, hou, args):
                 xyz, color, weights, kind, count = _cloud(geo)
                 if not np.isfinite(xyz).all() or not np.isfinite(color).all():
                     raise ValueError("Invalid point data")
-                samples.append((xyz, color, weights, kind))
+                curves = _curves(geo) if blast and kind == "points" else []
+                if blast and kind == "points":
+                    if curves:
+                        if frame == frames[len(frames)//2]:
+                            motion[node.path()] = {"trail_sample_frame": frame, "trails": _trails(geo)}
+                    else:
+                        tracks.append(_tracks(geo).get("_tracks"))
+                if curves:
+                    kind = "open_curves"
+                    xyz = np.concatenate([c[0] for c in curves])
+                elif blast and kind == "points":
+                    attr = geo.findPointAttrib("Alpha")
+                    if attr and attr.size() == 1:
+                        indices = np.linspace(0, count-1, len(xyz), dtype=int)
+                        weights = np.clip(np.asarray(geo.pointFloatAttribValues("Alpha"))[indices], 0, 1)
+                        if not np.isfinite(weights).all():
+                            raise ValueError("Invalid Alpha")
+                samples.append((xyz, color, weights, kind, curves))
                 metrics.append(dict(path=node.path(), frame=frame, kind=kind, count=count,
                                     center=xyz.mean(axis=0).tolist(), extent=np.ptp(xyz, axis=0).tolist()))
+            if tracks:
+                motion[node.path()] = motion_stats(tracks, frames)
+            tracks.clear()
             clouds.append(samples)
         points = np.concatenate([c[0] for samples in clouds for c in samples])
         center = (points.min(axis=0)+points.max(axis=0))*.5
@@ -107,24 +177,41 @@ def preview(client, hou, args):
         for path, samples in zip(paths, clouds):
             for view in views:
                 row = []
-                for xyz, color, weights, kind in samples:
+                for xyz, color, weights, kind, curves in samples:
+                    if curves:
+                        row.append(_draw_curves(curves, view, center, span))
+                        continue
                     x, y = _project(xyz, view, center, span)
                     density = kind == "density"
                     dots = [(float(u), float(v), span/18 if density else 0, tuple(rgb.tolist()),
-                             min(1., float(a)/peak) if density else .85)
+                             min(1., float(a)/peak) if density else min(.85, float(a)))
                             for u, v, rgb, a in zip(x, y, color, weights)]
                     row.append(_tile(dots, (0, 0, SIZE*.78/span)))
                 labels.append(path + " " + view)
                 rows.append(row)
-        image, columns = _sheet(rows, frames)
+        image, columns = _sheet(rows, frames, wrap=True) if blast else _sheet(rows, frames)
         if args.get("play") and hou.isUIAvailable():
             _play(hou, labels, rows, frames)
+        change = {}
+        if len(paths) == 2 and all(path in motion for path in paths):
+            a,b = (motion[path] for path in paths)
+            for field in ("speed_p50", "turn_deg_p50", "straightness_p50", "residual_accel_p50", "survival"):
+                if field in a and field in b:
+                    change[field] = round(b[field]-a[field], 8)
+            for field in ("arc_length_p50","width_p50","straightness_p50"):
+                left, right = (m.get("trails",{}).get(field) for m in (a,b))
+                if left is not None and right is not None:
+                    change["trail_"+field] = round(right-left, 8)
         data = dict(frames=columns, rows=labels, samples=metrics, incomplete=False,
+                    second_minus_first=change,
+                    motion=motion, sheet_columns=min(4, len(columns)), playblast=blast,
+                    consecutive=all(b-a == 1 for a,b in zip(columns,columns[1:])),
                     projection=[*center.tolist(), span],
-                    scope="Shared local SOP coordinates. Sampled points or density only. No camera, shading or continuous playback evidence.")
+                    scope="Shared local SOP coordinates. Sampled points, open curves or density. Fixed dark background. No final shading or camera evidence.")
         return dict(success=True, data=data, result=json.dumps(data), _viewport_image=image,
                     _image_media_type="image/jpeg", _image_prompt="Inspect shape, depth and motion across rows and frames. "
-                    "Compare candidate against original before accepting. " + json.dumps(data))
+                    "Read left to right, wrapping every four frames per output. Compare candidate against original before accepting. "
+                    + json.dumps({k:v for k,v in data.items() if k != "samples"}))
     except Exception as exc:
         return dict(success=False, error=str(exc))
     finally:

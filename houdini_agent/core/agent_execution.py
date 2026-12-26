@@ -106,15 +106,23 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
             permission = capture_permission_for_request(auto_visual_review, user_message, mode)
         if permission.auto_gate:
             from ..utils.fx_direction import direction
+            context = getattr(tool_exposure, "fx_message", None)
+            fx_message = context if isinstance(context, str) and context else user_message
             hooks = {}
-            if isinstance(tool_exposure, ToolExposureState) and direction(user_message):
+            if isinstance(tool_exposure, ToolExposureState) and direction(fx_message):
                 hooks['record_fx'] = tool_exposure.record_fx_review
             options['visual_gate'] = VisualAcceptance(
-                supports_vision, user_message, allowed_tools=permission.allowed_tools, **hooks
+                supports_vision, fx_message, allowed_tools=permission.allowed_tools, **hooks
             )
             gate = options['visual_gate']
-            if supports_vision and direction(user_message) and gate.vision and gate.fx.route:
-                gate.fx.comparator.attach(request.messages)
+            if isinstance(tool_exposure, ToolExposureState) and direction(fx_message):
+                tool_exposure.fx_iterations = gate.fx.iterations
+            if supports_vision and direction(fx_message) and gate.vision and gate.fx.route:
+                ref = getattr(tool_exposure, 'fx_reference', None)
+                if isinstance(ref, dict) and ref:
+                    gate.fx.comparator.ref = ref
+                else:
+                    gate.fx.comparator.attach(request.messages)
     if mode != 'ask':
         options['on_tool_args_delta'] = events.delta
     if attempt:

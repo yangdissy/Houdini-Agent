@@ -6615,6 +6615,15 @@ class HoudiniMCP:
         return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
 
     def _tool_save_hip(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if args.get("checkpoint") is True:
+            from ..fx_checkpoint import checkpoint
+            try:
+                data = checkpoint(hou, args)
+                return {"success": True, "data": data, "result": "Independent checkpoint " + data["path"]}
+            except Exception as exc:
+                return {"success": False, "error": str(exc), "replay_safe": False}
+        if args.get("checkpoint") not in (False, None) or "reviewed_outputs" in args or "frames" in args:
+            return {"success": False, "error": "Malformed checkpoint request"}
         ok, msg = self.save_hip(args.get("file_path"))
         return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
 

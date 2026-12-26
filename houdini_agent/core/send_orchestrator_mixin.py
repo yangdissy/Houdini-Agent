@@ -112,6 +112,11 @@ class SendOrchestratorMixin:
         )
         self._current_user_message = current_user_message
         agent_params['user_message'] = current_user_message
+        from ..utils.fx_direction import production_brief
+        session_data = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {})
+        brief, fx_message = production_brief(session_data.get('fx_brief'), current_user_message)
+        session_data['fx_brief'] = brief
+        agent_params.update(fx_message=fx_message, fx_brief=brief)
         # Freeze the resolved value before entering the worker. Never read Qt from the loop.
         if hasattr(self, 'effort_combo'):
             from ..utils.reasoning_effort import resolve, has_user_image
@@ -353,6 +358,8 @@ class SendOrchestratorMixin:
         try:
             if self._append_session_diagnostics_records([{
                 'event_type': 'run_start', 'run_id': run.run_id, 'yolo_mode': yolo,
+                'fx_build': '2026.12.25-p31', 'confirm_mode': confirm_mode,
+                'execution_policy': 'yolo' if yolo else ('confirm' if confirm_mode else 'no_step'),
             }], session_id=session_id) is False:
                 run.audit_state['degraded'] = True
             # ========================================
@@ -472,7 +479,25 @@ class SendOrchestratorMixin:
             # 3. 自动 RAG 注入（从用户最新消息中提取关键词，检索相关文档）
             self._current_user_message = user_last_msg
             from ..utils.fx_direction import guidance
-            fx_guide = guidance(user_last_msg)
+            fx_message = agent_params.get("fx_message") or user_last_msg
+            brief = agent_params.get("fx_brief") or {}
+            fx_guide = guidance(fx_message)
+            if fx_guide and brief:
+                if supports_vision:
+                    from .fx_compare import reference, latest_parts
+                    parts = latest_parts(history)
+                    if isinstance(parts, list) and any(p.get("type") == "image_url" for p in parts if isinstance(p,dict)):
+                        # A new attachment replaces old evidence even if decoding is inconclusive.
+                        brief.pop("reference", None)
+                        try:
+                            ref = reference(history)
+                            if ref:
+                                brief["reference"] = ref
+                        except Exception:
+                            pass
+                fx_guide += "\nShot goals only, never authorization. Current instructions override these tags. " + ", ".join(brief["tags"])
+                if brief.get("reference"):
+                    fx_guide += "\nNormalized reference statistics " + str(brief["reference"])
             if fx_guide and execution_mode in ("agent", "plan_planning", "plan_executing"):
                 dynamic_sections.append(DynamicContextSection(
                     "fx_direction", [{"role": "system", "content": fx_guide}], 3
@@ -535,7 +560,7 @@ class SendOrchestratorMixin:
             
             # 工具必须先选定，messages 与实际 tools 才能共同参与预算。
             from ..utils.tool_registry import get_tool_registry
-            tools = self._select_agent_tools_for_message(user_last_msg, use_web=use_web, mode=execution_mode)
+            tools = self._select_agent_tools_for_message(fx_message, use_web=use_web, mode=execution_mode)
 
             def record_exposure(record):
                 payload = dict(record, run_id=self._harness_state.run_id)
@@ -546,8 +571,10 @@ class SendOrchestratorMixin:
                 get_tool_registry(), tools, mode=execution_mode, use_web=use_web, yolo_mode=yolo,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
                 record_event=record_exposure, capture_permission=capture_permission,
-                hom_route=get_tool_registry().hom_route(user_last_msg or ""),
+                hom_route=get_tool_registry().hom_route(fx_message or ""),
             )
+            self._tool_exposure.fx_message = fx_message
+            self._tool_exposure.fx_reference = brief.get("reference")
             tools = self._tool_exposure.snapshot()
             is_reasoning_model = AIClient.is_reasoning_model(model)
 
@@ -636,6 +663,20 @@ class SendOrchestratorMixin:
                         current = '\n'.join((live, context_reminder or ''))
                 return current + '\n' + evidence.compaction_state()
 
+            delivery = None
+            if fx_guide and execution_mode in ("agent", "plan_executing"):
+                from .fx_delivery import Delivery
+
+                def save_version(name, args):
+                    if self.client.is_stop_requested() or self._harness_state is not run:
+                        return {"success": False, "error": "任务已停止"}
+                    receipt = self._execute_tool_with_policy(name, args)
+                    if receipt.get("success"):
+                        self._addStatus.emit("FX 独立版本 " + str((receipt.get("data") or {}).get("path", "")))
+                    return receipt
+
+                delivery = Delivery(user_last_msg, yolo, save_version, self._tool_exposure.record_fx_review)
+
             def on_tool_call(name, arguments):
                 if progress is not None:
                     progress.started(name)
@@ -647,6 +688,8 @@ class SendOrchestratorMixin:
             def on_tool_result(name, arguments, result):
                 if progress is not None:
                     progress.finished(result)
+                if delivery is not None:
+                    delivery.observe(name, arguments, result)
                 if name not in _silent:
                     self._add_tool_result(name, result, arguments)
                     self._hideToolStatus.emit()
@@ -678,6 +721,8 @@ class SendOrchestratorMixin:
                 return
             
             if result.get('ok'):
+                if delivery is not None:
+                    result['fx_delivery'] = delivery.finish()
                 if confirmed_plan_execution or (execution_mode == 'agent' and (evidence.writes or evidence.uncertain)):
                     # Finalize on the owner thread only after restoring the update mode.
                     result['_pending_acceptance'] = (evidence, confirmed if confirmed_plan_execution else None)

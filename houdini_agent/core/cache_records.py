@@ -66,6 +66,7 @@ class SessionCacheRecord:
     todo_summary: Optional[str] = None
     context_anchor: Optional[Dict[str, Any]] = None
     interruption: Optional[dict] = None
+    fx_brief: Optional[dict] = None
 
     @classmethod
     def from_cache_data(cls, cache_data: Dict[str, Any]) -> "SessionCacheRecord":
@@ -81,6 +82,7 @@ class SessionCacheRecord:
             estimated_tokens=cache_data.get('estimated_tokens'),
             todo_summary=cache_data.get('todo_summary'),
             context_anchor=anchor if isinstance(anchor, dict) else None,
+            fx_brief=cache_data.get('fx_brief'),
             interruption=cache_data.get('interruption'),
         )
 
@@ -105,6 +107,8 @@ class SessionCacheRecord:
             cache_data['todo_summary'] = self.todo_summary
         if isinstance(self.context_anchor, dict) and self.context_anchor:
             cache_data['context_anchor'] = dict(self.context_anchor)
+        if self.fx_brief:
+            cache_data['fx_brief'] = self.fx_brief
         if self.interruption:
             cache_data['interruption'] = self.interruption
         return cache_data
@@ -123,6 +127,7 @@ def build_session_cache_record(
         created_at=session_data.get('created_at') or datetime.now().isoformat(),
         conversation_history=session_data.get('conversation_history', []),
         context_summary=session_data.get('context_summary', ''),
+        fx_brief=session_data.get('fx_brief'),
         todo_data=todo_data or [],
         token_stats=session_data.get('token_stats') or DEFAULT_TOKEN_STATS.copy(),
         estimated_tokens=estimated_tokens,

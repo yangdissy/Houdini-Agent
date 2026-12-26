@@ -672,8 +672,15 @@ def _prepare_visual_capture(gate, history, exposure, exposed_names, *, iteration
 def _fx_checkpoint(gate, history, calls, exposure, exposed_names, remaining, budget, stopped, usage=None):
     """Replan an unexecuted model proposal at a production checkpoint, before dispatch."""
     if (not isinstance(gate, VisualAcceptance) or not gate.vision or not gate.fx.route
-            or "capture_viewport" not in gate.allowed_tools or not calls
-            or remaining < 1 or budget <= len(calls) or stopped()):
+            or "capture_viewport" not in gate.allowed_tools
+            or remaining < 1 or budget < 1 or stopped()):
+        return None, None
+    if (getattr(exposure, "yolo_mode", False) is True and gate.fx.iterations.rollback
+            and {"set_node_parameter", "visual_trial"} <= set(exposure.exposed_names())):
+        revert = gate.fx.iterations.take_revert(history)
+        if revert:
+            return revert, None
+    if not calls or budget <= len(calls):
         return None, None
     action = gate.fx.next_step(history, calls)
     if action == "redirect":
@@ -694,6 +701,12 @@ def _fx_checkpoint(gate, history, calls, exposure, exposed_names, remaining, bud
 def _record_visual_result(gate, capture, result, name, history):
     if isinstance(gate, VisualAcceptance) and isinstance(result, dict):
         gate.annotate(name, result, history)
+    if capture and capture[0] == "set_node_parameter":
+        if gate.fx.record:
+            gate.fx.record("rollback", index=len(history), status="restored" if result.get("success") else "failed")
+        if not result.get("success"):
+            gate.fx.iterations.pending = "参数回退未成功，停止写入并检查当前参数和场景"
+        return
     if capture and not (result.get('success') and result.get('_viewport_image')):
         gate.note_unavailable(capture[0], result.get('error') or 'capture_returned_no_image')
 
@@ -1694,10 +1707,13 @@ HOUDINI_TOOLS = [
         "type": "function",
         "function": {
             "name": "save_hip",
-            "description": "保存当前 HIP 文件。可以保存到当前路径或指定新路径。",
+            "description": "保存当前 HIP 文件。checkpoint=true 只为已命名场景创建独立版本，不传 file_path。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "checkpoint": {"type": "boolean"},
+                    "reviewed_outputs": {"type":"array", "items":{"type":"string"}, "maxItems":3},
+                    "frames": {"type":"array", "items":{"type":"integer"}, "maxItems":12},
                     "file_path": {"type": "string", "description": "保存路径（可选，留空则保存到当前文件）"}
                 },
                 "required": []
@@ -2312,9 +2328,9 @@ HOUDINI_TOOLS = [
         "type": "function",
         "function": {
             "name": "preview_fx_motion",
-            "description": "Compare 2-3 keyframes from preflight-safe SOPs or isolated bgeo File SOPs. Up to three rows total. No solver recook. Supply the active range or explicit frames. temporary_auto requires explicit consent and may trigger other pending cooks. Prefer isolated File SOPs.",
+            "description": "Compare 2-3 keyframes or set playblast=true for 2-12 frames (4 per line, short ranges consecutive, play=true opens a flipbook) from preflight-safe SOPs or isolated bgeo File SOPs. Up to three rows total. No solver recook. Supply the active range or explicit frames. temporary_auto requires explicit consent and may trigger other pending cooks. Prefer isolated File SOPs.",
             "parameters": {"type": "object", "additionalProperties": False,
-                "properties": {"node_paths":{"type":"array","items":{"type":"string"}},"frames":{"type":"array","items":{"type":"integer"}},"frame_range":{"type":"array","items":{"type":"integer"}},"views":{"type":"array","items":{"type":"string","enum":["front","side","perspective"]}},"play":{"type":"boolean"},"temporary_auto":{"type":"boolean"}}, "required": ["node_paths"]}
+                "properties": {"node_paths":{"type":"array","items":{"type":"string"}},"frames":{"type":"array","items":{"type":"integer"}},"frame_range":{"type":"array","items":{"type":"integer"}},"views":{"type":"array","items":{"type":"string","enum":["front","side","perspective"]}},"play":{"type":"boolean"},"playblast":{"type":"boolean"},"temporary_auto":{"type":"boolean"}}, "required": ["node_paths"]}
         }
     },
     {
@@ -3304,6 +3320,11 @@ class AIClient:
             content = result.get('summary') or result.get('result', '')
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False, default=str)
+            if tool_name == 'preview_fx_motion' and isinstance(result.get('data'), dict):
+                # Keep detailed frame arrays in the receipt. The vision message carries motion metrics.
+                data = result['data']
+                return json.dumps({k: data[k] for k in ('rows','frames','consecutive','scope') if k in data},
+                                  ensure_ascii=False)
             if (tool_name == 'cook_sample_frames' and isinstance(result.get('data'), dict)
                     and result['data'].get('fx_review')):
                 return content

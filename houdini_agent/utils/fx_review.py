@@ -124,6 +124,8 @@ def review(mode, reports, completed):
         if findings or incomplete else
         "Check sparse trails by id and side depth visually before glow. Samples do not prove continuity between frames."
     )} if mode == "particle_tracks" else {}
+    if mode == "particle_tracks":
+        extra["motion"] = motion_stats(tracks, [r["frame"] for r in rows])
     if mode == "trail_topology":
         extra["next_check"] = (
             "Review isolated trails. Check id versus point order first, split birth/death gaps, then inspect "
@@ -193,6 +195,8 @@ def _trails(geo):
     has_id = id_attr is not None and id_attr.size() == 1 and id_attr.dataType().name() == "Int"
     sampled = mixed = gaps = turns = segments = 0
     total_length = 0.
+    arc, straight, thickness = [], [], []
+    width = geo.findPointAttrib("width")
     limit = min(count, 96)
     for index in range(limit):
         prim = geo.prim(index * (count-1) // max(1, limit-1))
@@ -210,6 +214,13 @@ def _trails(geo):
         lengths = np.linalg.norm(vectors, axis=1)
         segments += len(lengths)
         total_length += float(lengths.sum())
+        arc.append(float(lengths.sum()))
+        if arc[-1] > 1e-10:
+            straight.append(float(np.linalg.norm(pos[-1]-pos[0])/arc[-1]))
+        if width is not None and width.size() == 1:
+            w = float(points[len(points)//2].attribValue(width))
+            if np.isfinite(w) and w > 0:
+                thickness.append(w)
         if len(lengths) >= 3 and max(lengths) > max(1e-8, 8*np.median(lengths)):
             gaps += 1
         products = lengths[:-1] * lengths[1:]
@@ -219,6 +230,10 @@ def _trails(geo):
     result = dict(segments_per_unit=segments/total_length if total_length else None,
                   primitives=count, sampled_open_trails=sampled, mixed_id_trails=mixed if has_id else None,
                   long_step_trails=gaps, sharp_reversal_trails=turns)
+    if arc:
+        result.update(arc_length_p50=float(np.median(arc)), arc_length_p90=float(np.percentile(arc, 90)),
+                      straightness_p50=float(np.median(straight)) if straight else None,
+                      width_p50=float(np.median(thickness)) if thickness else None)
     if not sampled:
         result["unavailable"] = "no_supported_open_trails"
     elif not has_id:
@@ -227,4 +242,50 @@ def _trails(geo):
         result["anomaly"] = "mixed_ids_within_trail"
     elif gaps or turns:
         result["anomaly"] = "inspect_trail_segments"
+    return result
+
+def motion_stats(tracks, frames):
+    """Compare particles alive throughout. No guessed links across deaths or duplicate IDs."""
+    if len(frames) < 3 or len(tracks) != len(frames) or any(t is None for t in tracks):
+        return {"unavailable": "need_three_valid_id_samples"}
+    import numpy as np
+    dt = np.diff(frames)
+    if not (dt > 0).all():
+        return {"unavailable": "invalid_time_order"}
+    common = tracks[0][0]
+    for ids, _ in tracks[1:]:
+        common = np.intersect1d(common, ids, assume_unique=True)
+    if not len(common):
+        return {"unavailable": "no_persistent_ids"}
+    survival = len(common)/max(len(ids) for ids, _ in tracks)
+    selected = common[np.linspace(0, len(common)-1, min(len(common), 8192), dtype=int)]
+    path = []
+    for ids, pos in tracks:
+        order = np.argsort(ids)
+        path.append(pos[order[np.searchsorted(ids[order], selected)]])
+    delta = np.diff(path, axis=0)
+    step = np.linalg.norm(delta, axis=2)
+    speed = step/dt[:, None]
+    arc = step.sum(axis=0)
+    displacement = np.linalg.norm(path[-1]-path[0], axis=1)
+    moving = arc > 1e-9
+    norm = step[1:]*step[:-1]
+    valid = norm > 1e-16
+    cosine = (delta[1:]*delta[:-1]).sum(axis=2)[valid]/norm[valid]
+    angle = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+    velocity = delta/dt[:,None,None]
+    accel = np.linalg.norm(np.diff(velocity, axis=0), axis=2)*2/(dt[1:]+dt[:-1])[:,None]
+    # Subtract bulk acceleration. Coherent shell translation alone is not turbulence.
+    local = velocity-np.median(velocity, axis=1, keepdims=True)
+    residual = np.linalg.norm(np.diff(local, axis=0), axis=2)*2/(dt[1:]+dt[:-1])[:,None]
+    result = dict(persistent_ids=int(len(common)), sampled_ids=len(selected), survival=round(survival, 5),
+                  stationary_fraction=round(1-float(moving.mean()), 5),
+                  confidence="low" if survival < .25 or len(selected)<20 or not valid.any() else "sampled",
+                  scope="Local units per frame. Survivor sample only. Turning and residual acceleration are cues, not a turbulence score.")
+    for key, values in (("speed", speed), ("turn_deg", angle), ("arc_length", arc),
+                        ("straightness", displacement[moving]/arc[moving]), ("acceleration", accel),
+                        ("residual_accel", residual)):
+        if values.size:
+            for q in (50,90):
+                result[key+"_p"+str(q)] = round(float(np.percentile(values,q)), 8)
     return result

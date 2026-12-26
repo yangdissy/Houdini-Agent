@@ -115,7 +115,7 @@ class VisualAcceptance:
     def annotate(self, name, result, history):
         """Label ordinary before/after pairs without retaining another copy of the pixels."""
         if self.vision:
-            self.fx.observe(name, result, len(history))
+            self.fx.observe(name, result, len(history), history)
         if (name not in ('visual_review', 'capture_viewport') or not self.vision
                 or not result.get('success') or not result.get('_viewport_image')):
             return
@@ -294,6 +294,8 @@ class VisualAcceptance:
         if self.fx.route:
             from .fx_quality import _writes
             self.fx.stages.sync(history, _writes)
+            if self.fx.best:
+                note += "\n\n参考指标较优候选 " + self.fx.best["best_observed"] + "。仅为采样比较，仍需核对实际画面。"
             outstanding = self.fx.stages.outstanding()
             if outstanding and outstanding not in note:
                 note += "\n\n" + outstanding
@@ -343,7 +345,7 @@ class VisualTrials:
                     or args["value"] not in trial["values"]):
                 return {"success": False, "error": "Use a tested candidate and its current visual_choice with frame evidence."}
             args = dict(args, _visual_baseline=trial)
-        if mutating:
+        if mutating and not (name == "save_hip" and args.get("checkpoint") is True):
             self.pending = None
         result = execute(args)
         if matches and result.get("success") and not trial.get("rollback"):

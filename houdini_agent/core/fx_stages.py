@@ -105,6 +105,9 @@ class Stages:
                 self.targets[current] = (data.get("node_path") or verification.get("node_path")
                                          or args.get("to_path") or args.get("node_path"))
 
+        # Advance even when the last result was ignored, failed or a capture.
+        self.index = len(history)
+
     def _missing(self, finish):
         motion = self.edits.get("motion", -1)
         if motion > self.samples.get(self.targets.get("motion"), -1):
@@ -113,7 +116,6 @@ class Stages:
         if finish and self.edits.get(latest, -1) > self.pictures.get(self.targets.get(latest), -1):
             return "细节修改后还没有可信画面。先隔离主体、轨迹或次级层再复核。"
         return ""
-        self.index = len(history)
 
     def transition(self, history, writes, issue):
         targets = [stage(n, a) for n, a in writes]

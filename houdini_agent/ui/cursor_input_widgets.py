@@ -576,7 +576,7 @@ class ChatInput(QtWidgets.QPlainTextEdit):
     """
     
     sendRequested = QtCore.Signal()
-    videoDropped = QtCore.Signal(str)
+    videoDropped = QtCore.Signal(object)
     imageDropped = QtCore.Signal(QtGui.QImage)  # 粘贴或拖拽图片时触发
     atTriggered = QtCore.Signal(str, QtCore.QRect)  # @ 触发补全: (当前前缀, 光标矩形)
     slashTriggered = QtCore.Signal(str, QtCore.QRect)  # / 触发补全: (当前前缀, 光标矩形)
@@ -1039,10 +1039,24 @@ class ChatInput(QtWidgets.QPlainTextEdit):
                 event.acceptProposedAction()
                 return
         # 也接受图片拖拽（原有逻辑）
-        if mime.hasImage() or mime.hasUrls():
+        if mime.hasImage() or mime.hasUrls() or mime.hasFormat('image/gif'):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
+
+    def _take_motion_reference(self, mime):
+        # File URLs and original GIF data take precedence over a flattened clipboard bitmap.
+        from houdini_agent.utils.fx_reference import FORMATS
+        from pathlib import Path
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in FORMATS:
+                    self.videoDropped.emit(url.toLocalFile())
+                    return True
+        if mime.hasFormat("image/gif"):
+            self.videoDropped.emit(bytes(mime.data("image/gif")))
+            return True
+        return False
 
     def dropEvent(self, event):
         """拖拽释放：优先检查节点路径，其次处理图片"""
@@ -1058,6 +1072,9 @@ class ChatInput(QtWidgets.QPlainTextEdit):
                 self.setTextCursor(cursor)
                 event.acceptProposedAction()
                 return
+        if self._take_motion_reference(mime):
+            event.acceptProposedAction()
+            return
         # 2) 图片拖拽
         if mime.hasImage():
             image = mime.imageData()
@@ -1088,6 +1105,8 @@ class ChatInput(QtWidgets.QPlainTextEdit):
     
     def insertFromMimeData(self, source):
         """重写粘贴：支持从剪贴板粘贴图片"""
+        if self._take_motion_reference(source):
+            return
         if source.hasImage():
             image = source.imageData()
             if image and not image.isNull():

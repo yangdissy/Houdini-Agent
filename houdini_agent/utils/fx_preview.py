@@ -54,16 +54,20 @@ def _tile(points, bounds):
     return image
 
 
-def _sheet(rows, frames):
+def _sheet(rows, frames, *, wrap=False):
     from houdini_agent.qt_compat import QtGui, QtCore
     columns = sorted({round(i*(len(frames)-1)/3) for i in range(4)})
+    if wrap:
+        columns = list(range(min(len(frames), 4)))
+        rows = [row[start:start+4] for row in rows for start in range(0, len(row), 4)]
     image = QtGui.QImage((SIZE+2)*len(columns), (SIZE+2)*len(rows), QtGui.QImage.Format_RGB32)
     image.fill(0xff404753)
     painter = QtGui.QPainter(image)
     try:
         for j, row in enumerate(rows):
             for i, col in enumerate(columns):
-                painter.drawImage(i*(SIZE+2), j*(SIZE+2), row[col])
+                if col < len(row):
+                    painter.drawImage(i*(SIZE+2), j*(SIZE+2), row[col])
     finally:
         painter.end()
     stream = QtCore.QBuffer()
@@ -71,7 +75,7 @@ def _sheet(rows, frames):
     try:
         if not image.save(stream, "JPEG", 90):
             raise ValueError("Cannot encode preview")
-        return base64.b64encode(bytes(stream.data())).decode("ascii"), [frames[i] for i in columns]
+        return base64.b64encode(bytes(stream.data())).decode("ascii"), (list(frames) if wrap else [frames[i] for i in columns])
     finally:
         stream.close()
 

@@ -67,6 +67,7 @@ class CacheMixin:
             {
                 'created_at': self._session_created_at,
                 'conversation_history': self._conversation_history,
+                'fx_brief': getattr(self, '_sessions', {}).get(self._session_id, {}).get('fx_brief'),
                 'context_summary': self._context_summary,
                 'token_stats': self._token_stats,
             },
@@ -290,6 +291,7 @@ class CacheMixin:
                         sdata = self._sessions.pop(old_id)
                         sdata['conversation_history'] = history
                         sdata['created_at'] = created_at
+                        sdata['fx_brief'] = state.fx_brief
                         sdata['context_summary'] = context_summary
                         sdata['token_stats'] = saved_token_stats
                         self._sessions[sid] = sdata
@@ -301,6 +303,7 @@ class CacheMixin:
                             'todo_list': self.todo_list,
                             'conversation_history': history,
                             'created_at': created_at,
+                            'fx_brief': state.fx_brief,
                             'context_summary': context_summary,
                             'current_response': None,
                             'token_stats': saved_token_stats,
@@ -345,6 +348,7 @@ class CacheMixin:
                         'todo_list': todo,
                         'conversation_history': history,
                         'created_at': created_at,
+                        'fx_brief': state.fx_brief,
                         'context_summary': context_summary,
                         'current_response': None,
                         'token_stats': saved_token_stats,
@@ -497,6 +501,7 @@ class CacheMixin:
                 if self._session_id in self._sessions:
                     self._sessions[self._session_id]['conversation_history'] = self._conversation_history
                     self._sessions[self._session_id]['created_at'] = created_at
+                    self._sessions[self._session_id]['fx_brief'] = record.fx_brief
                     self._sessions[self._session_id]['context_summary'] = self._context_summary
                     self._sessions[self._session_id]['token_stats'] = saved_token_stats
                 elif self._sessions:
@@ -505,6 +510,7 @@ class CacheMixin:
                     sdata = self._sessions.pop(old_id)
                     sdata['conversation_history'] = self._conversation_history
                     sdata['created_at'] = created_at
+                    sdata['fx_brief'] = record.fx_brief
                     sdata['context_summary'] = self._context_summary
                     sdata['token_stats'] = saved_token_stats
                     self._sessions[self._session_id] = sdata
@@ -560,6 +566,7 @@ class CacheMixin:
                 'todo_list': todo,
                 'conversation_history': history,
                 'created_at': created_at,
+                'fx_brief': record.fx_brief,
                 'context_summary': context_summary,
                 'current_response': None,
                 'token_stats': saved_token_stats,

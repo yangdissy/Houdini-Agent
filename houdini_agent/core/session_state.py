@@ -20,6 +20,7 @@ class SessionState:
     todo_data: List[Dict[str, Any]] = field(default_factory=list)
     context_anchor: Optional[Dict[str, Any]] = None
     interruption: Optional[dict] = None
+    fx_brief: Optional[dict] = None
 
     @classmethod
     def from_legacy_dict(cls, session_id: str, data: Mapping[str, Any]) -> "SessionState":
@@ -31,6 +32,7 @@ class SessionState:
             context_summary=data.get('context_summary', ''),
             token_stats=data.get('token_stats') or DEFAULT_TOKEN_STATS.copy(),
             todo_data=data.get('todo_data', []),
+            fx_brief=data.get('fx_brief'),
             context_anchor=anchor if isinstance(anchor, dict) else None,
         )
 
@@ -44,6 +46,7 @@ class SessionState:
             token_stats=record.token_stats,
             todo_data=record.todo_data,
             context_anchor=record.context_anchor,
+            fx_brief=record.fx_brief,
             interruption=record.interruption,
         )
 
@@ -55,6 +58,8 @@ class SessionState:
             'context_summary': self.context_summary,
             'token_stats': self.token_stats,
         })
+        if self.fx_brief:
+            data['fx_brief'] = self.fx_brief
         if self.context_anchor is not None:
             data['context_anchor'] = dict(self.context_anchor)
         return data
@@ -69,5 +74,6 @@ class SessionState:
             todo_data=self.todo_data,
             token_stats=self.token_stats,
             context_anchor=self.context_anchor,
+            fx_brief=self.fx_brief,
             interruption=self.interruption,
         )

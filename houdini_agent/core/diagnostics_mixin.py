@@ -280,6 +280,9 @@ class DiagnosticsMixin:
         from collections import Counter, deque
         fx_records = deque(maxlen=100)
         fx_counts = Counter()
+        fx_outcomes = Counter()
+        fx_runs = deque(maxlen=12)
+        stages_seen = set()
         external_job_records = []
         operation_records = {}
         operation_order = {}
@@ -299,14 +302,25 @@ class DiagnosticsMixin:
                             if not isinstance(row, dict):
                                 continue
                             last_recorded_at = row.get('recorded_at') or last_recorded_at
+                            if row.get("event_type") == "run_start":
+                                fx_runs.append({k:row[k] for k in ("run_id","fx_build","yolo_mode","confirm_mode",
+                                                                   "execution_policy","recorded_at") if k in row})
                             if row.get("event_type") == "fx_review":
                                 action = row.get("action")
-                                if action in ("direction", "image", "geometry", "checkpoint", "redirect", "stage", "reference", "efficiency"):
+                                if action in ("direction", "image", "geometry", "checkpoint", "redirect", "stage", "reference", "efficiency",
+                                              "comparison", "iteration", "version", "rollback"):
+                                    if action == "stage" and row.get("run_id") and isinstance(row.get("index"), int):
+                                        key = tuple(str(row.get(k)) for k in ("run_id","index","stage","status"))
+                                        if key in stages_seen:
+                                            continue
+                                        stages_seen.add(key)
+                                    if action in ("iteration","version","rollback","efficiency"):
+                                        fx_outcomes[action+"_"+str(row.get("status"))] += 1
                                     fx_counts[action] += 1
                                     fx_records.append({k: row[k] for k in (
                                         "action", "run_id", "recorded_at", "index", "method", "solver",
                                         "preserve", "particles", "shield", "excluded", "mode", "status",
-                                        "flags", "measured", "admitted", "stage", "elapsed", "calls", "tokens") if k in row})
+                                        "flags", "measured", "admitted", "stage", "elapsed", "calls", "tokens", "stalls", "distance") if k in row})
                             receipt = self._operation_receipt_from_row(row)
                             if receipt is not None:
                                 operation_id = receipt['operation_id']
@@ -468,7 +482,8 @@ class DiagnosticsMixin:
                     getattr(self, '_last_selected_tool_names', []) or []
                 ),
             },
-            'fx_review': {'event_counts': dict(fx_counts), 'events': list(fx_records)},
+            'fx_review': {'event_counts': dict(fx_counts), 'events': list(fx_records),
+                          'outcomes': dict(fx_outcomes), 'runs': list(fx_runs)},
             'external_jobs': {
                 'module_available': external_jobs_available,
                 'runtime_configured': getattr(self, '_external_job_adapter', None) is not None,
@@ -515,6 +530,8 @@ class DiagnosticsMixin:
         response = self._add_ai_response()
         response.add_status("Diagnostics exported")
         fx_counts = payload.get("fx_review", {}).get("event_counts", {})
+        outcomes = payload.get("fx_review", {}).get("outcomes", {})
+        fx_run = (payload.get("fx_review", {}).get("runs") or [{}])[-1]
         response.set_content(
             "诊断信息已导出。\n\n"
             f"Diagnostics: {path.resolve()}\n"
@@ -523,7 +540,9 @@ class DiagnosticsMixin:
             f"Harness trace: {len(payload['harness']['executor_trace'])}\n"
             f"Call records: {len(payload['calls'])}\n"
             f"FX 制作复核记录 {sum(fx_counts.values())} 条，"
-            f"纠偏 {fx_counts.get('redirect', 0)} 次\n"
+            f"纠偏建议 {fx_counts.get('redirect', 0)} 次，指标改善 {outcomes.get('iteration_closer', 0)} 次，"
+            f"回退成功 {outcomes.get('rollback_restored', 0)} 次，独立版本 {outcomes.get('version_saved', 0)} 个\n"
+            f"最近运行 {fx_run.get('fx_build', '版本未知')} · {fx_run.get('execution_policy', '模式未知')}\n"
             f"External jobs: {len(payload['external_jobs']['events'])} events, "
             f"runtime configured={payload['external_jobs']['runtime_configured']}"
         )

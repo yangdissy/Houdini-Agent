@@ -88,7 +88,10 @@ class FXReview:
     def __init__(self, text, record=None):
         from .fx_stages import Stages
         from .fx_compare import Comparator
+        from .fx_iteration import Iterations
+        self.iterations = Iterations(record)
         self.comparator = Comparator()
+        self.best = None
         self.stages = Stages(record)
         self.reference_issues = {}
         self.route = direction(text)
@@ -97,7 +100,8 @@ class FXReview:
             record("direction", **self.route)
         import time
         self.started = time.monotonic()
-        self.efficiency_sent = False
+        self.efficiency_sent = {}
+        self.stale_views = 0
         self.checked = set()
         self.redirected = set()
         self.visual_issues = {}
@@ -110,7 +114,7 @@ class FXReview:
                         for group in (self.track_issues, self.visual_issues, self.reference_issues)
                         for (path, _), issue in group.items())
 
-    def observe(self, name, result, index):
+    def observe(self, name, result, index, history=()):
         if not self.route:
             return
         if name == "cook_sample_frames":
@@ -130,7 +134,7 @@ class FXReview:
                 else:
                     self.track_issues.pop(key, None)
             return
-        if name not in ("capture_viewport", "visual_review", "preview_fx_motion") or not result.get("success") or not result.get("_viewport_image"):
+        if name not in ("capture_viewport", "visual_review", "preview_fx_motion", "visual_trial") or not result.get("success") or not result.get("_viewport_image"):
             return
         try:
             comparisons = self.comparator.observe(name, result)
@@ -138,6 +142,14 @@ class FXReview:
             comparisons = None
         fp = result.get("fingerprint") or {}
         view = (fp.get("target_path") or "", fp.get("viewport") or "")
+        self.iterations.observe(history, name, result, comparisons, _writes)
+        if comparisons and result.get("fx_ab"):
+            self.best = result["fx_ab"]
+            if self.record:
+                self.record("comparison", index=index, status=comparisons[-1].get("vs_first_row"),
+                            distance=self.best["best_distance"])
+        if name == "visual_trial":
+            return
         if comparisons:
             measured = [r for r in comparisons if "priority" in r]
             rows = (result.get("data") or {}).get("rows", []) if name == "preview_fx_motion" else []
@@ -162,6 +174,7 @@ class FXReview:
             # Qt can be unavailable in headless clients. Never treat missing pixels as an approval.
             signals = {}
         flags = evaluate(signals, result.get("fx_freshness"), self.route["shield"])
+        self.stale_views = self.stale_views+1 if "unverified_update" in flags else 0
         result["fx_quality"] = {"status": "needs_review" if flags else "pending_visual_review",
                                 "signals": signals, "flags": flags}
         if self.record:
@@ -183,7 +196,7 @@ class FXReview:
 
     def efficiency(self, history, calls, usage):
         import time
-        if self.efficiency_sent or not self.route or not calls or len(history) < 3:
+        if not self.route or not calls or len(history) < 2 or len(self.efficiency_sent) >= 6:
             return
         name, args = _parse(calls[0])
         recent = history[-8:]
@@ -192,16 +205,31 @@ class FXReview:
             for h in recent) >= 2 and not any(h.get("tool_name") in _WRITES for h in recent)
         chain = name in {"create_node", "set_node_parameter", "connect_nodes"} and sum(
             h.get("tool_name") in {"create_node", "set_node_parameter", "connect_nodes"} for h in recent) >= 6
-        if not repeated and not chain:
+        def viewport_script(tool, arguments):
+            return tool == "execute_python" and re.search(
+                r"viewport|sceneviewer|flipbook|background|displayset", str(arguments.get("code",""))[:12000], re.I)
+        failed = sum(bool(viewport_script(h.get("tool_name"), h.get("arguments") or {}))
+                     and not (h.get("result") or {}).get("success") for h in recent)
+        preview_loop = ((self.stale_views >= 2 or failed >= 2) and
+                        (name in ("capture_viewport", "visual_review") or viewport_script(name,args)))
+        tokens = (usage or {}).get("total_tokens", 0) or 0
+        reason = ("stale_preview" if preview_loop else "repeat" if repeated else "chain" if chain else
+                  "budget" if len(history)>=40 or tokens>=100000 else None)
+        if not reason:
             return
-        self.efficiency_sent = True
-        stats = dict(calls=len(history), elapsed=round(time.monotonic()-self.started, 1),
-                     tokens=(usage or {}).get("total_tokens", 0))
+        previous = self.efficiency_sent.get(reason, [])
+        if previous and (len(previous)>=2 or len(history)-previous[-1] < (25 if reason=="budget" else 8)):
+            return
+        self.efficiency_sent.setdefault(reason, []).append(len(history))
+        stats = dict(calls=len(history), elapsed=round(time.monotonic()-self.started, 1), tokens=tokens, status=reason)
         if self.record:
             self.record("efficiency", **stats)
+        advice = {"stale_preview": "停止反复调试视口。对隔离缓存用 preview_fx_motion 和 playblast=true，若不可用则报告缺失证据。",
+                  "budget": "核对剩余目标和当前最佳版，只处理首要差距。避免重做已验证的步骤。",
+                  "repeat": "复用已成功的相同查询，仅在场景改变后刷新。",
+                  "chain": "连续 SOP 优先用 build_fx_branch。需要单步验证时保留单步。"}
         return ("[FX] 本轮已调用 {calls} 次，用时 {elapsed} 秒，记录到 {tokens} tokens。"
-                "当前提议尚未执行。复用有效查询结果，连续 SOP 优先用 build_fx_branch。"
-                "如需单步验证，可继续原操作。").format(**stats)
+                "当前提议尚未执行。").format(**stats) + advice[reason]
 
     def next_step(self, history, calls):
         if not self.route or not calls:
@@ -211,6 +239,11 @@ class FXReview:
         writes = [(name, args) for name, args in proposed if _writes(name, args, {})]
         if not writes:
             return None
+        if self.iterations.pending and not any(
+                name == "set_display_flag" or args.get("visual_choice") or
+                (name == "fx_versions" and args.get("action") == "restore") for name, args in proposed):
+            self.stages.advice, self.iterations.pending = self.iterations.pending, ""
+            return "redirect"
         if any(name in _CAPTURE for name, _ in proposed):
             return "redirect" if self.stages.transition(history, writes, self.issue) else None
         polish = any(_POLISH.search(json.dumps(args, ensure_ascii=False)[:6000]) or name == "upsert_spare_parameter"
@@ -231,7 +264,7 @@ class FXReview:
                 displayed |= name == "set_display_flag"
                 if last is None:
                     last = i
-        if last is not None and last not in self.checked and len(self.checked) < 3 and (displayed or count >= 8 or polish):
+        if self.stale_views < 2 and last is not None and last not in self.checked and len(self.checked) < 3 and (displayed or count >= 8 or polish):
             self.checked.add(last)
             return "capture"
         if (last is None or last not in self.checked) and self.stages.transition(history, writes, self.issue):

@@ -295,6 +295,10 @@ class ToolExecutionMixin:
         retry_counts = self._harness_state.policy_retry_counts if self._harness_state else {}
 
         def execute(name, args, confirmed):
+            iterations = getattr(getattr(self, "_tool_exposure", None), "fx_iterations", None)
+            from .fx_iteration import Iterations
+            if isinstance(iterations, Iterations) and iterations.exhausted(name, args):
+                return {"success": False, "error": "Three measured edits did not improve this parameter. Stop tuning it and revise the approach."}
             trials = getattr(state, "visual_trials", None)
             def dispatch(payload):
                 return self._execute_tool_impl(name, payload, skip_builtin_confirm=confirmed or context["yolo_mode"])

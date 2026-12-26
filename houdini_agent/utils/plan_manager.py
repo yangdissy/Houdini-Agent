@@ -448,7 +448,28 @@ class PlanManager:
                 json.dump(plan, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(str(temp_path), str(path))
+            # A short-lived Windows reader can deny the atomic rename. Reuse only
+            # the already flushed file, and never retry over a changed destination.
+            import time
+            def revision():
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    return None
+                return info.st_ino, info.st_size, info.st_mtime_ns
+
+            expected = revision()
+            for delay in (.025, .075, .15, None):
+                try:
+                    os.replace(str(temp_path), str(path))
+                    break
+                except PermissionError as exc:
+                    if (getattr(exc, "winerror", None) not in (5, 32, 33) or delay is None
+                            or not temp_path.is_file()):
+                        raise
+                    time.sleep(delay)
+                    if revision() != expected:
+                        raise
         except Exception:
             if temp_path.exists():
                 temp_path.unlink()

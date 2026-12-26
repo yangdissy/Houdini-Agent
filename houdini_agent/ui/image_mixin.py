@@ -93,7 +93,10 @@ class ImageMixin:
                 self._show_toast("当前会话已切换，未添加视频参考")
                 return
             try:
-                self._on_image_dropped(fx_reference.contact_sheet(*job.result()))
+                duration, frames = job.result()
+                self._on_image_dropped(fx_reference.contact_sheet(duration, frames))
+                if duration:
+                    self._show_toast("动态参考 · %d 个时刻 · %.2f 秒" % (len(frames), duration))
             except Exception as exc:
                 self._show_toast("抽帧失败，请检查时长和格式 · " + type(exc).__name__)
 
