@@ -14,6 +14,7 @@ import hashlib
 import re
 import threading
 import traceback
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from dataclasses import dataclass, field, replace
@@ -327,8 +328,104 @@ def _infer_risk_level(name: str, policy=None) -> str:
 
 
 # ─────────────────────────────────────────────
-# ToolRegistry 单例
+# 工具检索
 # ─────────────────────────────────────────────
+
+@lru_cache(maxsize=128)
+def _intent_pattern(words):
+    parts = []
+    for word in words:
+        term = re.escape(word.lower())
+        if word.isascii():
+            term = r"\b" + term + ("" if word.endswith("_") else r"(?:s|es|ed|d|ing)?\b")
+        parts.append(term)
+    return re.compile("|".join(parts)) if parts else None
+
+
+# Translate domain vocabulary to identifier components, never directly to tools.
+_DOMAIN_WORDS = {
+    "几何": "geometry", "图元": "primitive", "点属性": "point", "点数": "geometry 数量",
+    "包围盒": "bbox geometry", "场景": "scene", "快照": "snapshot", "选中": "selection",
+    "连线": "connection", "接线": "connection", "连接": "connection",
+    "参数": "parameter", "引用": "reference", "依赖": "dependencies",
+    "图层": "layer", "堆栈": "stack", "工作项": "work item", "错误": "error",
+    "失败": "error", "报错": "error", "风险": "risk", "多帧": "frame", "跨帧": "frame",
+    "概要": "summary", "摘要": "summary", "属性": "attribute",
+}
+_ACTIONS = {
+    "删除": "delete", "删掉": "delete", "移除": "remove", "保存": "save",
+    "创建": "create", "新建": "create", "修改": "set", "设置": "set",
+    "执行": "execute", "运行": "run", "联网": "web", "截图": "capture",
+    "脚本": "python", "改动": "set", "写入": "set", "删": "delete",
+    "记住": "remember", "烹饪": "cook", "连接": "connect",
+}
+_ACTION_WORDS = frozenset(_ACTIONS.values()) | {"shell", "undo", "rename"}
+_NEGATION = re.compile(
+    r"不要|不用|不想|无需|不需要|禁止|排除|别(?=再|用|运行|执行|动|创建|删|改|调|保存|写|\s*[a-z])|不(?=删|改|执行|保存|创建|运行)|"
+    r"\b(?:do not|don['’]t|no|not|without|except|avoid|exclude|never)\b", re.ASCII)
+_CLAUSE = re.compile(
+    r"[，,](?!\s*[a-z]\w*_\w+\s*(?:[，,。；;！!?？\n.]|$))|[。；;！!?？\n]|"
+    r"但|(?=只[查看读要]|仅[查看需])|改为|\b(?:but|instead|(?<!read[ -])only)\b", re.ASCII)
+_TERMS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
+_STOP_WORDS = frozenset(
+    "the and for from with to of is me please do use an on it "
+    "一下 帮我 请帮 能否 可以 想要 如何 需要 当前 获取 读取 查看 查询 检查 想知 知道 一个".split()
+)
+
+
+def _query_parts(text):
+    """Remove negative clauses before matching intent or expanding identifiers."""
+    if not _NEGATION.search(text):
+        return text, set()
+    positive, excluded = [], set()
+    for clause in _CLAUSE.split(text):
+        match = _NEGATION.search(clause)
+        if not match:
+            positive.append(clause)
+            continue
+        positive.append(clause[:match.start()])
+        negative = clause[match.end():]
+        # An explicit identifier may be followed by a new positive command.
+        target = re.match(
+            r"\s*((?:使用|用)?(?:[a-z]\w*_\w+|脚本))\s*((?:(?:show|list|find|read|check)\b|查看|查询|检查).*)",
+            negative, re.ASCII)
+        if target:
+            negative, rest = target.groups()
+            positive.append(rest)
+        excluded.update(word for word in _TERMS.findall(negative) if word.isascii())
+        excluded.update(action for word, action in _ACTIONS.items() if word in negative)
+    return " ".join(positive).strip(), excluded
+
+
+def _query_terms(text):
+    terms = set()
+    for token in _TERMS.findall(text):
+        if token.isascii():
+            if len(token) > 1:
+                terms.add(token)
+        else:
+            # Overlapping words also work for unknown plugin descriptions.
+            for width in (2, 3):
+                terms.update(token[i:i + width] for i in range(len(token) - width + 1))
+    for phrase, equivalents in _DOMAIN_WORDS.items():
+        if phrase in text:
+            terms.update(equivalents.split())
+    return terms - _STOP_WORDS
+
+
+_READ_ONLY = re.compile(r"只读|仅查|只查|只看|只需查|\bread[ -]?only\b", re.ASCII)
+
+
+@lru_cache(maxsize=512)
+def _search_fields(name, description, tags):
+    """Only immutable metadata is cached. Edits to plugin schemas change the key."""
+    identifier = name.lower()
+    description = description.lower()
+    components = set(identifier.split("_"))
+    singular = {part[:-1] for part in components if part.endswith("s")}
+    haystack = " ".join((identifier, description, " ".join(sorted(tags))))
+    return identifier, frozenset(components | singular), description.split("。", 1)[0], haystack
+
 
 class ToolRegistry:
     """统一工具注册中心
@@ -568,8 +665,13 @@ class ToolRegistry:
         needle = str(query or "").strip().lower()
         required_tags = {str(tag).strip().lower() for tag in (tags or set()) if str(tag).strip()}
         bounded_limit = min(100, max(1, int(limit)))
-        terms = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", needle)
-        intent_names = set().union(*(self._INTENT_TOOL_GROUPS.get(intent, set()) for intent in self.classify_intent(needle)))
+        positive, excluded = _query_parts(needle)
+        if needle and not positive:
+            return []
+        terms = _query_terms(positive)
+        read_only = _READ_ONLY.search(positive)
+        intents = self.classify_intent(positive)
+        intent_names = set().union(*(self._INTENT_TOOL_GROUPS.get(i, ()) for i in intents))
         # Rank cheap metadata first. Schemas remain mutable, so hash only the
         # current winners, without persisting a potentially stale contract.
         with self._lock:
@@ -582,20 +684,41 @@ class ToolRegistry:
                 continue
             if required_tags and not required_tags.issubset(meta.tags):
                 continue
+            if read_only and ("readonly" not in meta.tags or meta.mutating):
+                continue
+            if excluded and self._excluded_with_dependencies(name, excluded):
+                continue
             score = int(name in intent_names)
             if needle:
-                description = meta.schema.get("function", {}).get("description")
-                haystack = " ".join((name, str(description or ""), " ".join(sorted(meta.tags)))).lower()
-                score += 1000 if needle == name.lower() else 100 if needle in haystack else 0
-                score += sum(5 for term in terms if len(term) > 1 and term in haystack)
-                if not score:
+                description = str(meta.schema.get("function", {}).get("description") or "")
+                identifier, components, title, haystack = _search_fields(name, description, frozenset(meta.tags))
+                if positive == identifier:
+                    score += 10000
+                elif identifier in terms:
+                    score += 1000
+                elif positive in haystack and (positive.isascii() or len(positive) > 2):
+                    score += 100
+                # The tool name and lead sentence describe its purpose. Later
+                # caveats often mention other tools, so they only break ties.
+                for term in terms:
+                    if term in components:
+                        score += 12
+                    elif term in title:
+                        score += 6
+                    elif term in haystack:
+                        score += 1
+                if not score or (score < 5 and name not in intent_names):
                     continue
+                if "readonly" in meta.tags and not meta.mutating:
+                    score += 8 if "query" in intents else 2
             results.append((-score, name))
         results.sort()
         contracts = []
         for _, name in results:
             contract = self.inspect_contract(name)
             if contract is None or (enabled_only and not contract["enabled"]):
+                continue
+            if read_only and ("readonly" not in contract["tags"] or contract["mutating"]):
                 continue
             if (mode and mode not in contract["modes"]) or not required_tags.issubset(contract["tags"]):
                 continue
@@ -993,22 +1116,8 @@ class ToolRegistry:
 
     @classmethod
     def _compile_intent_patterns(cls) -> Dict[str, Any]:
-        patterns: Dict[str, Any] = {}
-        for intent, keywords in cls._INTENT_KEYWORDS.items():
-            ascii_parts: List[str] = []
-            cjk_parts: List[str] = []
-            for keyword in keywords:
-                kw = keyword.lower()
-                if not kw.isascii():
-                    cjk_parts.append(re.escape(kw))
-                elif kw.endswith('_'):
-                    # OUT_、CTRL_ 这类前缀后面紧跟节点名，只要求前边界
-                    ascii_parts.append(r'\b' + re.escape(kw))
-                else:
-                    ascii_parts.append(r'\b' + re.escape(kw) + r'(?:s|es|ed|d|ing)?\b')
-            parts = ascii_parts + cjk_parts
-            patterns[intent] = re.compile('|'.join(parts)) if parts else None
-        return patterns
+        # Share immutable patterns only; a subclass or edited vocabulary gets a new key.
+        return {intent: _intent_pattern(tuple(words)) for intent, words in cls._INTENT_KEYWORDS.items()}
 
     def classify_intent(self, user_message: str) -> Set[str]:
         """根据用户消息关键词推断意图类别
@@ -1023,6 +1132,15 @@ class ToolRegistry:
             intent for intent, pattern in self._intent_patterns.items()
             if pattern is not None and pattern.search(msg_lower)
         }
+
+    def _excluded_with_dependencies(self, name, excluded):
+        candidates = self._expand_tool_dependencies({name}) if name in self._TOOL_DEPENDENCIES else (name,)
+        for candidate in candidates:
+            identifier = candidate.lower()
+            if identifier in excluded or any(part in excluded and part in _ACTION_WORDS
+                                              for part in identifier.split("_")):
+                return True
+        return False
 
     def _expand_tool_dependencies(self, tool_names: Set[str]) -> Set[str]:
         """Add helper tools that make selected write tools safer to call."""
