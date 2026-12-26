@@ -116,30 +116,42 @@ _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
     r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
     r"\b(?:it|that|this|previous|last|earlier|now|everything|actions?|operations?|jobs?|steps?)\b", re.I | re.ASCII)
+_EXPLANATION = re.compile(
+    r"意思|含义|(?<!自)定义|举(?:个|一[个种])?例|比如|例如|例子|翻译|区别|解释|说明|示例|讲解|介绍|演示|怎么|怎样|如何|什么|为何|哪些|"
+    r"代表|指的是|啥|干嘛|讲讲|说说|告诉我|了解|"
+    r"\b(?:what|why|how|where|which|explain|describe|meaning|means?|define|examples?|translate|tell me|show me)\b",
+    re.I | re.ASCII)
 _INQUIRY = re.compile(
-    r"[?？]|意思|含义|(?<!自)定义|举例|翻译|区别|解释|说明|示例|讲解|介绍|演示|能否|是否|可以吗|怎么|如何|什么|为何|哪些|"
-    r"代表|指的是|啥|干嘛|讲讲|说说|告诉我|了解|(?:会|能|可以).{0,24}[吗么]|[吗呢]\s*[。!！]?$|"
-    r"\b(?:what|why|how|when|where|which|explain|describe|meaning|means?|define|example|translate|tell me|show me|"
-    r"(?:can|could|would|should|will|do|does|is)\s+(?:you|i|it|this|there|the|undo|redo))\b", re.I | re.ASCII)
+    r"[?？]|能否|是否|我想问|([会能可行好对])不\1|有没有|(?:会|能|可以).{0,24}[吗么]|[吗呢]\s*[。!！]?$|"
+    r"\b(?:can|could|would|should|will|do|does|is)\s+(?:you|i|it|this|that|there|the|undo|redo)\b",
+    re.I | re.ASCII)
+# An independent check of understanding can qualify a pending request.
+# It cannot turn a question into an instruction or supply consent.
+_UNDERSTANDING = re.compile(
+    r"[,，;；。.!！\n]\s*(?:(?:你|都|这样|说)?(?:听懂|明白|理解|清楚)了?[吗么]?|"
+    r"(?:is (?:that|this|it) |are (?:we|you) )?(?:clear(?: to you)?|understood)|(?:do you )?understand|got it)"
+    r"\s*[?？]?\s*$", re.I)
+_NAME = re.compile(
+    r"((?:命名为|名为|参数名为|\b(?:named|identifier|label)\s+)\s*)[a-z_]\w*\b", re.I | re.ASCII)
 _NEGATED_CONTROL = re.compile(r"(?:别|不要|不用|不必|不能|不想|不准|勿|不|没(?:有)?(?:说|要)|do not|don['’]t|never)(?:再)?\s*$", re.I)
 _IDENTIFIER = re.compile(r"(?:命名|名为|改名|叫|标识符|变量|参数名|named?|identifier|label|[=:])\s*(?:为|成|is|to)?\s*$", re.I)
 _TAIL = re.compile(r"(?:一下|下去|来|下|住|掉|这里?|一停|执行|操作|继续|处理|运行|做|进行|了|吧|啊|呀|啦|哈|呢|嘛|呗|哦|先|please|for now|\s)*$", re.I)
 
 
-def _plan_intent(original, plain, inquiry):
+def _plan_intent(original, plain):
     """Resolve authority from the whole turn, then classify any remaining conditions."""
     command = " ".join(original.split()).rstrip("。.!！ ")
     if _CONSENT.fullmatch(command):
         return "approve_plan"
     if _PLAN.search(command) and _EXECUTE.fullmatch(command):
         return "execute_plan"
-    text = _PARAMETER_TEST.sub("", _PATH.sub(" target ", plain).strip()).rstrip("。.!！ ")
+    text = _PARAMETER_TEST.sub("", plain).rstrip("。.!！ ")
     if not _QUOTE.search(original) and _REPLACE.fullmatch(" ".join(text.split())):
         return "replace_plan"
     # Check all clauses before interpreting an execution verb. A fact check
     # can precede or follow the edit, but it cannot satisfy an external gate.
     parts = []
-    verifying = approval = fulfilled = action = unclear = gated_action = False
+    verifying = approval = fulfilled = action = unclear = gated_action = asking = False
     # A temporal link is not evidence of completion, even when its left
     # side resembles a completed event after splitting the sentence.
     conditional = re.search(r"(?:之?后|以后|了)\s*再|等.{1,24}后", text)
@@ -152,6 +164,16 @@ def _plan_intent(original, plain, inquiry):
         parts.append(part)
         fact = _VERIFY.match(part)
         gate = _DEPENDENCY.search(part, fact.end() if fact else 0)
+        # Embedded questions belong to their own instruction. Only a final
+        # punctuation mark can extend a polite request across the next step.
+        if gate and _ASK_FIRST.search(part):
+            asking = True
+        else:
+            scope = part.replace("是否", "") if fact else part
+            if asking and _action_request(part, has_target=verifying):
+                scope = scope.rstrip("?？")
+            if _INQUIRY.search(scope):
+                return "answer"
         if gate:
             approval = True
             gated_action |= bool(_action_request(part[:gate.start()].strip(), has_target=verifying))
@@ -163,8 +185,7 @@ def _plan_intent(original, plain, inquiry):
             unclear = True
     # An approval word alone is not a request for a plan. Distinguish a
     # request to ask the user first from a question about how an edit works.
-    asking = approval and _ASK_FIRST.search(text)
-    if inquiry and not verifying and not asking:
+    if _EXPLANATION.search(plain):
         return "answer"
     if approval and not (action or gated_action or any(
             _EXECUTE.match(part)
@@ -200,7 +221,7 @@ def _plan_intent(original, plain, inquiry):
             draft = True
         if _EXECUTE.fullmatch(part):
             execute = True
-    if (not approval and inquiry) or re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
+    if re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
         return "query"
     if _DRAFT_ONLY.search(text):
         return "draft"
@@ -221,16 +242,24 @@ def task_intent(text):
     """Classify live user text only. A pause or ambiguous undo stops pending writes."""
     if not isinstance(text, str):
         return ""
-    history = _HISTORY.search(text)
+    # Mask names for language recognition only. Keep the original command for
+    # full-match consent/history checks and exact target restrictions.
+    visible = _NAME.sub(r"\1target", _PATH.sub(" target ", text))
+    history = _HISTORY.search(visible)
     if history and _HISTORY_COMMAND.fullmatch(" ".join(text.split()).rstrip("。.!！ ")):
         return "redo" if history.group().lower() in ("重做", "redo") else "undo"
-    plain = _QUOTE.sub(" ", text).strip()
-    inquiry = _INQUIRY.search(plain)
-    plan = _plan_intent(text, plain, inquiry)
-    if not plan and _PLAN.search(text) and not _PLAN.search(plain):
+    plain = _QUOTE.sub(" ", visible).strip()
+    body = _UNDERSTANDING.sub("", plain).rstrip()
+    plan = _plan_intent(text, body)
+    if body != plain and plan not in {"confirm_plan", "draft", "no_plan"}:
+        plan = "answer"
+    if not plan and _PLAN.search(visible) and not _PLAN.search(plain):
         plan = "query"
-    for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
+    inquiry = plan == "answer" or _INQUIRY.search(plain)
+    for clause in re.split(r"[,，;；。.!！\n]|(?<=[?？])|\bbut\b|但是?|而是", plain):
         clause = clause.strip()
+        if inquiry and (_EXPLANATION.search(clause) or _INQUIRY.search(clause)):
+            return "query" if _CONTROL.search(visible) else plan
         if re.fullmatch(r"(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等|别了|不弄了)[啊吧哈呀]?", clause):
             return "pause"
         for match in _CONTROL.finditer(clause):
@@ -250,9 +279,9 @@ def task_intent(text):
                     return "clarify"
             elif _TAIL.fullmatch(after) or _RETRACT.search(after):
                 return "pause"
-    if history and not _HISTORY.search(plain) and not _IDENTIFIER.search(text[:history.start()].rstrip("“「‘\"'\x60")):
+    if history and not _HISTORY.search(plain) and not _IDENTIFIER.search(visible[:history.start()].rstrip("“「‘\"'\x60")):
         return "query"
-    if (inquiry or not plain) and _CONTROL.search(text):
+    if (inquiry or not plain) and _CONTROL.search(visible):
         return "query"
     return plan
 
@@ -352,12 +381,12 @@ def new_user_goal(text, *, intent=None):
     if intent != "no_plan":
         return intent in IMMEDIATE_INTENTS
     # A plan refusal is not a veto on a separate, immediately requested edit.
-    other = ", ".join(part for part in _PATH_CLAUSE.split(text) if not _PLAN.search(part))
+    other = ", ".join(part for part in _PATH_CLAUSE.split(_PATH.sub(" target ", text)) if not _PLAN.search(part))
     return bool(other.strip(", ") and task_intent(other) == "edit")
 
 
 def _action_request(part, *, has_target):
-    if _NEGATION.search(part) or _READ_ONLY.search(part) or _INQUIRY.search(part):
+    if _NEGATION.search(part) or _READ_ONLY.search(part):
         return False
     # Temporal modifiers bind the proposed edit, not a historical reference
     # in a separate clause. An unbound pronoun cannot supply a target.
@@ -404,7 +433,7 @@ _VERBS = {
 }
 _ACTIONS = {key: re.compile(value, re.I) for key, value in _VERBS.items()}
 _GENERAL = re.compile(r"编辑|写入|动|碰|改|调整|操作|执行|变化|变更|edit|change|modify|write|touch", re.I)
-_PATH = re.compile(r"(?<![\w./])/(?:obj|stage|mat|out|tasks|ch|img|cop|shop)(?:/\w+)*(?![\w/.*?%-])", re.ASCII)
+_PATH = re.compile(r"(?<![\w./])/(?:obj|stage|mat|out|tasks|ch|img|cop|shop)(?:/\w+)*(?![\w/*?%-]|\.(?=\S))", re.ASCII)
 _CREATORS = {
     "create_node", "create_wrangle_node", "create_nodes_batch", "create_named_null",
     "create_object_merges_batch", "copy_node", "create_network_box", "build_fx_study",
@@ -531,12 +560,13 @@ def restrictions(user_message, *, intent=None):
         denied.add("create_plan")
     clauses = (_PATH_CLAUSE if _PATH.search(user_message) else _CLAUSE).split(user_message)
     for clause in clauses:
-        negative = _NEGATION.search(clause)
+        action = _PATH.sub(" ", clause)
+        negative = _NEGATION.search(action)
         if not negative:
-            if _READ_ONLY.search(clause):
+            if _READ_ONLY.search(action):
                 # "Only inspect the camera, then create a node" limits the
                 # inspection clause. A global read-only instruction still wins.
-                if re.search(r"只读|\bread[ -]?only\b", clause, re.I | re.ASCII):
+                if re.search(r"只读|\bread[ -]?only\b", action, re.I | re.ASCII):
                     denied.add("*")
                     continue
                 other = " ".join(c for c in clauses if not _NEGATION.search(c)
@@ -545,7 +575,7 @@ def restrictions(user_message, *, intent=None):
                 denied.update((set(_ACTIONS) | {"unknown", "edit"}) - explicit)
             continue
         paths = _PATH.findall(clause)
-        target = _PATH.sub(" ", clause[negative.end():]).strip()
+        target = action[negative.end():].strip()
         blocked = {key for key, pattern in _ACTIONS.items() if pattern.search(target)}
         if intent == "no_plan" and _PLAN.search(target) and not paths:
             # "Do not create a plan" does not prohibit a separate node creation.
