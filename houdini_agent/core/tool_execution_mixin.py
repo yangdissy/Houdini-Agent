@@ -628,7 +628,11 @@ class ToolExecutionMixin:
         仅用于不依赖 hou 模块的工具，如 execute_shell、search_local_doc 等。
         """
         try:
-            return self.mcp.execute_tool(tool_name, kwargs, mode=self._registry_execution_mode())
+            mode = self._registry_execution_mode()
+            if tool_name == "execute_shell":
+                session = getattr(self, "_agent_session_id", None) or getattr(self, "_session_id", None)
+                return self.mcp.execute_tool(tool_name, kwargs, mode=mode, shell_session=session)
+            return self.mcp.execute_tool(tool_name, kwargs, mode=mode)
         except Exception as e:
             import traceback
             return {"success": False, "error": tr('ai.bg_exec_err', f"{e}\n{traceback.format_exc()[:300]}")}

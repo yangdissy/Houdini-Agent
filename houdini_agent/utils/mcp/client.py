@@ -365,6 +365,7 @@ class HoudiniMCP:
     # 使用 OrderedDict 实现 LRU，上限 _TOOL_PAGE_CACHE_MAX 条，防止内存无限增长
     _tool_page_cache: OrderedDict = OrderedDict()
     _tool_page_lock = threading.Lock()
+    _SHELL_PAGE_TTL = 300.0
     _TOOL_PAGE_LINES = 50       # 每页行数
     _TOOL_PAGE_CACHE_MAX = 100  # 最多缓存 100 条分页结果
 
@@ -6846,7 +6847,33 @@ class HoudiniMCP:
                 return f"安全拦截: {msg}\n命令: {command}\n如确需执行，请在系统终端中手动运行。"
         return None
 
-    def _tool_execute_shell(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _shell_page(self, key, page, hint):
+        """Reserve page one, or read a completed result without starting a process."""
+        with self._tool_page_lock:
+            cache = self._tool_page_cache
+            entry = cache.pop(key, None)
+            if page == 1:
+                # A newer invocation invalidates an older result immediately.
+                ticket = object()
+                cache[key] = ticket
+                while len(cache) > self._TOOL_PAGE_CACHE_MAX:
+                    cache.pop(next(iter(cache)))
+                return ticket
+            if isinstance(entry, tuple):
+                expires, success, pages = entry
+                if time.monotonic() < expires:
+                    cache[key] = entry
+                    if page > pages.total_pages:
+                        return {"success": False, "error": f"页码超出范围，共 {pages.total_pages} 页。未执行命令。"}
+                    return {"success": success, "result": pages.render(hint, page)}
+            elif entry is not None:
+                cache[key] = entry  # still running, keep its publication ticket
+        return {"success": False, "error": (
+            "未找到匹配的 Shell 分页结果，结果可能已过期或尚未完成。未执行命令。"
+            "请核对原命令、工作目录和超时设置；如需重新执行，请明确发起 page=1 的新请求。"
+        )}
+
+    def _tool_execute_shell(self, args: Dict[str, Any], *, scope=None) -> Dict[str, Any]:
         """在系统 Shell 中执行命令（沙盒环境）
         
         ★ v1.4.4 改进：使用 Popen + 轮询替代 subprocess.run
@@ -6857,34 +6884,36 @@ class HoudiniMCP:
         import subprocess
         import hashlib
 
-        command = args.get("command", "").strip()
-        if not command:
+        page = args.get("page", 1)
+        if type(page) is not int or page < 1:
+            return {"success": False, "error": "page 必须是正整数，未执行命令。"}
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
             return {"success": False, "error": "缺少 command 参数"}
+        command = command.strip()
+        requested_timeout = args.get("timeout", 30)
+        if type(requested_timeout) is not int or requested_timeout < 1:
+            return {"success": False, "error": "timeout 必须是正整数，未执行命令。"}
+        timeout = min(requested_timeout, 120)
 
-        page = int(args.get("page", 1))
-        timeout = min(int(args.get("timeout", 30)), 120)  # 最大 120 秒
-
-        # 工作目录同时参与分页身份，避免相同命令在不同目录串页。
         cwd = args.get("cwd", "")
-        if not cwd:
-            cwd = str(Path(__file__).parent.parent.parent.parent)
-        cwd = os.path.normcase(os.path.abspath(cwd))
+        if not isinstance(cwd, str):
+            return {"success": False, "error": "cwd 必须是字符串，未执行命令。"}
+        cwd = os.path.normcase(os.path.abspath(cwd or str(Path(__file__).parent.parent.parent.parent)))
         if not os.path.isdir(cwd):
             return {"success": False, "error": f"工作目录不存在: {cwd}"}
-
-        # 分页快速路径
-        cache_identity = json.dumps([command, cwd], ensure_ascii=False, separators=(",", ":"))
-        cmd_hash = hashlib.md5(cache_identity.encode("utf-8")).hexdigest()[:12]
-        cache_key = f"shell:{cmd_hash}"
-        hint = f'execute_shell(command="...同上...", page={page})'
-        cached = self._cached_page(cache_key, hint, page)
-        if cached:
-            return cached
-
-        # 安全检查
         security_msg = self._check_shell_security(command)
         if security_msg:
             return {"success": False, "error": security_msg}
+
+        # Session and mode come from the dispatcher, never from tool arguments.
+        owner = self.__dict__.setdefault("_shell_cache_owner", object())
+        identity = json.dumps([command, cwd, requested_timeout, getattr(self, "_username", None), scope])
+        cache_key = ("shell", owner, hashlib.sha256(identity.encode("ascii")).digest())
+        hint = f"execute_shell(保留原 command、cwd 和 timeout, page={page})"
+        ticket = self._shell_page(cache_key, page, hint)
+        if page > 1:
+            return ticket
 
         # ★ 获取停止事件引用（从 AIClient 传入，用于检测用户中断）
         stop_event = getattr(self, '_stop_event', None)
@@ -6997,8 +7026,12 @@ class HoudiniMCP:
             full_text = "\n".join(parts)
 
             success = proc.returncode == 0
-            return {"success": success, "result": self._paginate_tool_result(
-                full_text, cache_key, hint, page)}
+            pages = _ToolPages(full_text, self._TOOL_PAGE_LINES)
+            with self._tool_page_lock:
+                if self._tool_page_cache.get(cache_key) is ticket:
+                    expires = time.monotonic() + self._SHELL_PAGE_TTL
+                    self._tool_page_cache[cache_key] = (expires, success, pages)
+            return {"success": success, "result": pages.render(hint, page)}
 
         except Exception as e:
             if proc and proc.poll() is None:
@@ -7815,7 +7848,8 @@ class HoudiniMCP:
 
         return "\n\n".join(parts)
 
-    def execute_tool(self, tool_name: str, arguments: Dict[str, Any], mode: str = "agent") -> Dict[str, Any]:
+    def execute_tool(self, tool_name: str, arguments: Dict[str, Any], mode: str = "agent",
+                     *, shell_session: Optional[str] = None) -> Dict[str, Any]:
         """执行工具调用 - AI Agent 的统一工具入口（基于分派表）
         
         Args:
@@ -7882,7 +7916,10 @@ class HoudiniMCP:
         
         try:
             with self._undo_group(tool_name, arguments):
-                result = handler(arguments)
+                if handler_name == "_tool_execute_shell":
+                    result = handler(arguments, scope=(mode, shell_session))
+                else:
+                    result = handler(arguments)
             # 工具返回失败时，自动附加用法提示
             if not result.get("success") and result.get("error"):
                 result["error"] = self._append_usage_hint(tool_name, result["error"], result.get("error_code", ""))

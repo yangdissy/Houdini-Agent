@@ -78,7 +78,7 @@ class ExecuteShellTest(unittest.TestCase):
 
     def test_pagination_cache_is_isolated_by_cwd(self):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            command = f'{sys.executable} -c "import os;print(os.getcwd()+chr(120)*20000)"'
+            command = f'{sys.executable} -c "import os;print((os.getcwd()+chr(10))*80+chr(120)*20000)"'
             first_page = self.client._tool_execute_shell({"command": command, "cwd": first, "page": 1})
             second_page = self.client._tool_execute_shell({"command": command, "cwd": second, "page": 1})
 
@@ -87,6 +87,10 @@ class ExecuteShellTest(unittest.TestCase):
 
         self.assertTrue(first_page["success"])
         self.assertTrue(second_page["success"])
+        self.assertTrue(first_continuation["success"])
+        self.assertTrue(second_continuation["success"])
+        self.assertIn(first.lower(), first_continuation["result"].lower())
+        self.assertIn(second.lower(), second_continuation["result"].lower())
         self.assertNotEqual(first_continuation["result"], second_continuation["result"])
 
 
