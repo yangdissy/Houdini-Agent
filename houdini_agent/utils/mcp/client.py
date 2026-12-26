@@ -4162,6 +4162,37 @@ class HoudiniMCP:
             report["scene_consistency"] = "unknown"
         return completed, report
 
+    @staticmethod
+    def _cook_requested_target(node, force):
+        """Only explicit cook_node may temporarily lift Manual for this target."""
+        original = hou.updateModeSetting()
+        if original != hou.updateMode.Manual or (not force and node.needsToCook() is False):
+            node.cook(force=force)
+            return
+
+        # Manual can silently skip even force=True. Defer viewer redraw until
+        # Manual is restored. Headless hython maps OnMouseUp to AutoUpdate
+        # and cannot construct a RedrawBlock.
+        ui = hou.isUIAvailable()
+        temporary = hou.updateMode.OnMouseUp if ui else hou.updateMode.AutoUpdate
+        with hou.RedrawBlock() if ui else contextlib.nullcontext():
+            try:
+                hou.setUpdateMode(temporary)
+                if hou.updateModeSetting() != temporary:
+                    raise RuntimeError("临时更新模式未生效，未执行 cook")
+                node.cook(force=force)
+            finally:
+                # Retry restoration only, never repeat the requested cook.
+                for attempt in range(2):
+                    try:
+                        hou.setUpdateMode(original)
+                        if hou.updateModeSetting() == original:
+                            break
+                        raise RuntimeError("更新模式与原值不符")
+                    except Exception as restore:
+                        if attempt:
+                            raise RuntimeError(f"未能恢复原 Update Mode: {restore}") from restore
+
     def cook_node(self, node_path: str, force: bool = False) -> Tuple[bool, Dict[str, Any]]:
         """Cook 节点并返回 cook 后诊断。
 
@@ -4208,7 +4239,8 @@ class HoudiniMCP:
                     except Exception:
                         pass
 
-            node.cook(force=bool(force))
+            before = node.cookCount() if force else None
+            self._cook_requested_target(node, bool(force))
             steps.append("cook")
             data = {
                 "path": node.path(),
@@ -4218,6 +4250,10 @@ class HoudiniMCP:
                 "warnings": list(node.warnings()) if hasattr(node, "warnings") else [],
                 "messages": list(node.messages()) if hasattr(node, "messages") else [],
             }
+            if data["errors"]:
+                return False, dict(data, error="Cook 失败: " + "\n".join(data["errors"]))
+            if node.needsToCook() is not False or (force and node.cookCount() <= before):
+                return False, dict(data, error="无法确认目标节点已完成本次 cook")
             return True, data
         except Exception as exc:
             return False, {"error": f"Cook 失败: {exc}", "steps": steps}
@@ -6213,7 +6249,7 @@ class HoudiniMCP:
         ok, data = self.cook_node(node_path, bool(args.get("force", False)))
         if ok:
             return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "Cook 节点失败"))}
+        return {"success": False, "error": str(data.get("error", "Cook 节点失败")), "data": data}
 
     def _tool_delete_node(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -7881,17 +7917,27 @@ class HoudiniMCP:
             )
         except Exception:
             use_undo = False
+        group = None
         if (use_undo and threading.current_thread() is threading.main_thread()
                 and hou is not None and hasattr(hou, "undos")):
             try:
-                with hou.undos.group(f"Agent: {tool_name}"):
-                    yield
-                return
+                group = hou.undos.group(f"Agent: {tool_name}")
+                group.__enter__()
             except Exception:
-                # undos.group 在某些上下文（如非主线程 / hython）下不可用，
-                # 回退到不分组执行，不影响功能。
-                pass
-        yield
+                # Only failure to open a group permits ungrouped execution.
+                group = None
+        try:
+            yield
+        except BaseException as original:
+            if group is not None:
+                try:
+                    group.__exit__(*sys.exc_info())
+                except Exception as cleanup:
+                    raise original from cleanup
+            raise
+        else:
+            if group is not None:
+                group.__exit__(None, None, None)
 
     @staticmethod
     def _cook_and_report(node: Any, force: bool = True) -> Dict[str, Any]:
