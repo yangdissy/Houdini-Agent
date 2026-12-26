@@ -5,13 +5,15 @@ from typing import NamedTuple
 
 # Do not confuse a request to stop a profiler or clear a selection with
 # withdrawal of the current task. Match task references and standalone stops.
+_TASK_REF = r"(?:刚才|刚刚|前面|之前|上面|原来|[上本这那]一?[轮次条件步项]|(?:当前|[上这那]个)(?=的?(?:事|任务|计划|请求|指令|操作|方案|了|$)))"
 _WITHDRAW = re.compile(
-    r"(?<!计)算了|不(?:用|需要|要)了|打住|到此为止|就到这[里儿]?|先放一?放|"
+    r"(?<![计估])算了|不(?:用|需要|要)了|打住|到此为止|就到这[里儿]?|先放一?放|"
+    r"^(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等)[啊吧哈]?$|"
     r"(?:别|不要|不用|不再|不必|无需|不想|不需要|不)(?:再)?(?:往下)?(?:继续|做|干|执行|操作|往下|弄|搞|进行)"
-    r"(?:下去|做|执行|操作|这件事|这个任务|这个|那个|了|吧|啊|啦|哈)*\s*$|"
+    rf"(?:下去|做|执行|操作)?(?:{_TASK_REF}的?(?:事|任务|计划|请求|指令|操作|方案)?)?[了吧啊啦哈]*$|"
     r"(?:取消|撤回|暂停|停止|中止|终止|停下?|停一停)"
     r"(?:一下|下来|住|掉|了|吧|啊|啦|哈|执行|操作|继续|处理|任务|计划|请求|指令|工作|运行|这件事|\s)*$|"
-    r"(?:取消|撤回|暂停|停止|中止|终止)\s*(?:刚才|前面|之前|上面|上一|当前|本次|这次|这个|原来)|"
+    rf"(?:取消|撤回|暂停|停止|中止|终止)\s*{_TASK_REF}|"
     r"(?<!/)\b(?:never\s*mind|forget it|call it off|(?:do not|don['’]t)\s+(?:continue|proceed|go ahead)|"
     r"(?:stop|cancel|pause|abort|withdraw)(?:\s+(?:it|that|this|the|my|current|previous|last|task|request|plan|operation|now|please))*)\s*$",
     re.I | re.ASCII)
@@ -29,7 +31,7 @@ def withdraws_task(text):
 
 _NEGATION = re.compile(
     r"(?<!要)不要|不是|不准|不许|不允许|不可以|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
-    r"(?<![特分区识类级])别|不(?=新?建|创|加|搭|添|做|删|连|接|改|动|碰|保存|写|执行|运行)|"
+    r"(?<![特分区识类级])别|不(?=新?建|创|加|搭|添|做|删|连|接|修?改|调整|动|碰|保存|写|执行|运行)|"
     r"\b(?:do\s+not|don['’]t|never|no|without|avoid|must\s+not)\b", re.I | re.ASCII)
 _CLAUSE = re.compile(
     r"[,，;；。!！?？\n]|但是?|不过|而是|然后|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"

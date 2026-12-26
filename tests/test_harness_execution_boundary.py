@@ -233,6 +233,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             previous = "给两个节点连线"
             for text in ("算了，先看一下报错", "之前的先取消", "先暂停吧", "还是不用继续了",
                          "刚才那件事不做了", "先停一下", "别再往下做了", "撤回刚才的要求",
+                         "取消本轮", "不要继续上个任务", "先别做刚才的事", "先等等",
                          "Cancel the previous task", "never mind"):
                 tab._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="好")]
                 events = request(text, hash(previous))
@@ -296,8 +297,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
     def test_scope_checks_both_connection_endpoints_and_does_not_infer_subtrees(self):
         tab, request, load = self._offline_request()
-        request("别碰 /obj/geo，把 /obj/geo2 的 tx 改成 10")
+        request("不修改 /obj/geo，把 /obj/geo2 的 tx 改成 10")
         self.assertTrue(load("set_node_parameter")["success"])
+        self.assertFalse(tab._execute_tool_with_todo(
+            "set_node_parameter", node_path="/obj/geo", param_name="tx", value=10)["success"])
         self.assertTrue(tab._execute_tool_with_todo(
             "set_node_parameter", node_path="/obj/geo2", param_name="tx", value=10)["success"])
         request("不要连接 /obj/A，连接 /obj/B 和 /obj/C")
@@ -310,7 +313,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
     def test_task_withdrawal_is_distinct_from_specific_stop_or_confirmation(self):
         from houdini_agent.core.turn_constraints import withdraws_task
-        for text in ("停止性能分析", "取消选中节点", "不要停止", "do not cancel", "检查 /obj/stop", "不要做删除操作"):
+        for text in ("停止性能分析", "停止当前性能分析", "取消选中节点", "不要停止", "do not cancel",
+                     "检查 /obj/stop", "不要做删除操作"):
             self.assertFalse(withdraws_task(text), text)
         tab, request, _ = self._offline_request()
         tab._confirm_mode = True
