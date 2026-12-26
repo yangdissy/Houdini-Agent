@@ -3,11 +3,53 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from random import Random
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from houdini_agent.utils.mcp import hou_core
 from houdini_agent.utils.mcp.client import HoudiniMCP
 from houdini_agent.utils.tool_registry import ToolRegistry
+
+
+def test_batch_catalog_is_local_to_one_validation_and_category():
+    sop, obj = Mock(), Mock()
+    sop.name.return_value, obj.name.return_value = "Sop", "Object"
+    sop.nodeTypes.return_value = dict.fromkeys(["cache::2.0", "cache::3.0"])
+    obj.nodeTypes.return_value = {"cache": None}
+    plan = dict(parent_path="/obj", dry_run=True, nodes=[
+        {"type": hint} for hint in ("Sop/cache", "Sop/cache", "Object/cache", "Sop/cache")
+    ])
+    with patch("houdini_agent.utils.mcp.client.hou") as host:
+        host.nodeTypeCategories.return_value = {"Sop": sop, "Object": obj}
+        parent = host.node.return_value
+        parent.childTypeCategory.return_value = obj
+        client = HoudiniMCP()
+        ok, text = client.create_network(plan)
+        assert ok and "Sop/cache::2.0, Sop/cache::2.0, Object/cache, Sop/cache::2.0" in text
+        assert sop.nodeTypes.call_count == 2 and obj.nodeTypes.call_count == 1
+        sop.nodeTypes.return_value["cache"] = None
+        assert "cache::" not in client.create_network(plan)[1]
+        sop.nodeTypes.side_effect = [RuntimeError("unavailable"), {}, {}]
+        ok, text = client.create_network(plan)
+        assert not ok and "unavailable" in text and text.count("中不存在") == 2
+        parent.createNode.assert_not_called()
+
+
+def test_batch_rolls_back_in_reverse_creation_order():
+    with patch("houdini_agent.utils.mcp.client.hou") as host, patch.object(hou_core, "layout_nodes"):
+        parent = host.node.return_value
+        category = parent.childTypeCategory.return_value
+        category.name.return_value = "Sop"
+        category.nodeTypes.return_value = {"null": None}
+        first, second = Mock(), Mock()
+        parent.createNode.side_effect = [first, second]
+        second.setSelected.side_effect = RuntimeError("selection failed")
+        destroyed = []
+        first.destroy.side_effect = lambda: destroyed.append("z")
+        second.destroy.side_effect = lambda: destroyed.append("a")
+        plan = dict(parent_path="/obj/geo", nodes=[dict(type="null", id=n) for n in ("z", "a")])
+        ok, message = HoudiniMCP().create_network(plan)
+        assert not ok and "selection failed" in message
+        assert destroyed == ["a", "z"]
 
 
 def test_search_materializes_only_winners_and_sees_live_changes():

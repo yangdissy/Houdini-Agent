@@ -253,6 +253,13 @@ def _create_without_init(network, clean_type, safe_name):
     )
 
 
+def _create_empty_geo(network):
+    """Avoid recursive OnCreated and skip default children in automatic containers."""
+    return network.createNode(
+        "geo", None, run_init_scripts=False, load_contents=False, exact_type_name=True,
+    )
+
+
 def _home_to_selection():
     try:
         editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
@@ -3336,8 +3343,8 @@ class HoudiniMCP:
         existing_child_names = (
             set() if _will_auto_container else {child.name() for child in network.children()}
         )
-        spec_ids_seen: List[str] = []
-        spec_id_to_label: Dict[str, str] = {}  # 校验通过的 id -> 给 connections 用
+        valid_ids = {}  # 保留声明顺序，用于重复检测和连接错误提示
+        catalog_category = None
         validated_types: List[str] = []
 
         for idx, spec in enumerate(node_specs):
@@ -3356,42 +3363,38 @@ class HoudiniMCP:
             desired_cat = self._desired_category_from_hint(type_hint, network)
             if desired_cat is None:
                 desired_cat = network.childTypeCategory() if network else None
-            resolved = None
-            if desired_cat is not None:
-                try:
-                    node_types = desired_cat.nodeTypes()
-                    # 精确匹配
-                    if clean_type in node_types:
-                        resolved = clean_type
-                    else:
-                        # 带版本号的匹配（如 'filecache' → 'filecache::2.0'）
-                        for nt_name in node_types:
-                            base = nt_name.split("::", 1)[0]
-                            if base == clean_type:
-                                resolved = nt_name
-                                break
-                        if resolved is None:
-                            close = get_close_matches(
-                                clean_type, list(node_types.keys()), n=3, cutoff=0.5)
-                            hint = f"，建议: {', '.join(close)}" if close else ""
-                            validation_errors.append(
-                                f"{label} 节点类型 '{type_hint}' 在 {desired_cat.name()} "
-                                f"中不存在{hint}（用 search_node_types 查询）")
-                            continue
-                except Exception as exc:
-                    validation_errors.append(f"{label} 解析类型失败: {exc}")
-                    continue
-            else:
+            if desired_cat is None:
                 validation_errors.append(f"{label} 无法识别节点类别: {type_hint}")
+                continue
+            try:
+                # 仅在本次只读预校验中复用同一类别的目录，切换类别或重新提交都重新读取。
+                if desired_cat is not catalog_category:
+                    node_types = desired_cat.nodeTypes()
+                    catalog_category = desired_cat
+                    versions = {}
+                resolved = clean_type
+                if clean_type not in node_types:
+                    if clean_type not in versions:
+                        versions[clean_type] = next(
+                            (name for name in node_types if name.split("::", 1)[0] == clean_type), None)
+                    resolved = versions[clean_type]
+                    if resolved is None:
+                        close = get_close_matches(clean_type, list(node_types.keys()), n=3, cutoff=0.5)
+                        hint = f"，建议: {', '.join(close)}" if close else ""
+                        validation_errors.append(
+                            f"{label} 节点类型 '{type_hint}' 在 {desired_cat.name()} "
+                            f"中不存在{hint}（用 search_node_types 查询）")
+                        continue
+            except Exception as exc:
+                validation_errors.append(f"{label} 解析类型失败: {exc}")
                 continue
             validated_types.append(f"{desired_cat.name()}/{resolved}")
 
             # id 重复检查
-            if node_id in spec_ids_seen:
+            if node_id in valid_ids:
                 validation_errors.append(f"{label} id 在 nodes 内重复")
             else:
-                spec_ids_seen.append(node_id)
-                spec_id_to_label[node_id] = label
+                valid_ids[node_id] = None
 
             # 显式 name 与父网络下已有节点重名 → 报错
             wanted_name = spec.get("name")
@@ -3408,12 +3411,12 @@ class HoudiniMCP:
             src_id = conn.get("from") or conn.get("src")
             dst_id = conn.get("to") or conn.get("dst")
             missing = []
-            if not src_id or src_id not in spec_id_to_label:
+            if not src_id or src_id not in valid_ids:
                 missing.append(f"from='{src_id}'")
-            if not dst_id or dst_id not in spec_id_to_label:
+            if not dst_id or dst_id not in valid_ids:
                 missing.append(f"to='{dst_id}'")
             if missing:
-                available = ", ".join(spec_id_to_label.keys()) or "(无)"
+                available = ", ".join(valid_ids.keys()) or "(无)"
                 validation_errors.append(
                     f"connections[{cidx}] 端点不在 nodes 内: {', '.join(missing)}；"
                     f"可用 id: {available}")
@@ -3425,12 +3428,11 @@ class HoudiniMCP:
 
         if dry_run:
             return True, (
-                f"dry_run 通过：{len(spec_ids_seen)} 个节点 / {len(connections_in)} 个连接\n"
+                f"dry_run 通过：{len(valid_ids)} 个节点 / {len(connections_in)} 个连接\n"
                 f"已校验类型: {', '.join(validated_types)}\n"
                 f"父网络: {network.path()}")
 
         created: Dict[str, Any] = {}
-        creation_order: List[str] = []
         messages: List[str] = []
         node_errors: List[str] = []  # 节点级硬失败，决定最终 success
         
@@ -3447,14 +3449,7 @@ class HoudiniMCP:
             
             if has_sop_node and current_cat_name.startswith("object"):
                 try:
-                    # run_init_scripts=False 防止 OnCreated 递归导致崩溃
-                    auto_container = network.createNode(
-                        "geo",
-                        None,
-                        run_init_scripts=False,
-                        load_contents=False,
-                        exact_type_name=True,
-                    )
+                    auto_container = _create_empty_geo(network)
                     auto_container.moveToGoodPosition()
                     messages.append(f"自动创建容器: {auto_container.name()}")
                     network = auto_container
@@ -3533,7 +3528,7 @@ class HoudiniMCP:
                             )
                 
                 created[node_id] = new_node
-                creation_order.append(node_id)
+                last_node = new_node
             
             # 建立连接
             connections = plan.get("connections", [])
@@ -3585,11 +3580,7 @@ class HoudiniMCP:
                             anchor_position = (float(center[0]), float(center[1]))
                     except Exception:
                         anchor_position = None
-                    created_paths = [
-                        created[nid].path()
-                        for nid in creation_order
-                        if nid in created and created[nid]
-                    ]
+                    created_paths = [node.path() for node in created.values() if node]
                     hou_core.layout_nodes(
                         parent_path=network.path(),
                         node_paths=created_paths,
@@ -3599,16 +3590,14 @@ class HoudiniMCP:
                     )
                 except Exception:
                     pass  # 布局失败不影响节点创建结果
-                if creation_order:
-                    last_node = created[creation_order[-1]]
-                    last_node.setSelected(True, clear_all_selected=True)
-                    try:
-                        last_node.setDisplayFlag(True)
-                        last_node.setRenderFlag(True)
-                    except Exception:
-                        pass
-            
-            summary = ", ".join(created[nid].path() for nid in creation_order if nid in created)
+                last_node.setSelected(True, clear_all_selected=True)
+                try:
+                    last_node.setDisplayFlag(True)
+                    last_node.setRenderFlag(True)
+                except Exception:
+                    pass
+
+            summary = ", ".join(node.path() for node in created.values())
             has_hard_errors = bool(node_errors) or bool(connection_errors)
 
             if not created:
@@ -3620,14 +3609,14 @@ class HoudiniMCP:
             undo_nodes = plan.get('_undo_nodes')
             if undo_nodes is not None:
                 try:
-                    undo_nodes.extend([{'path': created[nid].path(), 'session_id': created[nid].sessionId()}
-                                       for nid in creation_order])
+                    undo_nodes.extend([{'path': node.path(), 'session_id': node.sessionId()}
+                                       for node in created.values()])
                 except Exception:
                     pass  # 无法取得完整身份时不提供撤销，不改变建图结果
 
             if has_hard_errors:
                 # Recovery must not depend on whether every node supports an undo snapshot.
-                plan['_partial_paths'] = [created[nid].path() for nid in creation_order]
+                plan['_partial_paths'] = [node.path() for node in created.values()]
                 # 部分成功 = 整体失败：让 AI 看见问题、决定回退或继续
                 msg = (
                     f"批量创建部分失败（已创建 {len(created)} 个: {summary}）\n"
@@ -3646,9 +3635,8 @@ class HoudiniMCP:
             # 回滚：删除已创建的节点以保持场景干净
             if created:
                 print(f"[MCP Client] 创建网络异常，回滚已创建的 {len(created)} 个节点...")
-                for nid in reversed(creation_order):
+                for node in reversed(list(created.values())):
                     try:
-                        node = created.get(nid)
                         if node and node.path():
                             node.destroy()
                     except Exception:
@@ -8945,15 +8933,7 @@ class HoudiniMCP:
             if current_name.startswith("object") and desired_name.startswith("sop"):
                 try:
                     print(f"[MCP Client] 自动创建 geo 容器，从 {current_name} 到 {desired_name}")
-                    # run_init_scripts=False：不运行 OnCreated 防止递归调用崩溃
-                    # geo 容器只需要空壳，不需要默认 file1 节点
-                    container = network.createNode(
-                        "geo",
-                        None,  # 让 Houdini 自动生成名称
-                        run_init_scripts=False,
-                        load_contents=False,
-                        exact_type_name=True,
-                    )
+                    container = _create_empty_geo(network)
                     if container:
                         container.moveToGoodPosition()
                         print(f"[MCP Client] 成功创建 geo 容器: {container.path()}")

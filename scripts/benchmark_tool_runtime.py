@@ -5,6 +5,7 @@ import statistics
 import sys
 import timeit
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path.cwd()))
@@ -104,6 +105,15 @@ def main():
     measure("first + dispatch 2", lambda: first_then(2), 10)
     measure("first + dispatch 500", lambda: first_then(500), 10)
     measure("dispatch cached page", lambda: read(500), 20)
+
+    # Model a host returning a fresh mapping on each nodeTypes call.
+    types = dict.fromkeys([f"sop{i}" for i in range(1000)] + ["cache::2.0"])
+    category = SimpleNamespace(name=lambda: "Sop", nodeTypes=types.copy)
+    parent = SimpleNamespace(path=lambda: "/obj/geo", children=lambda: (), childTypeCategory=lambda: category)
+    client.hou = SimpleNamespace(node=lambda path: parent)
+    for hint in ("sop42", "cache"):
+        plan = dict(parent_path=parent.path(), nodes=[dict(type=hint) for _ in range(25)], dry_run=True)
+        measure("batch dry run " + hint, lambda: mcp.execute_tool("create_nodes_batch", plan), 10)
 
 
 if __name__ == "__main__":
