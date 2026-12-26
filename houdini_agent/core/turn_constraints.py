@@ -39,20 +39,39 @@ _PLAN = re.compile(r"计划|方案|规划|草[案稿]|起草|草拟|拟[定订]|
 # construction in the same position is not an instruction to the agent.
 _VERIFY = re.compile(
     r"^(?:(?:请|麻烦|帮我|替我|先|你|仅|只|最后|也|\s)*(?:确认|核对|核实|复查|检查)(?:一下|下)?\s*"
-    r"(?=(?:当前|这个|该|选中|其|的|是否|新|修改后的|\s)*(?:场景|节点|参数|数值|值|结果|属性|选区|路径|帧|[trs][xyz]))|"
+    r"(?=(?:当前|这个|该|选中|其|的|是否|新|修改后的|target|\s)*(?:场景|节点|参数|数值|值|结果|错误|报错|属性|选区|路径|帧|[trs][xyz]))|"
     r"(?:(?:can|could|would) you )?(?:please |first |just |only |finally )*(?:confirm|verify|review|check)\s+"
     r"(?=(?:(?:whether|that|the|its|this|current|selected|actual|new|updated)\s+)*(?:scene|parameters?|parms?|values?|results?|nodes?|selection|frame|scale|transform|[trs][xyz])\b))",
     re.I | re.ASCII)
-_APPROVAL = re.compile(
+# A reported decision can remove a prerequisite, never supply the action.
+# Match a complete assertion by the user, not a substring in a future clause.
+_DECISION = r"(?:签(?:过?字|署|批)|审阅|审核|批准|确认|同意|授权|放行)"
+_FULFILLED = re.compile(
+    rf"(?:我|本人)?(?:已经?|刚刚?)(?:完成了?)?{_DECISION}(?:完毕|完成|过|了)?(?:这份计划|该方案)?|"
+    rf"我{_DECISION}(?:完毕|完成|过|了)|"
+    rf"(?:我的)?{_DECISION}(?:已经?)?(?:完成|完毕|通过|了)|"
+    r"i(?: have|['’]ve)? (?:already )?(?:signed(?: off)?|approved|reviewed|confirmed|authorized)"
+    r"(?: (?:on )?(?:it|this|the plan|this plan))?|"
+    r"(?:my )?(?:approval|review|sign[ -]?off) (?:is|has been) (?:complete|granted|done)", re.I)
+_DEPENDENCY = re.compile(
     r"确认|批准|同意|许可|授权|点头|过目|审[核批阅查定]|签[字署批核名]|验收|放行|首肯|"
     r"先询?问|问(?:一下|过)?我|征[得询]|等我|经我|等到|待我|收到我的|(?:交|发|送|让|给)(?:给)?我(?:先)?看|"
     r"\b(?:approv(?:ed?|al)|agree[ds]?|confirm(?:ed|ation)?|permission|consent|sign(?:ed|ing|s)?(?:[ -]?off)?|"
     r"signature|review(?:ed|s|ing)?|clearance|ask (?:me|first|whether|if)|check with me|subject to|pending|contingent on|"
-    r"(?:wait for|until|once|after|when|if) (?:i|me|my)|my (?:ok(?:ay)?|go[ -]ahead))\b", re.I | re.ASCII)
-_STEPS = re.compile(r"[,，;；。]|然后|之后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
+    r"before|after|when|once|until|if|unless|provided|upon|following|"
+    r"(?:with|on|at|for|from) (?:my|our|their|your)|only (?:with|on|at)|with .+? from)\b|"
+    r"如果|假如|只有|除非|才(?:可以|能)|取决于|为前提|[前后](?=[需先才务要])|"
+    r"(?:必须|需要?|得)(?:先)?[等待]|[时才](?=创建|修改|设置|执行|搭建)",
+    re.I | re.ASCII)
+_STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
-_CONDITIONAL = re.compile(
-    r"如果|假如|只有.{1,36}才|(?:等|待|在我).{1,24}(?:之?后|以后|了)再|\b(?:if|unless|only (?:once|after|when))\b",
+# A concrete scene comparison is a predicate for the agent to check, not
+# evidence of user approval. Preserve the full request for the agent.
+_PARAMETER_TEST = re.compile(
+    r"^(?:如果|若|当|if |when )\s*(?:(?:当前|节点|参数|the |current |parameter )\s*)*"
+    r"(?:[trs][xyz]|scale|size|frame|帧|缩放|尺寸)\s*(?:is )?"
+    r"(?:[<>!=]=?|大于|小于|等于|为|above |below |greater than |less than )\s*-?\d+(?:\.\d+)?"
+    r"(?:时)?(?:[,， ]+|就|则|$)",
     re.I | re.ASCII)
 _DRAFT_REQUEST = re.compile(
     r"^(?:(?:请|麻烦)你?)?(?:帮我|替我|给我)?(?:先)?(?:制[订定]|拟|起草|草拟|编写|生成|创建|做|写|列|出|规划|设计|给)|"
@@ -74,7 +93,8 @@ _CONSENT = re.compile(
     rf"(?:i (?:approve|authorize|confirm|agree(?: to)?|consent to)|yes|approve)[,.]? (?:and )?"
     rf"(?:{_EN_COMMAND}|(?:(?:executing|execution of) )?{_EN_PLAN}"
     rf"(?:[,.]? (?:and )?(?:please )?(?:execute(?: it)?|proceed|go ahead)(?: now)?)?)", re.I)
-CARD_INTENTS = frozenset({"confirm_plan", "approve_plan"})
+AUTO_PLAN_INTENTS = frozenset({"edit", "execute_plan", "new_plan"})
+IMMEDIATE_INTENTS = AUTO_PLAN_INTENTS | {"undo", "redo"}
 RENEWAL_INTENTS = frozenset({"execute_plan", "approve_plan"})
 PAUSED_INTENTS = frozenset({"withdraw", "pause", "clarify", "query"})
 READ_ONLY_INTENTS = PAUSED_INTENTS | {"inspect"}
@@ -99,23 +119,41 @@ def _plan_intent(original, plain, inquiry):
         return "approve_plan"
     if _PLAN.search(command) and _EXECUTE.fullmatch(command):
         return "execute_plan"
-    text = _PATH.sub(" ", plain).rstrip("。.!！ ")
+    text = _PARAMETER_TEST.sub("", _PATH.sub(" target ", plain).strip()).rstrip("。.!！ ")
     # Check all clauses before interpreting an execution verb. A fact check
     # can precede or follow the edit, but it cannot satisfy an external gate.
-    parts = [part.strip() for part in _STEPS.split(text) if part.strip()]
-    verifying = approval = False
-    for part in parts:
+    parts = []
+    verifying = approval = fulfilled = action = unclear = False
+    # A temporal link is not evidence of completion, even when its left
+    # side resembles a completed event after splitting the sentence.
+    conditional = re.search(r"(?:之?后|以后|了)\s*再|等.{1,24}后", text)
+    for part in map(str.strip, _STEPS.split(text)):
+        if not part:
+            continue
+        if not conditional and _FULFILLED.fullmatch(part):
+            fulfilled = True
+            continue
+        parts.append(part)
         fact = _VERIFY.match(part)
-        verifying |= bool(fact)
-        if _APPROVAL.search(part, fact.end() if fact else 0):
+        if _DEPENDENCY.search(part, fact.end() if fact else 0):
             approval = True
-            break
-    if not _PLAN.search(text):
-        if approval or _CONDITIONAL.search(text):
+        elif fact:
+            verifying = True
+        elif _action_request(part, has_target=verifying):
+            action = True
+        elif not (_NEGATION.search(part) or re.fullmatch(r"换个任务|另一个任务|重新开始|现在|now", part, re.I)):
+            unclear = True
+    if not any(map(_PLAN.search, parts)):
+        if approval or (action and unclear):
             return "confirm_plan"
-        if verifying and not any(_action_request(part) for part in parts):
+        if action:
+            return "edit"
+        if verifying or fulfilled:
             return "inspect"  # Still a valid task for a subsequent target correction.
         return ""
+    if (fulfilled and len(parts) == 1 and _EXECUTE.fullmatch(parts[0])
+            and not _QUOTE.search(original) and not _PATH.search(original)):
+        return "execute_plan"
     # Never promote the last clause alone. An unattended compound request
     # must contain an unqualified draft request and one execution command.
     draft = execute = False
@@ -132,7 +170,7 @@ def _plan_intent(original, plain, inquiry):
             draft = True
         if _EXECUTE.fullmatch(part):
             execute = True
-    if not approval and (inquiry or _CONDITIONAL.search(text)):
+    if (not approval and inquiry) or re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
         return "query"
     if _DRAFT_ONLY.search(text):
         return "draft"
@@ -268,23 +306,33 @@ def pause_pending(tab, text):
     return True
 
 
-def new_user_goal(text):
+def new_user_goal(text, *, intent=None):
     """Only actual submissions may clear the pause, never retries or tool messages."""
-    intent = task_intent(text)
-    if intent and intent != "no_plan":
-        return intent in ("undo", "redo", "execute_plan", "new_plan")
-    plain = _QUOTE.sub(" ", text)
-    if _INQUIRY.search(plain):
+    if intent is None:
+        intent = task_intent(text)
+    if intent != "no_plan":
+        return intent in IMMEDIATE_INTENTS
+    # A plan refusal is not a veto on a separate, immediately requested edit.
+    other = ", ".join(part for part in _PATH_CLAUSE.split(text) if not _PLAN.search(part))
+    return bool(other.strip(", ") and task_intent(other) == "edit")
+
+
+def _action_request(part, *, has_target):
+    if _NEGATION.search(part) or _READ_ONLY.search(part) or _INQUIRY.search(part):
         return False
-    return any(map(_action_request, _PATH_CLAUSE.split(plain)))
-
-
-def _action_request(part):
-    return not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.match(
-        r"(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|先|只|仅|直接|重新)?(?:"
-        r"重新开始|重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
-        r"(?:把|将|在|对).+?(?:改|设|调|移动|创建|新建|删除|连接))|"
-        r"(?:please )?(?:restart|create|add|connect|delete|save|set|move|change|modify|edit|build)\b", part.strip(), re.I)
+    # Temporal modifiers bind the proposed edit, not a historical reference
+    # in a separate clause. An unbound pronoun cannot supply a target.
+    if re.search(r"了$|[之以][前后]", part) or (not has_target and re.search(r"\bit\b|它们?", part, re.I)):
+        return False
+    return re.match(
+        r"(?:现在|立即|马上|就|则)?(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|立即|马上|先|只|仅|直接|重新)?"
+        r"(?:(?:使用|调用|用)\s*[a-z]+(?:_[a-z]+)+\s*)?(?:"
+        r"(?:重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
+        r"生成|构建|制作|编辑|修复|重?命名|复制|运行|记住)(?=\s*\S)|"
+        r"(?:把|将|在|对|给).+?(?:改|设|调|移动|创建|新建|删除|连接|连线))|"
+        r"(?:now )?(?:please )?(?:now |immediately )?(?:restart|create|add|connect|delete|save|set|move|change|"
+        r"modify|edit|build|make|fix|generate|rename|copy|run|apply|update|remember)\s+"
+        r"(?!(?:nothing|now|please)$)\S", part.strip(), re.I)
 
 _NEGATION = re.compile(
     r"(?<!要)不要|不是|不准|不许|不允许|不可以|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"

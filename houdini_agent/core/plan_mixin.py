@@ -39,7 +39,7 @@ from houdini_agent.qt_compat import QtCore, QtWidgets
 from ..ui.i18n import tr
 from ..utils.plan_manager import StalePlanTarget, PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
 from ..utils.plan_runtime import PlanRuntime
-from .turn_constraints import CARD_INTENTS, RENEWAL_INTENTS, pending_paused, restrictions, task_intent
+from .turn_constraints import AUTO_PLAN_INTENTS, RENEWAL_INTENTS, pending_paused, restrictions, task_intent
 from ..ui.cursor_plan_widgets import AskQuestionCard, PlanViewer, StreamingPlanCard
 
 
@@ -107,14 +107,16 @@ class PlanMixin:
             if not session_id:
                 return {"success": False, "error": "No active Plan session"}
             run = getattr(self, '_harness_state', None)
-            source = getattr(self, '_current_user_message', '')
+            source = getattr(self, '_current_user_message', None)
+            if source is None:
+                source = getattr(self, '_latest_user_message', lambda: '')()
             intent = task_intent(source)
             limits = restrictions(source, intent=intent) if isinstance(source, str) else frozenset()
             if "create_plan" in limits or getattr(run, 'writes_paused', False) is True:
                 return {"success": False, "error": "Plan creation is not authorized for this request."}
             binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
             options = {'selection_binding': binding} if binding is not None else {}
-            if intent in CARD_INTENTS or intent == "draft":
+            if source and intent not in AUTO_PLAN_INTENTS:
                 options["approval"] = "draft_only" if intent == "draft" else "manual"
             manager = self._get_plan_manager()
             session = getattr(self, '_sessions', {}).get(session_id, {})
@@ -130,7 +132,8 @@ class PlanMixin:
                 # The manager can outlive the panel. Only the originating
                 # session and turn may review a fresh card without renewal.
                 session["review_plan"] = (session_id, plan_data["plan_id"])
-            automatic = (not limits and not plan_data.get("approval") and not pending_paused(self)
+            automatic = (intent in AUTO_PLAN_INTENTS and not limits and not plan_data.get("approval")
+                         and not pending_paused(self)
                          and getattr(run, 'yolo_mode', False) is True
                          and run.session_id == session_id and not run.writes_paused
                          and self._registry_execution_mode() == 'plan_planning')
@@ -560,7 +563,7 @@ class PlanMixin:
         user_message = self._latest_user_message()
         intent = task_intent(user_message)
         limits = restrictions(user_message, intent=intent) if isinstance(user_message, str) else frozenset()
-        if automatic and (limits or not user_message or intent in CARD_INTENTS
+        if automatic and (limits or intent not in AUTO_PLAN_INTENTS
                           or user_message != getattr(self, '_current_user_message', user_message)):
             self._addStatus.emit(tr("ai.yolo_plan_skipped"))
             return

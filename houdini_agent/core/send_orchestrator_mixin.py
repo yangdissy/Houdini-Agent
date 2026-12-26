@@ -12,7 +12,7 @@ from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.turn_constraints import (
-    CARD_INTENTS, READ_ONLY_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
+    READ_ONLY_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
     task_intent, withdraws_task,
 )
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
@@ -637,12 +637,14 @@ class SendOrchestratorMixin:
         approved = (confirmed_plan_execution and plan is getattr(self, '_plan_handoff', None)
                     and plan.get('session_id') == session_id and plan.get('status') == 'confirmed')
         self._plan_handoff = None
-        needs_card = intent in CARD_INTENTS or bool(plan.get('approval'))
+        immediate = new_user_goal(user_last_msg, intent=intent)
+        needs_card = (intent in {"confirm_plan", "approve_plan"} or bool(plan.get('approval'))
+                      or (plan_mode and not immediate))
         run.plan_approval_pending = not approved and (needs_card or (confirmed_plan_execution and bool(plan)))
         stopped = intent in READ_ONLY_INTENTS or getattr(run, "writes_paused", False) is True
         paused = pending_paused(self, plan=confirmed_plan_execution) or stopped or run.plan_approval_pending
         plan_limits = restrictions(user_last_msg, intent=intent) if plan_mode or confirmed_plan_execution else frozenset()
-        if paused or plan_limits or needs_card:
+        if paused or plan_limits or needs_card or not immediate:
             run.yolo_mode = yolo = False
         if "create_plan" in plan_limits or (confirmed_plan_execution and "*" in plan_limits):
             # An explicit refusal overrides the planning shortcut, including its
@@ -704,7 +706,7 @@ class SendOrchestratorMixin:
             elif use_agent and not plan_mode and not confirmed_plan_execution:
                 sys_prompt = sys_prompt + tr('ai.agent_suggest_plan_prompt')
                 # ★ 直接执行模式：抑制模型主动逐步征询确认，一次性完成整条流程
-                if run.plan_approval_pending:
+                if run.plan_approval_pending or (not immediate and not approved):
                     sys_prompt += '\nWait for explicit user approval. Read-only checks are allowed. Do not perform edits.'
                 elif not confirm_mode:
                     sys_prompt = sys_prompt + tr('ai.direct_execute_prompt')
@@ -785,6 +787,11 @@ class SendOrchestratorMixin:
                 else:
                     sys_prompt += '\n续接意图不代表授权。涉及高风险操作必须重新明确确认。'
             discovery_limits = frozenset(inherited) | _selection_limits(user_last_msg, prior_task)
+            if not (immediate or approved):
+                # Bound references may route schemas, never authorize dispatch.
+                inherited.add("*")
+                if not prior_task and not _WIRE.search(user_last_msg):
+                    discovery_limits |= {"*"}
             if change:
                 # Only tools relevant to the bound task may be suggested. A
                 # corrected reference alone does not authorize any write.
