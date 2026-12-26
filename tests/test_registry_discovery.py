@@ -120,3 +120,22 @@ def test_intent_pattern_cache_respects_subclass_vocabulary(registry):
     assert not registry.classify_intent("customword")
     custom._intent_patterns.clear()
     assert CustomRegistry().classify_intent("customword") == {"custom"}
+
+
+def test_wiring_discovery_and_preselection_agree_on_action_and_scope(registry):
+    def preselect(text, **kwargs):
+        return {s["function"]["name"] for s in registry.select_tools_for_request(text, **kwargs)}
+
+    for text in ("给两个SOP拉条线", "把这两个节点接起来", "连一下这两个SOP", "不要新建节点，把 A 接到 B"):
+        assert registry.search_contracts(text, limit=1)[0]["name"] == "connect_nodes"
+        assert {"connect_nodes", "get_node_connections"} <= preselect(text)
+        assert "connect_nodes" not in preselect(text, mode="ask")
+        assert "connect_nodes" not in {c["name"] for c in registry.search_contracts(text, mode="ask")}
+
+    for text in ("别给节点拉条线", "不要连接两个节点", "do not connect the nodes", "只查连线，别用 connect_nodes"):
+        assert "connect_nodes" not in preselect(text)
+        assert "connect_nodes" not in {c["name"] for c in registry.search_contracts(text)}
+    assert "delete_node" not in preselect("不要删除节点，查一下连接")
+    assert "connect_nodes" not in preselect("把 A 接到 B，排除 suggest_connection")
+    assert "connect_nodes" in preselect("不要连接", extra_names=["connect_nodes"])
+    assert "perf_stop_and_report" in preselect("停止性能分析")

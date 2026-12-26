@@ -357,11 +357,17 @@ _ACTIONS = {
     "创建": "create", "新建": "create", "修改": "set", "设置": "set",
     "执行": "execute", "运行": "run", "联网": "web", "截图": "capture",
     "脚本": "python", "改动": "set", "写入": "set", "删": "delete",
-    "记住": "remember", "烹饪": "cook", "连接": "connect",
+    "记住": "remember", "烹饪": "cook", "连接": "connect", "连线": "connect",
+    "接线": "connect", "断开": "disconnect",
 }
+WIRE_INTENT = re.compile(
+    r'接起来|连起来|接到|连到|接上(?!次)|(?:连|接)一下.{0,16}?(?:节点|sop|/obj/)|'
+    r'(?:节点|(?<![a-z0-9_])sop(?![a-z0-9_])|/obj/).{0,36}?(?:连|接|拉|牵)一?[条根]线', re.I)
 _ACTION_WORDS = frozenset(_ACTIONS.values()) | {"shell", "undo", "rename"}
 _NEGATION = re.compile(
-    r"不要|不用|不想|无需|不需要|禁止|排除|别(?=再|用|运行|执行|动|创建|删|改|调|保存|写|\s*[a-z])|不(?=删|改|执行|保存|创建|运行)|"
+    r"不要|不用|不想|不许|禁止|先不|暂不|无需|(?<!能)不能|勿|不需要|排除|"
+    r"(?<![分特识区类级])别(?=再|用|运行|执行|动|创建|删|改|调|保存|写|给|把|接|连|\s*[a-z])|"
+    r"不(?=删|改|执行|保存|创建|运行|连接|接线|连线|断开)|"
     r"\b(?:do not|don['’]t|no|not|without|except|avoid|exclude|never)\b", re.ASCII)
 _CLAUSE = re.compile(
     r"[，,](?!\s*[a-z]\w*_\w+\s*(?:[，,。；;！!?？\n.]|$))|[。；;！!?？\n]|"
@@ -394,6 +400,8 @@ def _query_parts(text):
             positive.append(rest)
         excluded.update(word for word in _TERMS.findall(negative) if word.isascii())
         excluded.update(action for word, action in _ACTIONS.items() if word in negative)
+        if WIRE_INTENT.search(negative):
+            excluded.add("connect")
     return " ".join(positive).strip(), excluded
 
 
@@ -414,6 +422,10 @@ def _query_terms(text):
 
 
 _READ_ONLY = re.compile(r"只读|仅查|只查|只看|只需查|\bread[ -]?only\b", re.ASCII)
+
+
+def _wiring_request(text):
+    return WIRE_INTENT.search(text) and not re.search(r"取消|停止|暂停|(?<![分特识区类级])别", text)
 
 
 @lru_cache(maxsize=512)
@@ -669,6 +681,8 @@ class ToolRegistry:
         if needle and not positive:
             return []
         terms = _query_terms(positive)
+        if _wiring_request(positive):
+            terms.add("connect")
         read_only = _READ_ONLY.search(positive)
         intents = self.classify_intent(positive)
         intent_names = set().union(*(self._INTENT_TOOL_GROUPS.get(i, ()) for i in intents))
@@ -1201,9 +1215,19 @@ class ToolRegistry:
             mentioned.update({'visual_trial', 'get_parameter_schema', 'inspect_frame_range_risk', 'set_node_parameter'})
         if re.search(r'跨帧|跳变|闪烁|断帧|多帧检查|fx_review|flicker|frame.to.frame', message):
             mentioned.update({'cook_sample_frames', 'inspect_frame_range_risk'})
-        return self.get_tools_for_intent(
-            self.classify_intent(user_message or ""), mode=mode, extra_names=mentioned | set(extra_names or ())
-        )
+        positive, excluded = _query_parts(message)
+        intents = self.classify_intent(positive)
+        if _wiring_request(positive):
+            intents.add("connection")
+        retained = set(extra_names or ())
+        selected = self.get_tools_for_intent(intents, mode=mode, extra_names=mentioned | retained)
+        if not excluded or mode != "agent":
+            return selected
+        # Keep prior tool/result pairs intact. New suggestions must not bring
+        # an explicitly excluded action back through dependency expansion.
+        retained = self._expand_tool_dependencies(retained)
+        return [schema for schema in selected if schema["function"]["name"] in retained
+                or not self._excluded_with_dependencies(schema["function"]["name"], excluded)]
 
     def get_tools_for_intent(self, intents: Set[str], mode: str = 'agent',
                              extra_names: Optional[Iterable[str]] = None) -> List[dict]:
