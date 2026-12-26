@@ -86,6 +86,10 @@ def main():
     positions = {n: ((i * 7 % 16) * 3.5, -(i // 16) * 2.5) for i, n in enumerate(ids)}
     measure("branched plan 256", lambda: hou_core.plan_node_layout(ids, edges, positions), 1)
 
+    coincident = dict.fromkeys(ids, (0.0, 0.0))
+    chain = [(a, b, 0) for a, b in zip(ids, ids[1:])]
+    measure("coincident plan 256", lambda: hou_core.plan_node_layout(ids, chain, coincident), 1)
+
     text = "\n".join(f"node_{i} -> node_{i + 1}" for i in range(50000))
     measure("paginate first page", lambda: mcp._paginate_tool_result(
         text, "get_network_structure:/obj", "", 1), 20)

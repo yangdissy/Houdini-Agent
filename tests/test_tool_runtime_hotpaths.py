@@ -131,3 +131,16 @@ def test_position_readback_resolves_each_requested_path_once():
             {"name": "A", "path": "/obj/A", "type": "geo", "x": 1.235, "y": -1.235}
         ]
         host.node.assert_called_once_with("/obj/A")
+
+
+def test_dense_bounds_and_zero_length_links_keep_exact_metrics():
+    rects = [(0.0, 0.0, 3.2), (-1.5, 0.3, 4.0), (1.5, -0.3, 3.2)]
+    assert list(hou_core.overlapping_pairs(rects, 1.2)) == [(0, 1), (0, 2), (1, 2)]
+    # Equality at the boundary does not count as overlap.
+    assert list(hou_core.overlapping_pairs([(0, 0, 3.2), (3.2, 0, 3.2)], 1.2)) == []
+    ids = list("abcdef")
+    edges = [("a", "b", 0), ("c", "d", 0), ("e", "f", 0)]
+    positions = dict(zip(ids, [(0, 0), (0, 0), (-5, -4), (5, 4), (-5, 4), (5, -4)]))
+    before = hou_core.plan_node_layout(ids, edges, positions)["metrics_before"]
+    assert before["crossing_count"] == 1
+    assert before["overlap_count"] == 1

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from itertools import combinations
 from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -641,6 +642,13 @@ def overlapping_pairs(rectangles, height):
     rows = sorted(y for _, y, _ in rectangles)
     if all(b - a >= height for a, b in zip(rows, rows[1:])):
         return
+    # If even the narrowest pair spans the entire center range, there
+    # is no spatial pruning to do. Emit in the caller's original order.
+    if rows[-1] - rows[0] < height and all(isfinite(y) for y in rows):
+        xs = [r[0] for r in rectangles]
+        if all(isfinite(x) for x in xs) and max(xs) - min(xs) < min(r[2] for r in rectangles):
+            yield from combinations(range(len(rectangles)), 2)
+            return
     index = _RectIndex(max(r[2] for r in rectangles), height)
     for i, (x, y, width) in enumerate(rectangles):
         for other in index.collisions(x, y, width, height):
@@ -650,6 +658,8 @@ def overlapping_pairs(rectangles, height):
 
 def _crossing_count(lines):
     """Sweep the longer axis, applying the original strict crossing test to candidates."""
+    # A segment of zero length cannot satisfy either strict orientation test.
+    lines = [line for line in lines if line[2] != line[3]]
     if len(lines) < 2:
         return 0
 
