@@ -160,3 +160,18 @@ python -m pytest -q -p no:cacheprovider tests/test_chat_panel_lifecycle.py tests
 ```
 
 本轮改动的 12 个产品 Python 文件，af9c2f6 → ce2beaa → 7e73e65 的有效行数为 6,454 → 6,600 → 6,639。此处仅统计本轮增量涉及的文件。语言规则未穷尽口语，暂停状态限当前会话运行期，独立外部 MCP 没有聊天上下文。未运行 Houdini、GUI、真实模型或生产镜头。
+
+## 第六轮 · 撤回、场景历史和快捷计划
+
+- d98efcf 保留 undo_redo 的写操作属性和串行屏障，禁止为其新建撤销组。HOM 返回失败或异常时不报成功，不自动重试。仅自动切换和恢复更新模式时暂停撤销记录，保留用户显式设置。模拟栈复现了组内调用失败及改参前后多出的两条模式记录，修复后历史调用一次，普通编辑仍可撤销。
+- 7ac1475 从当前用户输入判断动作对象、方向和问句，单轮历史派发至多一次。普通和快捷入口各切换两种确认状态，模拟迟到同意后删除派发从 4/4 降至 0/4，批写和两种预览均不能重载。11 种释义、引用和问句在双确认状态下尝试两个方向，共 44 次零派发。明确场景 Undo 和 Redo 各方向保持可用。
+- 快捷 Plan 将真实目标绑定到原始消息，模型仍能看到翻译模板和选区。中英文模板各两项常规目标的组装从 0/4 恢复至 4/4。另加暂停中的只读目标共 8/8 生成待确认草案，场景写入零次，粘贴模板不能绕过限制。
+
+沿用第三轮离线环境，分别设置 HOUDINI_AGENT_USE_TIKTOKEN 为 0 和 1，全量各通过 2,038 项，各排除 21 项宿主测试。首条命令的定向回归通过 82 项。
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py tests/test_houdini_main_thread_executor.py tests/test_scene_actions.py
+python -m pytest -q -p no:cacheprovider -m "not houdini_integration" tests
+```
+
+本轮涉及的 10 个产品 Python 文件有效行数为 14,030 → 14,039 → 14,078（2762470 → d98efcf → 7ac1475）。规则不覆盖全部自然语言，已经进入 HOM 的操作可能完成，撤回不自动回滚。本轮仅做离线模拟，未运行 Houdini、GUI、真实模型或生产镜头。
