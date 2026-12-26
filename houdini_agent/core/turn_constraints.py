@@ -35,18 +35,25 @@ _DRAFT_ONLY = re.compile(
     r"(?:只|仅)(?:需|要|做|给|出|拟定?|制[订定]|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
     r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
 _PLAN = re.compile(r"计划|方案|规划|草[案稿]|起草|草拟|拟[定订]|任务清单|\b(?:plans?|planning|draft(?:ing)?|create_plan)\b", re.I | re.ASCII)
-# An instruction to verify a fact is distinct from waiting for the user.
+# Mask only an imperative to check a scene fact. A person or a passive
+# construction in the same position is not an instruction to the agent.
 _VERIFY = re.compile(
-    r"^(?:(?:请|麻烦|帮我|替我|先|你|仅|只|\s)*(?:确认|核对)(?:一下|下)?\s*"
-    r"(?=(?:当前|这个|该|选中|的|是否|\s)*(?:场景|节点|参数|数值|属性|选区|路径|帧|[trs][xyz]))|"
-    r"(?:(?:can|could|would) you )?(?:please |first |just |only )*(?:confirm|verify)\s+"
-    r"(?=(?:(?:whether|that|the|this|current|selected|actual)\s+)*(?:scene|parameters?|parms?|values?|nodes?|selection|frame|scale|transform|[trs][xyz])\b))",
+    r"^(?:(?:请|麻烦|帮我|替我|先|你|仅|只|最后|也|\s)*(?:确认|核对|核实|复查|检查)(?:一下|下)?\s*"
+    r"(?=(?:当前|这个|该|选中|其|的|是否|新|修改后的|\s)*(?:场景|节点|参数|数值|值|结果|属性|选区|路径|帧|[trs][xyz]))|"
+    r"(?:(?:can|could|would) you )?(?:please |first |just |only |finally )*(?:confirm|verify|review|check)\s+"
+    r"(?=(?:(?:whether|that|the|its|this|current|selected|actual|new|updated)\s+)*(?:scene|parameters?|parms?|values?|results?|nodes?|selection|frame|scale|transform|[trs][xyz])\b))",
     re.I | re.ASCII)
 _APPROVAL = re.compile(
-    r"确认|批准|同意|许可|授权|点头|过目|审[核批]|先询?问|问(?:一下|过)?我|征[得询]|等我|经我|等到|待我|收到我的|"
-    r"\b(?:approv(?:ed?|al)|agree[ds]?|confirm(?:ed|ation)?|permission|consent|sign[ -]?off|ask (?:me|first|whether|if)|"
-    r"check with me|(?:wait for|until|once|after|when|if) (?:i|me|my)|my (?:ok(?:ay)?|go[ -]ahead))\b", re.I | re.ASCII)
-_CONDITIONAL = re.compile(r"如果|假如|只有.{1,36}才|等.{1,24}(?:之后|以后|了)再|\b(?:if|unless|only (?:once|after|when))\b", re.I | re.ASCII)
+    r"确认|批准|同意|许可|授权|点头|过目|审[核批阅查定]|签[字署批核名]|验收|放行|首肯|"
+    r"先询?问|问(?:一下|过)?我|征[得询]|等我|经我|等到|待我|收到我的|(?:交|发|送|让|给)(?:给)?我(?:先)?看|"
+    r"\b(?:approv(?:ed?|al)|agree[ds]?|confirm(?:ed|ation)?|permission|consent|sign(?:ed|ing|s)?(?:[ -]?off)?|"
+    r"signature|review(?:ed|s|ing)?|clearance|ask (?:me|first|whether|if)|check with me|subject to|pending|contingent on|"
+    r"(?:wait for|until|once|after|when|if) (?:i|me|my)|my (?:ok(?:ay)?|go[ -]ahead))\b", re.I | re.ASCII)
+_STEPS = re.compile(r"[,，;；。]|然后|之后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
+                    r"\b(?:and|then)\b", re.I | re.ASCII)
+_CONDITIONAL = re.compile(
+    r"如果|假如|只有.{1,36}才|(?:等|待|在我).{1,24}(?:之?后|以后|了)再|\b(?:if|unless|only (?:once|after|when))\b",
+    re.I | re.ASCII)
 _DRAFT_REQUEST = re.compile(
     r"^(?:(?:请|麻烦)你?)?(?:帮我|替我|给我)?(?:先)?(?:制[订定]|拟|起草|草拟|编写|生成|创建|做|写|列|出|规划|设计|给)|"
     r"^(?:please )?(?:draft|make|write|prepare|create|generate|plan|propose|draw up|create_plan)\b|"
@@ -58,6 +65,7 @@ _EN_RUN = r"(?:please )?(?:now )?(?:execute|implement|apply|run|proceed with|go 
 _ZH_COMMAND = rf"(?:{_ZH_RUN}{_ZH_PLAN}|(?:请|可以)?按(?:照)?{_ZH_PLAN}{_ZH_RUN})吧?"
 _EN_COMMAND = rf"{_EN_RUN} {_EN_PLAN}(?: now)?"
 _EXECUTE = re.compile(rf"{_ZH_COMMAND}|{_EN_COMMAND}|{_ZH_RUN}它?|{_EN_RUN}(?: it)?", re.I)
+_DRAFT_TARGET = re.compile(rf"(?:一[个份])?{_ZH_PLAN}|(?:a |the |this )?(?:plan|draft)", re.I)
 # Only a complete first-person decision or an explicit imperative can renew
 # one pending draft. Never remove quotes, paths or qualifiers before matching.
 _CONSENT = re.compile(
@@ -69,6 +77,7 @@ _CONSENT = re.compile(
 CARD_INTENTS = frozenset({"confirm_plan", "approve_plan"})
 RENEWAL_INTENTS = frozenset({"execute_plan", "approve_plan"})
 PAUSED_INTENTS = frozenset({"withdraw", "pause", "clarify", "query"})
+READ_ONLY_INTENTS = PAUSED_INTENTS | {"inspect"}
 _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
     r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
@@ -90,38 +99,39 @@ def _plan_intent(original, plain, inquiry):
         return "approve_plan"
     if _PLAN.search(command) and _EXECUTE.fullmatch(command):
         return "execute_plan"
-    text, verifying = _VERIFY.subn(" ", _PATH.sub(" ", plain).strip())
-    approval = _APPROVAL.search(text)
+    text = _PATH.sub(" ", plain).rstrip("。.!！ ")
+    # Check all clauses before interpreting an execution verb. A fact check
+    # can precede or follow the edit, but it cannot satisfy an external gate.
+    parts = [part.strip() for part in _STEPS.split(text) if part.strip()]
+    verifying = approval = False
+    for part in parts:
+        fact = _VERIFY.match(part)
+        verifying |= bool(fact)
+        if _APPROVAL.search(part, fact.end() if fact else 0):
+            approval = True
+            break
     if not _PLAN.search(text):
         if approval or _CONDITIONAL.search(text):
             return "confirm_plan"
-        if verifying:
-            # "Check whether it changed" only asks for a fact. A separate
-            # imperative ("then change it") can request an edit.
-            parts = re.split(r"[,，;；。]|然?后|再|并且?|\b(?:and|then)\b", text, flags=re.I)
-            if not any(_action_request(part) for part in parts[1:]):
-                return "query"
+        if verifying and not any(_action_request(part) for part in parts):
+            return "inspect"  # Still a valid task for a subsequent target correction.
         return ""
-    draft = execute = qualified = False
+    # Never promote the last clause alone. An unattended compound request
+    # must contain an unqualified draft request and one execution command.
+    draft = execute = False
     for clause in map(str.strip, _PATH_CLAUSE.split(text)):
-        if not clause:
-            continue
         negative = _NEGATION.search(clause)
         if negative and _PLAN.search(clause):
             # "Draft a plan but do not execute it" still permits a draft.
             if not _EXECUTE.match(clause[negative.end():].strip()):
                 return "no_plan"
-        if negative:
-            qualified = True
+    for part in parts:
+        if _NEGATION.search(part):
             continue
-        drafting = _PLAN.search(clause) and _DRAFT_REQUEST.search(clause)
-        if drafting:
+        if _PLAN.search(part) and _DRAFT_REQUEST.match(part):
             draft = True
-            clause = re.split(r"并且?|随后|\band\b", clause, flags=re.I)[-1].strip()
-        if _EXECUTE.fullmatch(clause):
+        if _EXECUTE.fullmatch(part):
             execute = True
-        elif not drafting:
-            qualified = True
     if not approval and (inquiry or _CONDITIONAL.search(text)):
         return "query"
     if _DRAFT_ONLY.search(text):
@@ -129,7 +139,11 @@ def _plan_intent(original, plain, inquiry):
     if approval:
         return "confirm_plan"
     if execute:
-        return "new_plan" if draft and not qualified else "confirm_plan"
+        if draft and len(parts) == 2 and _EXECUTE.fullmatch(parts[1]):
+            target = _DRAFT_REQUEST.sub("", parts[0]).strip()
+            if _DRAFT_TARGET.fullmatch(target):
+                return "new_plan"
+        return "confirm_plan"
     # References to earlier suggestions may still supply routing context.
     # They do not permit approval or creation of a persisted plan.
     return "draft" if draft else "no_plan"
@@ -423,7 +437,7 @@ def restrictions(user_message, *, intent=None):
     """Compile only denials. Keep no user text in run state or audit records."""
     if intent is None:
         intent = task_intent(user_message)
-    if intent in PAUSED_INTENTS:
+    if intent in READ_ONLY_INTENTS:
         return frozenset({"*", "create_plan"})
     denied = {"*"} if intent == "draft" else set()
     if intent == "no_plan":

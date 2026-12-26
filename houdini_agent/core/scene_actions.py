@@ -173,6 +173,7 @@ def start_action(tab, selection, goal=None):
     # The model needs the translated instructions and selected paths. Policy
     # needs only the user's own goal, also on retry and plan confirmation.
     source = goal.strip() if planning else text
+    tab._sessions[tab._session_id]['retry_turn'] = (entry, source)
     tab._sessions[tab._session_id]['quick_turn'] = (entry, options, text, source)
     if planning and new_user_goal(goal):
         tab._sessions[tab._session_id].pop("writes_paused", None)

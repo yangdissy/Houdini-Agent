@@ -313,6 +313,14 @@ class ToolExecutionMixin:
                 return {"success": False, "error": "Three measured edits did not improve this parameter. Stop tuning it and revise the approach."}
             trials = getattr(state, "visual_trials", None)
             def dispatch(payload):
+                # A lost receipt is not evidence that no change happened.
+                # Consume retry eligibility after permission and before dispatch.
+                session = getattr(self, "_sessions", {}).get(session_id)
+                if session and session.get("retry_turn"):
+                    from .turn_constraints import conflicts
+                    from ..utils.tool_registry import get_tool_registry
+                    if name == "create_plan" or conflicts(name, payload, get_tool_registry().get_meta(name), {"*"}):
+                        session.pop("retry_turn", None)
                 if name == "undo_redo" and state is not None:
                     # This tool is a serialized execution barrier. Even an
                     # uncertain result must not advance the stack a second time.

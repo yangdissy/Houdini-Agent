@@ -604,8 +604,8 @@ class PlanMixin:
             return
         if not plan_data:
             return
-        if not automatic:
-            self._manual_plan_handoff = plan_data
+        self._plan_handoff = plan_data
+        state.pop("retry_turn", None)
         state.pop('renew_plan_id', None)
         state.pop('review_plan', None)
         self._plan_phase = 'executing'

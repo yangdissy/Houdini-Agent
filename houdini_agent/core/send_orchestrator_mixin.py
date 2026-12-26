@@ -12,7 +12,7 @@ from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.turn_constraints import (
-    CARD_INTENTS, PAUSED_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
+    CARD_INTENTS, READ_ONLY_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
     task_intent, withdraws_task,
 )
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
@@ -41,6 +41,17 @@ from houdini_agent.utils.plan_manager import (
 
 
 _HOST_CONTEXT = ('[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ')
+
+
+def _last_submission(history):
+    """Host-supplied context and tool receipts are never user submissions."""
+    for entry in reversed(history):
+        if entry.get('role') == 'user':
+            content = entry.get('content')
+            if not (isinstance(content, str) and content.startswith(_HOST_CONTEXT)):
+                return entry
+
+
 _ACK = r'(?:好的?|可以|行|没问题|确认|ok|yes)'
 _REFERENCE = (
     r'(?:(?:你|我们)?(?:刚才|之前|上面|上次|前面|这个|原来|刚刚)(?:你)?(?:说|提|讲|定)?的?'
@@ -458,7 +469,9 @@ class SendOrchestratorMixin:
             session.pop('writes_paused', None)
         self._fire_session_hook('on_session_start', self._session_id)
         self._add_user_message(text, images=pending_imgs)
-        self._conversation_history.append({'role': 'user', 'content': msg_content})
+        entry = {'role': 'user', 'content': msg_content}
+        self._conversation_history.append(entry)
+        session['retry_turn'] = (entry, text)
         self.input_edit.clear()
         if has_images:
             self._clear_pending_images()
@@ -467,14 +480,9 @@ class SendOrchestratorMixin:
 
     def _latest_user_message(self) -> str:
         """Return the latest user text without depending on mutable state later in the worker."""
-        for message in reversed(getattr(self, "_conversation_history", ())):
-            if message.get('role') != 'user':
-                continue
+        message = _last_submission(getattr(self, "_conversation_history", ()))
+        if message is not None:
             content = message.get('content', '')
-            # These user-role history entries are host instructions or scene data,
-            # not permission to capture on retry or after a Plan confirmation.
-            if isinstance(content, str) and content.startswith(_HOST_CONTEXT):
-                continue
             quick = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {}).get('quick_turn')
             if quick and len(quick) == 4 and message is quick[0] and content == quick[2]:
                 return quick[3]
@@ -494,13 +502,21 @@ class SendOrchestratorMixin:
         user_message = self._latest_user_message()
         if not user_message:
             return
-        state = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {})
+        sessions = getattr(self, '_sessions', {})
+        sid = getattr(self, '_session_id', None)
+        state = sessions.get(sid, {})
         if state.get('recovery'):
             from .run_recovery import review
             return review(self)
         if pending_paused(self):
             self._show_toast("待办已暂停，请重新说明需要执行的操作。")
             return
+        if sid in sessions:
+            retry = state.get('retry_turn')
+            if not retry or retry[0] is not _last_submission(history):
+                self._show_toast("无法确认本轮尚未写入，请先核对结果或计划，再明确下一步。")
+                return
+            user_message = retry[1]
         quick = state.get('quick_turn')
         options = None
         if quick and (quick[3] if len(quick) == 4 else quick[0].get('content')) == user_message:
@@ -618,12 +634,12 @@ class SendOrchestratorMixin:
         plan = execution_context.get('plan_data') or {}
         # Only the exact plan returned by this tab's successful card confirmation
         # can cross the handoff. Copies from tools, retries or history cannot.
-        approved = (confirmed_plan_execution and plan is getattr(self, '_manual_plan_handoff', None)
+        approved = (confirmed_plan_execution and plan is getattr(self, '_plan_handoff', None)
                     and plan.get('session_id') == session_id and plan.get('status') == 'confirmed')
-        self._manual_plan_handoff = None
+        self._plan_handoff = None
         needs_card = intent in CARD_INTENTS or bool(plan.get('approval'))
-        run.plan_approval_pending = needs_card and not approved
-        stopped = intent in PAUSED_INTENTS or getattr(run, "writes_paused", False) is True
+        run.plan_approval_pending = not approved and (needs_card or (confirmed_plan_execution and bool(plan)))
+        stopped = intent in READ_ONLY_INTENTS or getattr(run, "writes_paused", False) is True
         paused = pending_paused(self, plan=confirmed_plan_execution) or stopped or run.plan_approval_pending
         plan_limits = restrictions(user_last_msg, intent=intent) if plan_mode or confirmed_plan_execution else frozenset()
         if paused or plan_limits or needs_card:
