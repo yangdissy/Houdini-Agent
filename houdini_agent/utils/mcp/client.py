@@ -2950,13 +2950,14 @@ class HoudiniMCP:
         
         try:
             if action == "undo":
-                hou.undos.performUndo()
-                return True, "已撤销"
+                done = hou.undos.performUndo()
             elif action == "redo":
-                hou.undos.performRedo()
-                return True, "已重做"
+                done = hou.undos.performRedo()
             else:
                 return False, f"未知操作: {action}"
+            if not done:
+                return False, f"Houdini 未确认 {action} 成功。请检查历史栈，不要自动重试。"
+            return True, "已撤销" if action == "undo" else "已重做"
         except Exception as e:
             return False, f"操作失败: {str(e)}"
 
@@ -6587,7 +6588,7 @@ class HoudiniMCP:
         if not action:
             return {"success": False, "error": "缺少 action 参数"}
         ok, msg = self.undo_redo(action)
-        return _message_result(ok, msg)
+        return dict(_message_result(ok, msg), replay_safe=False)
 
     def _tool_execute_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
         code = args.get("code", "")
@@ -7962,7 +7963,7 @@ class HoudiniMCP:
                 else:
                     result = handler(arguments)
             # 工具返回失败时，自动附加用法提示
-            if not result.get("success") and result.get("error"):
+            if not result.get("success") and result.get("error") and tool_name != "undo_redo":
                 result["error"] = self._append_usage_hint(tool_name, result["error"], result.get("error_code", ""))
             # ★ Hook: on_after_tool — 通知插件工具执行完成
             try:

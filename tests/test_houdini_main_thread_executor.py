@@ -437,6 +437,85 @@ class HoudiniMainThreadExecutorTest(unittest.TestCase):
             else:
                 sys.modules["hou"] = old_hou
 
+    def test_history_dispatch_does_not_open_a_group_or_replay_failed_hom(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock, patch
+        from houdini_agent.utils.mcp import client
+
+        host = _HouStub()
+        @contextmanager
+        def group(label):
+            host.undos.beginGroup(label)
+            try:
+                yield
+            finally:
+                host.undos.endGroup()
+
+        host.undos.group = group
+        executor = HoudiniMainThreadExecutor(Mock(), Mock(), queue.Queue())
+        mcp = client.HoudiniMCP()
+        semantics = executor._tool_semantics("undo_redo")
+        self.assertTrue(semantics["mutating"] and semantics["execution_barrier"])
+        for action in ("undo", "redo"):
+            for outcome in (True, False, None, RuntimeError("HOM failure")):
+                def perform():
+                    if host.undos.events:
+                        raise RuntimeError("Cannot undo/redo within an undo group")
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                call = Mock(side_effect=perform)
+                setattr(host.undos, "perform" + action.title(), call)
+                with patch.dict(sys.modules, hou=host), patch.object(client, "hou", host):
+                    result = executor.run_in_main_thread(
+                        "undo_redo", {"action": action}, mcp.execute_tool, Mock(), Mock(), Mock(),
+                        Mock(), set(), str)
+                call.assert_called_once_with()
+                self.assertEqual(result["success"], outcome is True, result)
+                self.assertEqual(host.undos.events, [])
+                self.assertEqual(host.set_modes, [])
+
+    def test_guard_and_restore_only_suspend_undo_for_automatic_mode_changes(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        host = _HouStub()
+        host.isUIAvailable = lambda: True
+        disabled = []
+        @contextmanager
+        def disable():
+            disabled.append(True)
+            try:
+                yield
+            finally:
+                disabled.pop()
+
+        stack = []
+        def switch(mode):
+            if not disabled:
+                stack.append("Change Update Mode")
+            host.current_mode = mode
+
+        def edit(*args):
+            if not disabled and host.undos.events[-1][0] == "begin":
+                stack.append("parameter")
+            return {"success": True}
+
+        host.undos.disabler = disable
+        host.setUpdateMode = switch
+        tab = SimpleNamespace(_pre_agent_update_mode=host.current_mode)
+        executor = HoudiniMainThreadExecutor(Mock(), Mock(), queue.Queue())
+        with patch.dict(sys.modules, hou=host):
+            executor.run_in_main_thread("set_node_parameter", {}, edit, Mock(), Mock(), Mock(),
+                                        Mock(), set(), str)
+            self.assertIs(host.current_mode, host.updateMode.Manual)
+            RuntimeStateMixin._restore_update_mode(tab)
+            self.assertIs(host.current_mode, host.updateMode.Auto)
+            self.assertEqual(stack, ["parameter"])
+            self.assertEqual(disabled, [])
+
     def test_cook_guard_respects_confirmed_persistent_auto(self):
         old_hou = sys.modules.get("hou")
         hou_stub = _HouStub()

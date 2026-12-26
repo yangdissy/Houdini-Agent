@@ -955,7 +955,8 @@ class ToolRegistry:
                     requires_confirmation=name in self.policy.tools.get("confirmation_tools", ()),
                     path_kinds=_infer_path_kinds(tool_def),
                     mutating=name in _MUTATING_TOOLS,
-                    undo=name in _MUTATING_TOOLS,
+                    # HOM cannot traverse the history while a group is open.
+                    undo=name in _MUTATING_TOOLS and name != "undo_redo",
                     cook_triggering=name in _COOK_TRIGGERING_TOOLS,
                     cook_before_read=name in _COOK_BEFORE_READ_TOOLS,
                     external_mcp_visible=name in _EXTERNAL_MCP_VISIBLE_TOOLS,

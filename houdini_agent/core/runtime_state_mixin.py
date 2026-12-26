@@ -339,7 +339,8 @@ class RuntimeStateMixin:
         try:
             import hou  # type: ignore
             if hou.updateModeSetting() != user_mode:
-                hou.setUpdateMode(user_mode)
+                from .houdini_main_thread_executor import set_guard_mode
+                set_guard_mode(hou, user_mode)
                 if hou.updateModeSetting() != user_mode:
                     return False
         except Exception as e:

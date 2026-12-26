@@ -25,6 +25,15 @@ class _OwnerClosed(Exception):
     pass
 
 
+def set_guard_mode(hou, mode):
+    """Keep automatic cook-guard transitions off the GUI undo and redo stacks."""
+    if getattr(hou, "isUIAvailable", lambda: False)():
+        with hou.undos.disabler():
+            hou.setUpdateMode(mode)
+    else:
+        hou.setUpdateMode(mode)
+
+
 class HoudiniMainThreadExecutor:
     """Owns queueing state for Houdini tools dispatched to the Qt main thread."""
 
@@ -627,7 +636,7 @@ class HoudiniMainThreadExecutor:
         try:
             import hou  # type: ignore
             if hou.updateModeSetting() != hou.updateMode.Manual:
-                hou.setUpdateMode(hou.updateMode.Manual)
+                set_guard_mode(hou, hou.updateMode.Manual)
         except Exception:
             pass
 
