@@ -472,6 +472,12 @@ class HarnessToolPolicyEngine:
                 tool_name in self.policy.tools[group]
                 for group in ("destructive_tools", "scene_mutation_tools", "code_exec_tools")):
             return self._decision("deny", f"Plan planning blocked tool: {tool_name}", required_control="deny")
+        from .turn_constraints import conflicts_with_turn
+        if conflicts_with_turn(tool_name, safe_args, meta, context.get("user_message")):
+            return self._decision(
+                "deny", "本轮用户限制与操作冲突或范围不明。未执行，请先向用户澄清。",
+                required_control="deny",
+            )
         confirm_mode = bool(context.get("confirm_mode", False))
         confirmed = bool(context.get("confirmed", False))
         skill_params = safe_args.get("params") if isinstance(safe_args.get("params"), dict) else {}
