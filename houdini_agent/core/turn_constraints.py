@@ -74,7 +74,8 @@ _EFFECTS = {
     "insert_multiparm_instance": "parameter", "remove_multiparm_instance": "parameter",
     "upsert_spare_parameter": "parameter", "visual_trial": "parameter",
     "cook_node": "cook", "cook_sample_frames": "cook", "temporary_auto_validate_geometry": "cook",
-    "set_viewport_camera": "camera",
+    # fx_preview switches from Manual to Auto even without a temporary_auto flag.
+    "preview_fx_versions": "cook", "set_viewport_camera": "camera",
 }
 
 
@@ -89,7 +90,7 @@ def _effects(name, args, meta):
         return {"unknown"}
     if name == "fx_versions" and args.get("action") == "status":
         return set()
-    if name in ("preview_fx_motion", "preview_fx_versions"):
+    if name == "preview_fx_motion":
         return {"cook"} if args.get("temporary_auto") else set()
     if name in ("run_skill", "undo_redo", "fx_versions") or (
             getattr(meta, "source", "") == "plugin" and (meta.mutating or "readonly" not in meta.tags)):

@@ -225,6 +225,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             ("execute_python", dict(code="pass")), ("execute_shell", dict(command="example")),
             ("run_skill", dict(skill_name="example", params={})), ("save_hip", {}),
             ("perf_start_profile", {}), ("set_update_mode", dict(mode="manual")),
+            ("preview_fx_versions", dict(node_paths=["/obj/a"])),
         ]
         names = {n for n, _ in writes}
         for confirm in (False, True):
@@ -325,6 +326,22 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertEqual(result["error_code"], expected)
         tab._request_tool_confirmation.assert_called_once()
         tab._execute_tool_in_main_thread.assert_not_called()
+
+    def test_task_withdrawal_distinguishes_observation_from_temporary_mode_changes(self):
+        from houdini_agent.core.turn_constraints import conflicts, restrictions
+        from houdini_agent.utils.tool_registry import get_tool_registry
+        registry = get_tool_registry()
+        limits = restrictions("撤回刚才的要求")
+        for name, args, denied in (
+            ("preview_fx_versions", {"node_paths": ["/obj/a"]}, True),
+            ("preview_fx_motion", {"temporary_auto": True}, True),
+            ("preview_fx_motion", {"temporary_auto": False}, False),
+            ("fx_versions", {"action": "status"}, False),
+            ("fx_versions", {"action": "approve"}, True),
+            ("create_nodes_batch", {"dry_run": True}, False),
+            ("create_nodes_batch", {"dry_run": False}, True),
+        ):
+            self.assertEqual(conflicts(name, args, registry.get_meta(name), limits), denied, (name, args))
 
     def test_bound_target_correction_only_routes_and_never_authorizes_a_write(self):
         from houdini_agent.core.send_orchestrator_mixin import _routing_anchor

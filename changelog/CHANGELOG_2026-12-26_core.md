@@ -128,3 +128,19 @@ python scripts/benchmark_tool_runtime.py
 ```
 
 两种计量各通过 2,020 项，各排除 21 项宿主测试。新增模拟从面板请求装配到主线程派发边界，确认开启与关闭时均在第 2、3 轮拒绝按名加载和依赖带回的禁用写入，批量尝试创建和连线均为零派发、零确认。用户明确换题后各派发一次。本轮未运行 Houdini、GUI、真实模型或生产镜头。
+
+## 第四轮 · 任务撤回和节点作用范围
+
+- 在 fd65599 上自构四种口语撤回，确认关闭时 4/4 仍能重载并派发参数修改。禁止 A 而允许 B 时，修改 B 的单项派发成功，初选、重载和批量派发失败。
+- 824d410 与 0b3ab54 将撤回用于续接、初选、依赖、按名加载与执行前检查。14 种中英撤回各测两种确认设置，后续模型轮次尝试 11 种操作，共 308 次，模拟适配器及确认回调均为零次。只读查询及后续用户明确要求的新编辑仍可派发。版本预览可能自动切换更新模式，也纳入保护。提前拦截返回 `policy_denied` 和 `not_started`，真实确认拒绝保留 `confirmation_cancelled`。
+- 能确定全部写入目标的工具才适用路径例外。明确允许的 B 或 B、C 可执行，禁止节点、上下级、同名短名、混合批次、歧义候选和未指定目标要求澄清。按绝对路径逐项检查，无法静态判定脚本、别名及复杂复合操作时保守拒绝。
+- 7f39e8b 独立合入 b367aac，无文本冲突。首次联测将“不是 A，是 B”误当成整轮排除。1a3d2e7 将有场景锚点的单目标更正用于候选提示，单独更正不能授权写入。跨会话、撤回、负向指令及多目标冲突先拦截。公开开发样例中，模拟发送保留原任务工具 12/12，负例误带 0/10。直接检索更正原句前五仅 2/12，缺少前轮意图，未调整排序或独立评分。
+
+沿用第三轮的两种隔离全量命令。可额外复核发送、派发和原句检索。
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py tests/test_context_parity.py tests/test_context_corrections.py
+python -c "import tests.test_harness_execution_boundary; from tests.test_context_parity import TARGETS; from houdini_agent.utils.tool_registry import get_tool_registry; r=get_tool_registry(); print(sum(n in {t['name'] for t in r.search_contracts(query=q, mode='agent', limit=5, enabled_only=True)} for _,q,n in TARGETS),len(TARGETS))"
+```
+
+估算与实际分词各通过 2,026 项，各排除 21 项宿主测试。沿用第三轮 21 文件口径，fd65599 至本轮产品总行数 27,557 → 27,740，有效行 23,452 → 23,602。口语判断仍依赖规则，聊天限制只覆盖带有本轮上下文的受控派发，不能抢停已经进入宿主的操作。未运行真实模型、GUI、宿主或生产镜头。
