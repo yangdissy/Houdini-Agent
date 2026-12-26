@@ -12,7 +12,8 @@ from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.turn_constraints import (
-    conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate, task_intent, withdraws_task,
+    CARD_INTENTS, PAUSED_INTENTS, conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate,
+    task_intent, withdraws_task,
 )
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
@@ -620,11 +621,11 @@ class SendOrchestratorMixin:
         approved = (confirmed_plan_execution and plan is getattr(self, '_manual_plan_handoff', None)
                     and plan.get('session_id') == session_id and plan.get('status') == 'confirmed')
         self._manual_plan_handoff = None
-        needs_card = intent == 'confirm_plan' or bool(plan.get('approval'))
+        needs_card = intent in CARD_INTENTS or bool(plan.get('approval'))
         run.plan_approval_pending = needs_card and not approved
-        stopped = withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
+        stopped = intent in PAUSED_INTENTS or getattr(run, "writes_paused", False) is True
         paused = pending_paused(self, plan=confirmed_plan_execution) or stopped or run.plan_approval_pending
-        plan_limits = restrictions(user_last_msg) if plan_mode or confirmed_plan_execution else frozenset()
+        plan_limits = restrictions(user_last_msg, intent=intent) if plan_mode or confirmed_plan_execution else frozenset()
         if paused or plan_limits or needs_card:
             run.yolo_mode = yolo = False
         if "create_plan" in plan_limits or (confirmed_plan_execution and "*" in plan_limits):
@@ -687,7 +688,9 @@ class SendOrchestratorMixin:
             elif use_agent and not plan_mode and not confirmed_plan_execution:
                 sys_prompt = sys_prompt + tr('ai.agent_suggest_plan_prompt')
                 # ★ 直接执行模式：抑制模型主动逐步征询确认，一次性完成整条流程
-                if not confirm_mode:
+                if run.plan_approval_pending:
+                    sys_prompt += '\nWait for explicit user approval. Read-only checks are allowed. Do not perform edits.'
+                elif not confirm_mode:
                     sys_prompt = sys_prompt + tr('ai.direct_execute_prompt')
             
             # ★ 个性注入：将成长系统形成的个性特征追加到 system prompt 末尾

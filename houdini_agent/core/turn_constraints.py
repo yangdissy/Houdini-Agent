@@ -35,18 +35,40 @@ _DRAFT_ONLY = re.compile(
     r"(?:只|仅)(?:需|要|做|给|出|拟定?|制[订定]|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
     r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
 _PLAN = re.compile(r"计划|方案|规划|草[案稿]|起草|草拟|拟[定订]|任务清单|\b(?:plans?|planning|draft(?:ing)?|create_plan)\b", re.I | re.ASCII)
-_APPROVAL = re.compile(
-    r"确认|批准|同意|许可|授权|点头|过目|审[核批]|先问|问(?:一下|过)?我|征得|"
-    r"\b(?:approv(?:e|al)|confirm(?:ation)?|permission|consent|sign[ -]?off|ask (?:me|first)|check with me|my (?:ok|go.ahead))\b",
+# An instruction to verify a fact is distinct from waiting for the user.
+_VERIFY = re.compile(
+    r"^(?:(?:请|麻烦|帮我|替我|先|你|仅|只|\s)*(?:确认|核对)(?:一下|下)?\s*"
+    r"(?=(?:当前|这个|该|选中|的|是否|\s)*(?:场景|节点|参数|数值|属性|选区|路径|帧|[trs][xyz]))|"
+    r"(?:(?:can|could|would) you )?(?:please |first |just |only )*(?:confirm|verify)\s+"
+    r"(?=(?:(?:whether|that|the|this|current|selected|actual)\s+)*(?:scene|parameters?|parms?|values?|nodes?|selection|frame|scale|transform|[trs][xyz])\b))",
     re.I | re.ASCII)
+_APPROVAL = re.compile(
+    r"确认|批准|同意|许可|授权|点头|过目|审[核批]|先询?问|问(?:一下|过)?我|征[得询]|等我|经我|等到|待我|收到我的|"
+    r"\b(?:approv(?:ed?|al)|agree[ds]?|confirm(?:ed|ation)?|permission|consent|sign[ -]?off|ask (?:me|first|whether|if)|"
+    r"check with me|(?:wait for|until|once|after|when|if) (?:i|me|my)|my (?:ok(?:ay)?|go[ -]ahead))\b", re.I | re.ASCII)
+_CONDITIONAL = re.compile(r"如果|假如|只有.{1,36}才|等.{1,24}(?:之后|以后|了)再|\b(?:if|unless|only (?:once|after|when))\b", re.I | re.ASCII)
 _DRAFT_REQUEST = re.compile(
     r"^(?:(?:请|麻烦)你?)?(?:帮我|替我|给我)?(?:先)?(?:制[订定]|拟|起草|草拟|编写|生成|创建|做|写|列|出|规划|设计|给)|"
     r"^(?:please )?(?:draft|make|write|prepare|create|generate|plan|propose|draw up|create_plan)\b|"
     r"^(?:请)?(?:使用|用|调用|use )\s*create_plan\b", re.I | re.ASCII)
-_EXECUTE = re.compile(
-    r"(?:请|麻烦)?(?:帮我)?(?:再|现在|直接|立即|马上)?(?:按(?:此|计划|方案))?"
-    r"(?:执行|实施|落地|应用)(?:它|(?:这个|这份|该|此|刚才的)?(?:计划|方案))?|"
-    r"(?:please )?(?:now )?(?:execute|implement|apply|run)(?: it| (?:this|the|a) plan)?(?: now)?", re.I)
+_ZH_PLAN = r"(?:(?:当前|现有|刚才|上述|上面)的?)?(?:这[个份]?|该|此|本)?(?:计划|方案|草稿)"
+_EN_PLAN = r"(?:this|the) (?:(?:current|pending|proposed) )?(?:plan|draft)"
+_ZH_RUN = r"(?:请|麻烦)?(?:帮我)?(?:再|现在|直接|立即|马上)?(?:开始|继续)?(?:执行|实施|落地|应用)"
+_EN_RUN = r"(?:please )?(?:now )?(?:execute|implement|apply|run|proceed with|go ahead with)"
+_ZH_COMMAND = rf"(?:{_ZH_RUN}{_ZH_PLAN}|(?:请|可以)?按(?:照)?{_ZH_PLAN}{_ZH_RUN})吧?"
+_EN_COMMAND = rf"{_EN_RUN} {_EN_PLAN}(?: now)?"
+_EXECUTE = re.compile(rf"{_ZH_COMMAND}|{_EN_COMMAND}|{_ZH_RUN}它?|{_EN_RUN}(?: it)?", re.I)
+# Only a complete first-person decision or an explicit imperative can renew
+# one pending draft. Never remove quotes, paths or qualifiers before matching.
+_CONSENT = re.compile(
+    rf"确认{_ZH_COMMAND}|(?:我(?:现在|明确)?(?:批准|授权|确认|同意|允许)|批准|同意)(?:你)?[，,。 ]*(?:并)?"
+    rf"(?:{_ZH_COMMAND}|{_ZH_PLAN}(?:[，,。 ]*(?:并)?{_ZH_RUN}吧?)?|{_ZH_RUN}吧?)|"
+    rf"(?:i (?:approve|authorize|confirm|agree(?: to)?|consent to)|yes|approve)[,.]? (?:and )?"
+    rf"(?:{_EN_COMMAND}|(?:(?:executing|execution of) )?{_EN_PLAN}"
+    rf"(?:[,.]? (?:and )?(?:please )?(?:execute(?: it)?|proceed|go ahead)(?: now)?)?)", re.I)
+CARD_INTENTS = frozenset({"confirm_plan", "approve_plan"})
+RENEWAL_INTENTS = frozenset({"execute_plan", "approve_plan"})
+PAUSED_INTENTS = frozenset({"withdraw", "pause", "clarify", "query"})
 _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
     r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
@@ -61,13 +83,25 @@ _IDENTIFIER = re.compile(r"(?:命名|名为|改名|叫|标识符|变量|参数�
 _TAIL = re.compile(r"(?:一下|下去|来|下|住|掉|这里?|一停|执行|操作|继续|处理|运行|做|进行|了|吧|啊|呀|啦|哈|呢|嘛|呗|哦|先|please|for now|\s)*$", re.I)
 
 
-def _plan_intent(text, inquiry):
-    """Classify the plan object within each clause, regardless of its modifiers."""
-    if "/" in text:
-        text = _PATH.sub(" ", text)
+def _plan_intent(original, plain, inquiry):
+    """Resolve authority from the whole turn, then classify any remaining conditions."""
+    command = " ".join(original.split()).rstrip("。.!！ ")
+    if _CONSENT.fullmatch(command):
+        return "approve_plan"
+    if _PLAN.search(command) and _EXECUTE.fullmatch(command):
+        return "execute_plan"
+    text, verifying = _VERIFY.subn(" ", _PATH.sub(" ", plain).strip())
     approval = _APPROVAL.search(text)
     if not _PLAN.search(text):
-        return "confirm_plan" if approval and not inquiry else ""
+        if approval or _CONDITIONAL.search(text):
+            return "confirm_plan"
+        if verifying:
+            # "Check whether it changed" only asks for a fact. A separate
+            # imperative ("then change it") can request an edit.
+            parts = re.split(r"[,，;；。]|然?后|再|并且?|\b(?:and|then)\b", text, flags=re.I)
+            if not any(_action_request(part) for part in parts[1:]):
+                return "query"
+        return ""
     draft = execute = qualified = False
     for clause in map(str.strip, _PATH_CLAUSE.split(text)):
         if not clause:
@@ -88,15 +122,16 @@ def _plan_intent(text, inquiry):
             execute = True
         elif not drafting:
             qualified = True
-    if inquiry or re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
-        return "no_plan"
+    if not approval and (inquiry or _CONDITIONAL.search(text)):
+        return "query"
     if _DRAFT_ONLY.search(text):
         return "draft"
-    # A condition anywhere in the user's request overrides local imperatives.
-    if approval or (execute and qualified):
+    if approval:
         return "confirm_plan"
     if execute:
-        return "execute_plan"
+        return "new_plan" if draft and not qualified else "confirm_plan"
+    # References to earlier suggestions may still supply routing context.
+    # They do not permit approval or creation of a persisted plan.
     return "draft" if draft else "no_plan"
 
 
@@ -109,7 +144,7 @@ def task_intent(text):
         return "redo" if history.group().lower() in ("重做", "redo") else "undo"
     plain = _QUOTE.sub(" ", text).strip()
     inquiry = _INQUIRY.search(plain)
-    plan = _plan_intent(plain, inquiry)
+    plan = _plan_intent(text, plain, inquiry)
     if not plan and _PLAN.search(text) and not _PLAN.search(plain):
         plan = "no_plan"  # Quoting a plan is not a request to draft it.
     for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
@@ -141,7 +176,7 @@ def task_intent(text):
 
 
 def withdraws_task(text):
-    return task_intent(text) in {"withdraw", "pause", "clarify", "query"}
+    return task_intent(text) in PAUSED_INTENTS
 
 
 def pending_paused(tab, *, plan=False):
@@ -163,6 +198,8 @@ def pause_pending(tab, text):
             return False
     session = getattr(tab, "_sessions", {}).get(tab._session_id, {})
     session.pop("renew_plan_id", None)
+    if not active:
+        session.pop("review_plan", None)
     manager = getattr(tab, "_plan_manager", None)
     # An unrelated edit can restart the agent but cannot approve a previous
     # draft. This also covers shortcuts rejected before history is appended.
@@ -173,20 +210,25 @@ def pause_pending(tab, text):
                 manager.hold_draft(tab._session_id)
             except OSError:
                 tab._show_toast("未能保存计划暂停状态。请在关闭前重试。")
-    elif not active and intent == "execute_plan":
-        session.pop("plan_blocked", None)
+    elif not active and intent in RENEWAL_INTENTS:
         existing = manager.load_plan(tab._session_id) if manager is not None else None
         if existing and existing.get("status") == "draft":
-            if not existing.get("plan_id") or existing.get("session_id") != tab._session_id:
+            projected = getattr(tab, '_projected_plan_key', None)
+            if (not existing.get("plan_id") or existing.get("session_id") != tab._session_id
+                    or projected and projected != (tab._session_id, existing["plan_id"])):
                 session["plan_blocked"] = True
                 tab._show_toast("无法核对草稿身份，请先检查当前会话的计划。")
                 return True
             # A new request can reopen approval for this exact draft. It is
             # not itself a click on the confirmation card.
             session["renew_plan_id"] = existing["plan_id"]
+            session.pop("plan_blocked", None)
             session.pop("writes_paused", None)
             tab._conversation_history.append(dict(role="user", content=text))
             tab._slash_command_reply(text, "已保留当前草稿。请核对计划并点击确认后执行。")
+            return True
+        if intent == "approve_plan":
+            tab._show_toast("当前会话没有可确认的草稿，请先核对计划。")
             return True
     if intent not in {"withdraw", "pause", "clarify"} and not (active and intent == "no_plan"):
         return False
@@ -216,17 +258,19 @@ def new_user_goal(text):
     """Only actual submissions may clear the pause, never retries or tool messages."""
     intent = task_intent(text)
     if intent and intent != "no_plan":
-        return intent in ("undo", "redo", "execute_plan")
+        return intent in ("undo", "redo", "execute_plan", "new_plan")
     plain = _QUOTE.sub(" ", text)
     if _INQUIRY.search(plain):
         return False
-    return any(
-        not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.match(
-            r"(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|先|只|仅|直接|重新)?(?:"
-            r"重新开始|重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
-            r"(?:把|将|在|对).+?(?:改|设|调|移动|创建|新建|删除|连接))|"
-            r"(?:please )?(?:restart|create|add|connect|delete|save|set|move|modify|edit|build)\b", part.strip(), re.I)
-        for part in _PATH_CLAUSE.split(plain))
+    return any(map(_action_request, _PATH_CLAUSE.split(plain)))
+
+
+def _action_request(part):
+    return not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.match(
+        r"(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|先|只|仅|直接|重新)?(?:"
+        r"重新开始|重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
+        r"(?:把|将|在|对).+?(?:改|设|调|移动|创建|新建|删除|连接))|"
+        r"(?:please )?(?:restart|create|add|connect|delete|save|set|move|change|modify|edit|build)\b", part.strip(), re.I)
 
 _NEGATION = re.compile(
     r"(?<!要)不要|不是|不准|不许|不允许|不可以|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
@@ -375,10 +419,11 @@ def _matches_exception(limit, name, args, effects):
             and all(isinstance(t, str) and t in paths for t in targets))
 
 
-def restrictions(user_message):
+def restrictions(user_message, *, intent=None):
     """Compile only denials. Keep no user text in run state or audit records."""
-    intent = task_intent(user_message)
-    if intent in {"withdraw", "pause", "clarify", "query"}:
+    if intent is None:
+        intent = task_intent(user_message)
+    if intent in PAUSED_INTENTS:
         return frozenset({"*", "create_plan"})
     denied = {"*"} if intent == "draft" else set()
     if intent == "no_plan":
