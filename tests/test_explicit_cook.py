@@ -1,5 +1,5 @@
 """Manual cook and undo error boundaries. No live Houdini required."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -42,7 +42,7 @@ def host(monkeypatch):
     node.cook.side_effect = cook
     hou = SimpleNamespace(node=lambda path: node, mode=mode.Manual, updateMode=mode,
                           setUpdateMode=set_mode, updateModeSetting=lambda: hou.mode,
-                          isUIAvailable=lambda: True, RedrawBlock=block, undos=Mock())
+                          isUIAvailable=lambda: True, RedrawBlock=block, undos=SimpleNamespace(disabler=nullcontext))
     monkeypatch.setattr(client, "hou", hou)
     return client.HoudiniMCP(), hou, node, events
 
@@ -107,6 +107,29 @@ def test_headless_restore_recovers_without_recooking(host):
     assert mcp.cook_node(node.path())[0]
     assert events == ["auto", "cook", "failed", "manual"]
     assert hou.mode == "manual"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_gui_undo_disabled_only_during_mode_switches(host, fails):
+    mcp, hou, node, events = host
+
+    @contextmanager
+    def disable():
+        events.append("off")
+        try:
+            yield
+        finally:
+            events.append("on")
+
+    hou.undos.disabler = disable
+    if fails:
+        node.cook.side_effect = RuntimeError("bad SOP")
+    ok, _ = mcp.cook_node(node.path())
+    assert ok is not fails
+    expected = ["block", "off", "mouse", "on"]
+    if not fails:
+        expected.append("cook")
+    assert events == expected + ["off", "manual", "on", "release"]
 
 
 @pytest.mark.parametrize("failure", ["enter", "body", "exit", "both"])

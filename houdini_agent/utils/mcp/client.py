@@ -4175,9 +4175,16 @@ class HoudiniMCP:
         # and cannot construct a RedrawBlock.
         ui = hou.isUIAvailable()
         temporary = hou.updateMode.OnMouseUp if ui else hou.updateMode.AutoUpdate
+
+        def set_mode(mode):
+            # The GUI records mode switches as undoable edits. Keep the
+            # target cook itself outside the disabler.
+            with hou.undos.disabler() if ui else contextlib.nullcontext():
+                hou.setUpdateMode(mode)
+
         with hou.RedrawBlock() if ui else contextlib.nullcontext():
             try:
-                hou.setUpdateMode(temporary)
+                set_mode(temporary)
                 if hou.updateModeSetting() != temporary:
                     raise RuntimeError("临时更新模式未生效，未执行 cook")
                 node.cook(force=force)
@@ -4185,7 +4192,7 @@ class HoudiniMCP:
                 # Retry restoration only, never repeat the requested cook.
                 for attempt in range(2):
                     try:
-                        hou.setUpdateMode(original)
+                        set_mode(original)
                         if hou.updateModeSetting() == original:
                             break
                         raise RuntimeError("更新模式与原值不符")
