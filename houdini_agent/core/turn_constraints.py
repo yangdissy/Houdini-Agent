@@ -35,6 +35,10 @@ _DRAFT_ONLY = re.compile(
     r"(?:只|仅)(?:需|要|做|给|出|拟定?|制[订定]|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
     r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
 _PLAN = re.compile(r"计划|方案|规划|草[案稿]|起草|草拟|拟[定订]|任务清单|\b(?:plans?|planning|draft(?:ing)?|create_plan)\b", re.I | re.ASCII)
+_APPROVAL = re.compile(
+    r"确认|批准|同意|许可|授权|点头|过目|审[核批]|先问|问(?:一下|过)?我|征得|"
+    r"\b(?:approv(?:e|al)|confirm(?:ation)?|permission|consent|sign[ -]?off|ask (?:me|first)|check with me|my (?:ok|go.ahead))\b",
+    re.I | re.ASCII)
 _DRAFT_REQUEST = re.compile(
     r"^(?:(?:请|麻烦)你?)?(?:帮我|替我|给我)?(?:先)?(?:制[订定]|拟|起草|草拟|编写|生成|创建|做|写|列|出|规划|设计|给)|"
     r"^(?:please )?(?:draft|make|write|prepare|create|generate|plan|propose|draw up|create_plan)\b|"
@@ -61,24 +65,36 @@ def _plan_intent(text, inquiry):
     """Classify the plan object within each clause, regardless of its modifiers."""
     if "/" in text:
         text = _PATH.sub(" ", text)
+    approval = _APPROVAL.search(text)
     if not _PLAN.search(text):
-        return ""
-    draft = execute = False
+        return "confirm_plan" if approval and not inquiry else ""
+    draft = execute = qualified = False
     for clause in map(str.strip, _PATH_CLAUSE.split(text)):
+        if not clause:
+            continue
         negative = _NEGATION.search(clause)
         if negative and _PLAN.search(clause):
             # "Draft a plan but do not execute it" still permits a draft.
             if not _EXECUTE.match(clause[negative.end():].strip()):
                 return "no_plan"
-        if not negative:
-            if _PLAN.search(clause) and _DRAFT_REQUEST.search(clause):
-                draft = True
-                clause = re.split(r"并且?|随后|\band\b", clause, flags=re.I)[-1].strip()
-            execute |= bool(_EXECUTE.fullmatch(clause))
+        if negative:
+            qualified = True
+            continue
+        drafting = _PLAN.search(clause) and _DRAFT_REQUEST.search(clause)
+        if drafting:
+            draft = True
+            clause = re.split(r"并且?|随后|\band\b", clause, flags=re.I)[-1].strip()
+        if _EXECUTE.fullmatch(clause):
+            execute = True
+        elif not drafting:
+            qualified = True
     if inquiry or re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
         return "no_plan"
-    if _DRAFT_ONLY.search(text) or (draft and re.search(r"确认|批准|同意|\b(?:approval|approve|confirm)\b", text, re.I)):
+    if _DRAFT_ONLY.search(text):
         return "draft"
+    # A condition anywhere in the user's request overrides local imperatives.
+    if approval or (execute and qualified):
+        return "confirm_plan"
     if execute:
         return "execute_plan"
     return "draft" if draft else "no_plan"
@@ -108,7 +124,7 @@ def task_intent(text):
             word = match.group().lower()
             if plan and _PLAN.search(clause) and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?做", word):
                 continue
-            if plan == "draft" and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
+            if plan in {"draft", "confirm_plan"} and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
                 continue
             if _OBJECT.search(clause) or re.search(r"没说|作废|作罢|不算|算[了啦]|到此为止|到这", word):
                 return "withdraw"
@@ -146,12 +162,28 @@ def pause_pending(tab, text):
         if not (params.get("plan_mode") or (params.get("execution_context") or {}).get("type") == "confirmed_plan"):
             return False
     session = getattr(tab, "_sessions", {}).get(tab._session_id, {})
+    session.pop("renew_plan_id", None)
+    manager = getattr(tab, "_plan_manager", None)
     # An unrelated edit can restart the agent but cannot approve a previous
     # draft. This also covers shortcuts rejected before history is appended.
     if intent in {"no_plan", "withdraw", "pause", "clarify"}:
         session["plan_blocked"] = True
+        if manager is not None:
+            try:
+                manager.hold_draft(tab._session_id)
+            except OSError:
+                tab._show_toast("未能保存计划暂停状态。请在关闭前重试。")
     elif not active and intent == "execute_plan":
         session.pop("plan_blocked", None)
+        existing = manager.load_plan(tab._session_id) if manager is not None else None
+        if existing and existing.get("status") == "draft":
+            # A new request can reopen approval for this exact draft. It is
+            # not itself a click on the confirmation card.
+            session["renew_plan_id"] = existing["plan_id"]
+            session.pop("writes_paused", None)
+            tab._conversation_history.append(dict(role="user", content=text))
+            tab._slash_command_reply(text, "已保留当前草稿。请核对计划并点击确认后执行。")
+            return True
     if intent not in {"withdraw", "pause", "clarify"} and not (active and intent == "no_plan"):
         return False
     session["writes_paused"] = True

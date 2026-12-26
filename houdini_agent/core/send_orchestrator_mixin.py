@@ -613,10 +613,19 @@ class SendOrchestratorMixin:
         run = self._harness_state
         terminal_events = self._pending_terminal_events
         user_last_msg = str(agent_params.get('user_message') or '')
+        intent = task_intent(user_last_msg)
+        plan = execution_context.get('plan_data') or {}
+        # Only the exact plan returned by this tab's successful card confirmation
+        # can cross the handoff. Copies from tools, retries or history cannot.
+        approved = (confirmed_plan_execution and plan is getattr(self, '_manual_plan_handoff', None)
+                    and plan.get('session_id') == session_id and plan.get('status') == 'confirmed')
+        self._manual_plan_handoff = None
+        needs_card = intent == 'confirm_plan' or bool(plan.get('approval'))
+        run.plan_approval_pending = needs_card and not approved
         stopped = withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
-        paused = pending_paused(self, plan=confirmed_plan_execution) or stopped
+        paused = pending_paused(self, plan=confirmed_plan_execution) or stopped or run.plan_approval_pending
         plan_limits = restrictions(user_last_msg) if plan_mode or confirmed_plan_execution else frozenset()
-        if paused or plan_limits:
+        if paused or plan_limits or needs_card:
             run.yolo_mode = yolo = False
         if "create_plan" in plan_limits or (confirmed_plan_execution and "*" in plan_limits):
             # An explicit refusal overrides the planning shortcut, including its
@@ -904,7 +913,7 @@ class SendOrchestratorMixin:
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
                 required_tools=required,
-                allow_history=task_intent(user_last_msg) in ("undo", "redo"),
+                allow_history=intent in ("undo", "redo"),
                 denied_effects=discovery_limits,
             )
             self._tool_exposure.fx_message = fx_message

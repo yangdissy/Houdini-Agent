@@ -441,7 +441,21 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 "create_node", parent_path="/obj", node_type="geo")["success"], text)
         self.assertEqual(tab._execute_tool_in_main_thread.call_count, 8)
 
-    def _plan_flow(self, text, quick, confirm, yolo=True, lang="zh"):
+    def _stream_batch(self, tab, expected):
+        from houdini_agent.utils.ai_client import AIClient
+        client = object.__new__(AIClient)
+        client._tool_executor = tab._execute_tool_with_todo
+        executor = client._get_streaming_tool_executor()
+        exposure = tab._tool_exposure
+        for name, payload in (
+            ("search_tool_contracts", {"query": "create_nodes_batch", "load": True, "limit": 1}),
+            ("create_nodes_batch", {"parent_path": "/obj/geo1", "nodes": [{"type": "grid"}]}),
+        ):
+            result = executor.execute_round([("call_" + name, name, payload, {})],
+                tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"][0]
+            self.assertEqual(result["success"], expected, result)
+
+    def _plan_flow(self, text, quick, confirm, yolo=True, lang="zh", check_card=False):
         from pathlib import Path
         from houdini_agent.core import scene_actions as actions
         from houdini_agent.ui import i18n
@@ -482,12 +496,52 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             tab._continue_yolo_plan(sid, {"ok": True})
             confirmed = (manager.load_plan(sid) or {}).get("status") == "confirmed"
             self.assertEqual(confirmed, tab._start_agent_run.called)
+            if check_card:
+                self.assertTrue(saved)
+                self.assertFalse(confirmed)
+                self.assertEqual(result["status"], "awaiting_confirmation")
+                self.assertEqual(len(tab._planCreated.values), 1)
+                self.assertEqual(saved.get("approval"), "manual")
+                self._stream_batch(tab, False)
+                tab._execute_tool_in_main_thread.assert_not_called()
+                # Reopen the stored draft. A forged model approval or stale
+                # card from another tab must leave the original draft intact.
+                tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+                tab._renderPlanViewer = _SignalStub()
+                tab._restore_plan_projection()
+                self.assertEqual(len(tab._renderPlanViewer.values), 1)
+                card = tab._pending_plan_viewer_queue.get_nowait()
+                tab._session_id = "other"
+                tab._on_plan_confirmed(card)
+                tab._session_id = sid
+                tab._on_plan_confirmed(dict(card, plan_id="stale"))
+                tab._on_plan_confirmed(card, automatic=True)
+                tab._start_agent_run.assert_not_called()
+                self.assertEqual(manager.load_plan(sid), saved)
+                tab._on_plan_confirmed(card)
+                tab._on_plan_confirmed(card)
+                tab._start_agent_run.assert_called_once()
+                confirmed = manager.load_plan(sid)["status"] == "confirmed"
             if confirmed:
                 call = tab._start_agent_run.call_args
                 tab._agent_session_id = sid
                 request(call.kwargs["user_message"], options=call.args[0], yolo=yolo, existing=True)
-                tab._execute_tool_with_todo("create_nodes_batch", parent_path="/obj/geo1", nodes=[{"type": "grid"}])
+                self._stream_batch(tab, True)
+                if check_card:
+                    self.assertFalse(tab._harness_state.yolo_mode)
+                    request(call.kwargs["user_message"], options=call.args[0], yolo=True, existing=True)
+                    self._stream_batch(tab, False)
             return (int(bool(saved)), int(confirmed), tab._execute_tool_in_main_thread.call_count)
+
+    def test_user_confirmation_overrides_both_switches_until_a_matching_card_click(self):
+        for text in ("执行计划，但必须先等我确认", "先征得我同意，然后执行计划",
+                     "Execute the plan, but ask me first", "Wait for my approval before you proceed. Execute the plan."):
+            for quick in (False, True):
+                for confirm in (False, True):
+                    for yolo in (False, True):
+                        with self.subTest(text=text, quick=quick, confirm=confirm, yolo=yolo):
+                            self.assertEqual(self._plan_flow(text, quick, confirm, yolo,
+                                lang="en" if text.isascii() else "zh", check_card=True), (1, 1, 1))
 
     def test_real_plan_lifecycle_obeys_user_goal_in_both_entry_points(self):
         refusals = (
@@ -586,6 +640,27 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             tab._start_agent_run.assert_not_called()
             self.assertEqual(manager.load_plan(sid), saved)
             tab._execute_tool_in_main_thread.assert_not_called()
+
+            # Forget volatile state, restore a different latest edit, and click
+            # the original card. Only a fresh request AND a new click may resume.
+            tab._sessions = {sid: {}}
+            tab._plan_manager = manager = PlanManager(Path(tab._cache_dir))
+            tab._conversation_history = [{"role": "user", "content": "Move another node"}]
+            tab._on_plan_confirmed(saved)
+            tab._start_agent_run.assert_not_called()
+            with self.assertRaises(ValueError):
+                manager.create_plan(sid, _plan_data())
+            self.assertEqual(manager.load_plan(sid), saved)
+            tab.input_edit = Mock()
+            tab._slash_command_reply = Mock()
+            tab.input_edit.toPlainText.return_value = "请执行这个计划"
+            tab._on_send()
+            tab._start_agent_run.assert_not_called()
+            tab._slash_command_reply.assert_called_once()
+            self.assertEqual(manager.load_plan(sid)["status"], "draft")
+            tab._on_plan_confirmed(saved)
+            tab._start_agent_run.assert_called_once()
+            self.assertEqual(manager.load_plan(sid)["status"], "confirmed")
 
     def test_quick_plan_uses_bound_goal_and_preserves_readonly_drafts(self):
         from unittest.mock import Mock

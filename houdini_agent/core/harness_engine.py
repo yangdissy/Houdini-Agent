@@ -177,6 +177,7 @@ class HarnessRuntimeState:
     trace: List[Dict[str, Any]] = field(default_factory=list)
     inherited_limits: frozenset = frozenset()
     writes_paused: bool = False
+    plan_approval_pending: bool = False
     history_attempted: bool = False
 
     def add_trace(self, event: str, **payload: Any):

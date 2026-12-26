@@ -152,7 +152,7 @@ class PlanManager:
     # CRUD
     # ------------------------------------------------------------------
 
-    def create_plan(self, session_id: str, plan_data: dict, *, selection_binding=None) -> dict:
+    def create_plan(self, session_id: str, plan_data: dict, *, selection_binding=None, approval=None) -> dict:
         """创建新 Plan 并持久化
 
         如果该 session 已有 active plan，旧 plan 自动归档。
@@ -206,6 +206,8 @@ class PlanManager:
         if selection_binding is not None:
             # Only the host can bind a shortcut plan. Never accept this from tool arguments.
             plan['selection_binding'] = selection_binding
+        if approval:
+            plan['approval'] = approval  # Host-only, never copied from the generated plan.
         quality_score, diagnostics = self._quality_gate().evaluate(plan)
         plan["quality"] = {
             "score": quality_score,
@@ -218,6 +220,9 @@ class PlanManager:
         old_path = self._plan_path(session_id)
         archive_path = None
         if old_path.exists():
+            old = self.load_plan(session_id)
+            if old and old.get("status") == "draft" and (old.get("approval") or self._held(session_id, old)):
+                raise ValueError("Review or reject the pending draft before replacing it.")
             archive_path = self._archive_path(session_id)
             old_path.rename(archive_path)
 
@@ -308,15 +313,35 @@ class PlanManager:
             self._save(session_id, plan)
         return report
 
-    def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None) -> Optional[dict]:
+    def hold_draft(self, session_id):
+        """Remember revocation without modifying or deleting the original draft."""
+        from ..core.workspace_persistence import atomic_write_json
+        plan = self.load_plan(session_id)
+        if plan and plan.get("status") == "draft":
+            atomic_write_json(self._plan_path(session_id).with_suffix(".hold"), {"plan_id": plan["plan_id"]})
+
+    def _held(self, session_id, plan):
+        hold = self._plan_path(session_id).with_suffix(".hold")
+        return hold.exists() and json.loads(hold.read_text(encoding="utf-8"))["plan_id"] == plan["plan_id"]
+
+    def confirm_plan(self, session_id: str, *, expected_id=None, selection_check=None,
+                     automatic=False, renewed=False) -> Optional[dict]:
         """将 plan 状态设为 confirmed"""
         plan = self.load_plan(session_id)
         if plan:
+            revoked = self._held(session_id, plan)
+            if plan.get("approval") or revoked:
+                if (automatic or not expected_id or plan.get("session_id") != session_id
+                        or ((revoked or plan.get("approval") != "manual") and not renewed)):
+                    raise StalePlanTarget()
+                plan["approval"] = "manual"
             if expected_id is not None and plan.get('plan_id') != expected_id:
                 raise StalePlanTarget()
             if 'selection_binding' in plan and (not selection_check or not selection_check(plan['selection_binding'])):
                 raise StalePlanTarget()
             if plan.get("status", "draft") != "draft":
+                if expected_id is not None:
+                    raise StalePlanTarget()
                 raise ValueError(f"Plan cannot be confirmed from status '{plan.get('status')}'.")
             quality_score, diagnostics = self._quality_gate().evaluate(plan)
             plan["quality"] = {

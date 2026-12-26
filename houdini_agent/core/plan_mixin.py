@@ -39,7 +39,7 @@ from houdini_agent.qt_compat import QtCore, QtWidgets
 from ..ui.i18n import tr
 from ..utils.plan_manager import StalePlanTarget, PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
 from ..utils.plan_runtime import PlanRuntime
-from .turn_constraints import pending_paused, restrictions
+from .turn_constraints import pending_paused, restrictions, task_intent
 from ..ui.cursor_plan_widgets import AskQuestionCard, PlanViewer, StreamingPlanCard
 
 
@@ -104,6 +104,9 @@ class PlanMixin:
                 return {"success": False, "error": "Plan creation is not authorized for this request."}
             binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
             options = {'selection_binding': binding} if binding is not None else {}
+            intent = task_intent(source)
+            if intent in ("confirm_plan", "draft"):
+                options["approval"] = "manual" if intent == "confirm_plan" else "draft_only"
             manager = self._get_plan_manager()
             session = getattr(self, '_sessions', {}).get(session_id, {})
             if session.get("plan_blocked") is True:
@@ -111,9 +114,12 @@ class PlanMixin:
                 if existing and existing.get("status") not in ("completed", "rejected"):
                     return {"success": False, "error": "Previous plan retained. Clarify before replacing it."}
             plan_data = manager.create_plan(session_id, kwargs, **options)
-            if not limits and getattr(run, 'writes_paused', False) is not True:
+            if getattr(run, 'writes_paused', False) is True:
+                manager.hold_draft(session_id)
+            elif not limits:
                 session.pop("plan_blocked", None)
-            automatic = (not limits and not pending_paused(self) and getattr(run, 'yolo_mode', False) is True
+            automatic = (not limits and not plan_data.get("approval") and not pending_paused(self)
+                         and getattr(run, 'yolo_mode', False) is True
                          and run.session_id == session_id and not run.writes_paused
                          and self._registry_execution_mode() == 'plan_planning')
             if automatic:
@@ -537,7 +543,8 @@ class PlanMixin:
         # output, a generated title and a later user turn cannot approve it.
         user_message = self._latest_user_message()
         limits = restrictions(user_message) if isinstance(user_message, str) else frozenset()
-        if automatic and (limits or not user_message or user_message != getattr(self, '_current_user_message', user_message)):
+        if automatic and (limits or not user_message or task_intent(user_message) == "confirm_plan"
+                          or user_message != getattr(self, '_current_user_message', user_message)):
             self._addStatus.emit(tr("ai.yolo_plan_skipped"))
             return
         if "create_plan" in limits or "*" in limits:
@@ -550,6 +557,11 @@ class PlanMixin:
                 if plan_data.get('session_id') != self._session_id:
                     raise StalePlanTarget()
                 options = {'expected_id': plan_data['plan_id'], 'selection_check': same_targets}
+                state = getattr(self, '_sessions', {}).get(self._session_id, {})
+                if not automatic and state.get("renew_plan_id") == plan_data["plan_id"]:
+                    options["renewed"] = True
+            if automatic:
+                options["automatic"] = True
             plan_data = self._get_plan_manager().confirm_plan(self._session_id, **options)
         except StalePlanTarget:
             self._show_toast(tr('scene.changed'))
@@ -567,6 +579,8 @@ class PlanMixin:
             return
         if not plan_data:
             return
+        if not automatic:
+            self._manual_plan_handoff = plan_data
         self._plan_phase = 'executing'
         # Plan 已确认后使用 Agent 执行；同步顶部模式控件及其内部状态。
         if hasattr(self, 'mode_combo'):
@@ -641,6 +655,7 @@ class PlanMixin:
         """
         limits = restrictions(getattr(self, '_current_user_message', '') or '')
         if (pending_paused(self, plan=True) or limits.intersection({"*", "create_plan"})
+                or getattr(getattr(self, "_harness_state", None), "plan_approval_pending", False) is True
                 or getattr(getattr(self, "_harness_state", None), "writes_paused", False) is True):
             return None
         if self._plan_resume_count >= self._MAX_PLAN_RESUMES:

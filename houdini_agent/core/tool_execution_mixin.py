@@ -269,7 +269,9 @@ class ToolExecutionMixin:
         state = self._harness_state
         session_id = (state.session_id if state else None) or self._agent_session_id or self._session_id
         from .turn_constraints import pending_paused
-        paused = pending_paused(self, plan=mode == "plan_executing") or getattr(state, "writes_paused", False) is True
+        paused = (pending_paused(self, plan=mode == "plan_executing")
+                  or getattr(state, "writes_paused", False) is True
+                  or getattr(state, "plan_approval_pending", False) is True)
         def cancelled():
             return state is not None and (state is not self._harness_state
                                           or getattr(state, "writes_paused", False) is True
