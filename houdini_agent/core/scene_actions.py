@@ -170,8 +170,11 @@ def start_action(tab, selection, goal=None):
     tab._conversation_history.append(entry)
     tab._auto_rename_tab(text)
     # Retry must not become a write-capable Agent turn if the toolbar was on Agent.
-    tab._sessions[tab._session_id]['quick_turn'] = (entry, options)
+    # The model needs the translated instructions and selected paths. Policy
+    # needs only the user's own goal, also on retry and plan confirmation.
+    source = goal.strip() if planning else text
+    tab._sessions[tab._session_id]['quick_turn'] = (entry, options, text, source)
     if planning and new_user_goal(goal):
         tab._sessions[tab._session_id].pop("writes_paused", None)
-    tab._start_agent_run(options, user_message=text, inject_scene=False)
+    tab._start_agent_run(options, user_message=source, inject_scene=False)
     return True

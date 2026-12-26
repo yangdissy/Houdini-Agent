@@ -277,6 +277,7 @@ class ToolExecutionMixin:
 
         context = {
             'dispatch_cancelled': cancelled,
+            'history_attempted': getattr(state, 'history_attempted', False) is True,
             'mode': mode,
             'session_id': session_id,
             'run_id': state.run_id if state else '',
@@ -310,6 +311,10 @@ class ToolExecutionMixin:
                 return {"success": False, "error": "Three measured edits did not improve this parameter. Stop tuning it and revise the approach."}
             trials = getattr(state, "visual_trials", None)
             def dispatch(payload):
+                if name == "undo_redo" and state is not None:
+                    # This tool is a serialized execution barrier. Even an
+                    # uncertain result must not advance the stack a second time.
+                    state.history_attempted = True
                 return self._execute_tool_impl(name, payload, skip_builtin_confirm=confirmed or context["yolo_mode"])
             if name in ("preview_fx_motion", "preview_fx_versions"):
                 exposure = getattr(self, "_tool_exposure", None)

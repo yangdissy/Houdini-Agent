@@ -177,6 +177,7 @@ class HarnessRuntimeState:
     trace: List[Dict[str, Any]] = field(default_factory=list)
     inherited_limits: frozenset = frozenset()
     writes_paused: bool = False
+    history_attempted: bool = False
 
     def add_trace(self, event: str, **payload: Any):
         item = {"ts": round(time.time(), 3), "event": event}
@@ -475,6 +476,8 @@ class HarnessToolPolicyEngine:
                 for group in ("destructive_tools", "scene_mutation_tools", "code_exec_tools")):
             return self._decision("deny", f"Plan planning blocked tool: {tool_name}", required_control="deny")
         from .turn_constraints import conflicts_with_turn
+        if tool_name == "undo_redo" and context.get("history_attempted"):
+            return self._decision("deny", "本轮已经尝试过历史操作，请先核对场景，禁止重复执行。")
         if conflicts_with_turn(tool_name, safe_args, meta, context):
             return self._decision(
                 "deny", "本轮用户限制与操作冲突或范围不明。未执行，请先向用户澄清。",

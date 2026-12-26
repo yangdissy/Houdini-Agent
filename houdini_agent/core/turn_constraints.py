@@ -18,12 +18,21 @@ _OBJECT = re.compile(
     r"请求|要求|任务|需求|指令|命令|提议|想法|待办|消息|问题|计划|方案|安排|工作|说的|说过|那句|这句|那条|这条|"
     r"\b(?:requests?|instructions?|messages?|plans?|tasks?|commands?|suggestions?)\b", re.I | re.ASCII)
 _HISTORY = re.compile(r"撤[销消]|重做|回滚|\b(?:undo|redo|roll back)\b", re.I | re.ASCII)
+_DRAFT_ONLY = re.compile(
+    r"(?:只|仅)(?:需|要|做|给|出|拟|制定|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
+    r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
 _SCENE = re.compile(
     r"场景|已(?:经)?(?:执行|完成|做|提交|修改)|上一步|上个步骤|刚才(?:对|做|改|创建|删除|添加|设置|连接)|"
     r"\b(?:scene|houdini|hip|committed|applied|last (?:edit|change|action|step))\b", re.I | re.ASCII)
 _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
-    r"\b(?:it|that|this|previous|last|earlier|now|everything)\b", re.I | re.ASCII)
+    r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
+    r"\b(?:it|that|this|previous|last|earlier|now|everything|actions?|operations?|jobs?|steps?)\b", re.I | re.ASCII)
+_INQUIRY = re.compile(
+    r"[?？]|意思|含义|定义|举例|翻译|区别|解释|说明|示例|讲解|介绍|演示|能否|是否|可以吗|怎么样|怎么|如何|什么|为何|"
+    r"代表|指的是|啥|干嘛|讲讲|说说|告诉我|了解|(?:会|能|可以).{0,24}[吗么]|[吗呢]\s*[。!！]?$|"
+    r"\b(?:what|why|how|when|where|which|explain|describe|meaning|means?|define|example|translate|tell me|show me|"
+    r"(?:can|could|would|should|will|do|does|is)\s+(?:you|i|it|this|there|the|undo|redo))\b", re.I | re.ASCII)
 _NEGATED_CONTROL = re.compile(r"(?:别|不要|不用|不必|不能|不想|不准|勿|不|没(?:有)?(?:说|要)|do not|don['’]t|never)(?:再)?\s*$", re.I)
 _IDENTIFIER = re.compile(r"(?:命名|名为|改名|叫|标识符|变量|参数名|named?|identifier|label|[=:])\s*(?:为|成|is|to)?\s*$", re.I)
 _TAIL = re.compile(r"(?:一下|下去|来|下|住|掉|这里?|一停|执行|操作|继续|处理|运行|做|进行|了|吧|啊|呀|啦|哈|呢|嘛|呗|哦|先|please|for now|\s)*$", re.I)
@@ -34,8 +43,10 @@ def task_intent(text):
     if not isinstance(text, str):
         return ""
     plain = _QUOTE.sub(" ", text).strip()
-    if not plain and _CONTROL.search(text):
-        return "clarify"
+    # Inspect both sides of a mention before accepting a history direction.
+    # Quoted examples and questions cannot authorize an operation.
+    inquiry = _INQUIRY.search(plain)
+    quoted_history = _HISTORY.search(text) and not _HISTORY.search(plain) and not _IDENTIFIER.search(plain)
     direction = ""
     for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
         clause = clause.strip()
@@ -46,10 +57,15 @@ def task_intent(text):
             if _NEGATED_CONTROL.search(before) or (_IDENTIFIER.search(before) and not after):
                 continue
             word = match.group().lower()
+            if _DRAFT_ONLY.search(plain) and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
+                continue
             if _OBJECT.search(clause) or re.search(r"没说|作废|作罢|不算|算[了啦]|到此为止|到这", word):
                 return "withdraw"
             if _HISTORY.fullmatch(word):
-                if not _SCENE.search(clause) or re.search(r"怎么|如何|解释|能否|是否|how|explain", before, re.I):
+                if inquiry:
+                    # A separate cancellation in this message still revokes pending work.
+                    continue
+                if not _SCENE.search(clause):
                     return "clarify"
                 action = "redo" if word in ("重做", "redo") else "undo"
                 if direction and direction != action:
@@ -57,13 +73,15 @@ def task_intent(text):
                 direction = action
             elif _TAIL.fullmatch(after) or _RETRACT.search(after):
                 return "pause"
-    if not direction and _CONTROL.search(text) and re.search(r"意思|解释|举例|翻译|explain|means?", plain, re.I):
-        return "clarify"
+    if quoted_history or ((inquiry or not plain) and _CONTROL.search(text)):
+        return "query"
+    if _DRAFT_ONLY.search(plain):
+        return "draft"
     return direction
 
 
 def withdraws_task(text):
-    return task_intent(text) in {"withdraw", "pause", "clarify"}
+    return task_intent(text) in {"withdraw", "pause", "clarify", "query"}
 
 
 def pending_paused(tab):
@@ -110,7 +128,7 @@ def new_user_goal(text):
     if intent:
         return intent in ("undo", "redo")
     plain = _QUOTE.sub(" ", text)
-    if re.search(r"如何|怎么|解释|说明|[?？]|\b(?:explain|how)\b", plain, re.I):
+    if _INQUIRY.search(plain):
         return False
     return any(
         not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.search(
@@ -123,10 +141,10 @@ _NEGATION = re.compile(
     r"(?<![特分区识类级])别|不(?=新?建|创|加|搭|添|做|删|连|接|修?改|调整|动|碰|保存|写|执行|运行)|"
     r"\b(?:do\s+not|don['’]t|never|no|without|avoid|must\s+not)\b", re.I | re.ASCII)
 _CLAUSE = re.compile(
-    r"[,，;；。!！?？\n]|但是?|不过|而是|然后|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"
+    r"[,，;；。!！?？\n]|\.(?=\s|$)|但是?|不过|而是|然后|改为|改成|(?=只[用需想要看读查改做]|仅[需想要看读查改做])|"
     r"(?<!不)可以|\b(?:but|instead|however|then)\b", re.I | re.ASCII)
 _PATH_CLAUSE = re.compile(
-    r"[,，;；。!！?？\n]|但是?|不过|而是|然后|(?=(?:只|仅)(?:改|修改|调整|设置|允许|删除)\s*/)|"
+    r"[,，;；。!！?？\n]|\.(?=\s|$)|但是?|不过|而是|然后|(?=(?:只|仅)(?:改|修改|调整|设置|允许|删除)\s*/)|"
     r"\b(?:but|instead|however|then)\b", re.I | re.ASCII)
 _READ_ONLY = re.compile(
     r"(?:仅|只)(?:需|要)?(?:做|作)?(?:读|看(?!到)|查|检查|分析|预览|诊断|解释)|"
@@ -203,7 +221,7 @@ def _effects(name, args, meta):
         return {"save"}
     if name == "perf_start_profile" and args.get("force_cook_node"):
         return {"cook"}
-    if name in {"remember_memory", "add_todo", "update_todo", "create_plan", "update_plan_step",
+    if name in {"remember_memory", "add_todo", "update_todo", "update_plan_step",
                 "perf_start_profile", "perf_stop_and_report", "run_isolated_probe"}:
         return {"edit"}
     if getattr(meta, "mutating", False) or name == "set_update_mode":
@@ -267,9 +285,10 @@ def _matches_exception(limit, name, args, effects):
 
 def restrictions(user_message):
     """Compile only denials. Keep no user text in run state or audit records."""
-    if withdraws_task(user_message):
-        return frozenset({"*"})
-    denied = set()
+    intent = task_intent(user_message)
+    if intent in {"withdraw", "pause", "clarify", "query"}:
+        return frozenset({"*", "create_plan"})
+    denied = {"*"} if intent == "draft" else set()
     clauses = (_PATH_CLAUSE if _PATH.search(user_message) else _CLAUSE).split(user_message)
     for clause in clauses:
         negative = _NEGATION.search(clause)
@@ -288,6 +307,8 @@ def restrictions(user_message):
         paths = _PATH.findall(clause)
         target = _PATH.sub(" ", clause[negative.end():]).strip()
         blocked = {key for key, pattern in _ACTIONS.items() if pattern.search(target)}
+        if "create" in blocked and re.search(r"计划|方案|\bplan\b", target, re.I):
+            denied.add("create_plan")
         denied.update(re.findall(r"[a-z]\w*_\w+", target.lower(), re.ASCII))
         if not blocked and (_GENERAL.search(target) or paths):
             blocked.add("*")
@@ -301,6 +322,12 @@ def restrictions(user_message):
 def conflicts(name, args, meta, denied):
     if not denied:
         return False
+    if name == "create_plan":
+        # A planning-only draft is not a scene edit. Explicit denial and
+        # withdrawal still revoke the draft tool as well as scene effects.
+        return name in denied
+    if name == "preview_fx_motion" and args is None and "*" in denied:
+        return True
     effects = _effects(name, args or {}, meta)
     if not effects:
         return False

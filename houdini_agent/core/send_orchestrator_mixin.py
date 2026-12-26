@@ -229,6 +229,8 @@ def _scope_selection(reg, selected, mode, positive, negative, limits):
             blocked.update(t['function']['name'] for t in selected if re.match(pattern, t['function']['name']))
     def available(name):
         meta = reg.get_meta(name)
+        if mode == 'plan_planning' and name == 'create_plan':
+            return not conflicts(name, None, meta, limits)
         return (not conflicts(name, None, meta, limits)
                 and (name not in blocked or scoped_candidate(name, meta, limits)))
 
@@ -472,6 +474,9 @@ class SendOrchestratorMixin:
             # not permission to capture on retry or after a Plan confirmation.
             if isinstance(content, str) and content.startswith(_HOST_CONTEXT):
                 continue
+            quick = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {}).get('quick_turn')
+            if quick and len(quick) == 4 and message is quick[0] and content == quick[2]:
+                return quick[3]
             if isinstance(content, list):
                 return ' '.join(
                     part.get('text', '')
@@ -497,7 +502,7 @@ class SendOrchestratorMixin:
             return
         quick = state.get('quick_turn')
         options = None
-        if quick and quick[0].get('content') == user_message:
+        if quick and (quick[3] if len(quick) == 4 else quick[0].get('content')) == user_message:
             from .scene_actions import same_targets
             options = quick[1]
             if options.get('quick_selection') and not same_targets(options['quick_selection']):
@@ -607,6 +612,11 @@ class SendOrchestratorMixin:
         history = session.conversation_history
         run = self._harness_state
         terminal_events = self._pending_terminal_events
+        user_last_msg = str(agent_params.get('user_message') or '')
+        stopped = withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
+        paused = pending_paused(self) or stopped
+        if paused or (plan_mode and restrictions(user_last_msg)):
+            run.yolo_mode = yolo = False
         
         # ★ 保存 agent_params 供反思钩子使用
         self._last_agent_params = agent_params
@@ -696,9 +706,7 @@ class SendOrchestratorMixin:
                 'plan_planning' if plan_mode else ('agent' if use_agent else 'ask')
             )
             auto_visual_review = agent_params.get('auto_visual_review') is True
-            user_last_msg = str(agent_params.get('user_message') or '')
-            paused = pending_paused(self) or withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
-            if paused:
+            if stopped or (paused and execution_mode != 'plan_planning'):
                 # Discovery, dispatch and automatic resume must see the same mode.
                 self._last_agent_params = dict(agent_params, use_agent=False, plan_mode=False, execution_context={})
                 execution_mode = 'ask'
@@ -871,6 +879,8 @@ class SendOrchestratorMixin:
             named = set(re.findall(r'[a-z0-9_]+', affirmative.lower()))
             registry = get_tool_registry()
             required = {name for name in named if "_" in name and registry.has_tool(name)}
+            if exposure_mode == 'plan_planning' and registry.has_tool('create_plan'):
+                required.add('create_plan')
 
             def record_exposure(record):
                 payload = dict(record, run_id=self._harness_state.run_id)

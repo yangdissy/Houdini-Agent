@@ -151,7 +151,7 @@ class ToolExposureState:
     def pause_writes(self):
         """Revoke existing schemas as well as future discovery for this run."""
         with self._lock:
-            self._denied_effects |= {"*"}
+            self._denied_effects |= {"*", "create_plan"}
             self._names = [name for name in self._names if self._allowed(name)]
 
     def load(self, query: str = "", tags=None, mode: str = "", limit: int = 5) -> dict:
