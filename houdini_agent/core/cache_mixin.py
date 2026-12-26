@@ -5,6 +5,7 @@ import json
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from houdini_agent.core.cache_records import (
     SessionCacheRecord,
@@ -121,7 +122,7 @@ class CacheMixin:
             # ★ 同步 tab 备份
             self._sync_tabs_backup()
             
-            return self._save_session_workspace()
+            return bool(self._save_session_workspace())
         except Exception as e:
             print(f"[Cache] 自动保存失败: {e}")
             return False
@@ -163,8 +164,8 @@ class CacheMixin:
         """Return an active session that is actually present in the saved manifest."""
         return active_session_id(manifest_tabs, getattr(self, '_session_id', ''))
 
-    def _save_all_sessions(self) -> bool:
-        """保存所有打开的会话到磁盘（关闭软件时调用）"""
+    def _save_all_sessions(self) -> Optional[bool]:
+        """False means an empty workspace was published. None means publication failed."""
         return self._save_session_workspace()
 
     @staticmethod
@@ -175,7 +176,7 @@ class CacheMixin:
     def _replace_file(source: Path, target: Path):
         replace_file(source, target)
 
-    def _save_session_workspace(self, use_backup: bool = False, quiet: bool = False) -> bool:
+    def _save_session_workspace(self, use_backup: bool = False, quiet: bool = False) -> Optional[bool]:
         """Single stale-aware owner for all normal, periodic, quit and atexit saves."""
         if not getattr(self, '_ai_tab_active', True):
             return False
@@ -223,14 +224,22 @@ class CacheMixin:
             saved = save_workspace(
                 self._cache_dir, states, tabs_info, self._session_id, replace=self._replace_file,
                 versions=self.__dict__.setdefault('_workspace_versions', {}), conflicts=conflicts,
+                blocking=False,  # Never wait on another window's writer lock on the GUI thread.
             )
+            self._save_warning_shown = False
             if conflicts and not quiet and not use_backup:
                 self._show_toast(tr('cache.conflict_saved', len(conflicts)))
             return saved
         except Exception as e:
             if not quiet:
                 print(f"[Cache] 保存所有会话失败: {e}")
-            return False
+            if not use_backup and not self.__dict__.get('_save_warning_shown'):
+                try:
+                    self._show_toast(tr('cache.save_failed'))
+                    self._save_warning_shown = True
+                except (AttributeError, RuntimeError):
+                    pass
+            return None
 
     def _restore_all_sessions(self) -> bool:
         """从 sessions_manifest.json 恢复所有会话标签（启动时调用，幂等）

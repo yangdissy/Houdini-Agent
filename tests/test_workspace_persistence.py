@@ -10,9 +10,60 @@ from unittest.mock import patch
 
 from houdini_agent.core.session_state import SessionState
 from houdini_agent.core.workspace_persistence import build_manifest, load_restore_plan, save_workspace
+from houdini_agent.utils.team_memory_lock import publication_lock
 
 
 class WorkspacePersistenceTest(unittest.TestCase):
+    def test_transient_windows_manifest_denial_reuses_staged_bytes_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = SessionState('one', 'now', [{'content': 'old'}])
+            tabs = [('one', 'One')]
+            save_workspace(root, {'one': state}, tabs, 'one')
+            state.conversation_history.append({'content': 'tail'})
+            original = os.replace
+            attempts = []
+
+            def transient(src, dst):
+                attempts.append((src, dst))
+                if Path(dst).name == 'sessions_manifest.json' and len(attempts) == 2:
+                    exc = PermissionError('transient')
+                    exc.winerror = 5
+                    raise exc
+                original(src, dst)
+
+            with patch.object(os, 'replace', transient):
+                self.assertTrue(save_workspace(root, {'one': state}, tabs, 'one'))
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(attempts[1], attempts[2])
+            self.assertEqual(load_restore_plan(root).sessions[0][2].conversation_history,
+                             state.conversation_history)
+            self.assertFalse(list(root.glob('.*.stage')))
+            self.assertFalse(list(root.glob('.*.rollback')))
+
+    def test_busy_gui_writer_keeps_versions_and_merges_later_concurrent_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            versions = {}
+            state = SessionState('one', 'now', [{'content': 'base'}])
+            tabs = [('one', 'One')]
+            save_workspace(root, {'one': state}, tabs, 'one', versions=versions)
+            baseline = dict(versions)
+            state.conversation_history.append({'content': 'local'})
+            with publication_lock(root / 'sessions_manifest.json'), self.assertRaises(OSError):
+                save_workspace(root, {'one': state}, tabs, 'one', versions=versions, blocking=False)
+            self.assertEqual(versions, baseline)
+            remote = load_restore_plan(root).sessions[0][2]
+            self.assertEqual(remote.conversation_history, [{'content': 'base'}])
+            remote.conversation_history.append({'content': 'remote'})
+            save_workspace(root, {'one': remote}, tabs, 'one', versions=baseline)
+            save_workspace(root, {'one': state}, tabs, 'one', versions=versions, blocking=False)
+            archive, = root.glob('archive_conflict_*.json')
+            self.assertEqual(json.loads(archive.read_text(encoding='utf-8'))['conversation_history'],
+                             remote.conversation_history)
+            self.assertEqual(load_restore_plan(root).sessions[0][2].conversation_history,
+                             state.conversation_history)
+
     def test_old_prefix_save_preserves_newer_turns_on_reopen(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

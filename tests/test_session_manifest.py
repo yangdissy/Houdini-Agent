@@ -2,6 +2,7 @@
 """Session manifest persistence tests."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -44,6 +45,52 @@ class _Noop:
 
 
 class SessionManifestTest(unittest.TestCase):
+    def test_failed_close_keeps_live_tab_and_only_manual_close_saves_tail_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tab = self._saving_tab(root)
+            tab.client = mock.Mock()
+            tab.cleanup = mock.Mock()
+            tab._show_toast = mock.Mock()
+            window = mock.Mock(ai_tab=tab, _already_saved=False, _workspace_file=root / 'window.json')
+            window.geometry.return_value = mock.Mock(**{
+                name + '.return_value': 1 for name in ('x', 'y', 'width', 'height')})
+            window.isMaximized.return_value = False
+            window._save_workspace.side_effect = lambda: MainWindow._save_workspace(window)
+            window._save_workspace_once.side_effect = lambda: MainWindow._save_workspace_once(window)
+            self.assertTrue(window._save_workspace())
+            old = {p: p.read_bytes() for p in root.glob('*.json')}
+            versions = dict(tab._workspace_versions)
+            history = tab._sessions[tab._session_id]['conversation_history']
+            history.append({'role': 'user', 'content': 'tail'})
+            original = os.replace
+            attempts = []
+
+            def deny(src, dst):
+                if Path(dst).name == 'sessions_manifest.json':
+                    attempts.append(src)
+                    exc = PermissionError('locked')
+                    exc.winerror = 5
+                    raise exc
+                original(src, dst)
+
+            event = mock.Mock()
+            with mock.patch.object(os, 'replace', deny):
+                MainWindow.closeEvent(window, event)
+            self.assertEqual(len(attempts), 2)
+            event.ignore.assert_called_once()
+            window._warn_unsaved.assert_called_once()
+            tab.client.request_stop.assert_called_once()
+            tab.cleanup.assert_not_called()
+            self.assertFalse(window._already_saved)
+            self.assertEqual({p: p.read_bytes() for p in root.glob('*.json')}, old)
+            self.assertEqual(tab._workspace_versions, versions)
+            self.assertFalse(list(root.glob('.*.rollback')))
+            self.assertTrue(window._save_workspace_once())
+            window._save_workspace_once()
+            self.assertEqual(window._save_workspace.call_count, 3)
+            self.assertEqual(load_restore_plan(root).sessions[0][2].conversation_history, history)
+
     def test_restore_independent_of_window_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             window = mock.Mock()
