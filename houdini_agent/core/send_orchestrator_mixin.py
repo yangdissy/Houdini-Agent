@@ -466,7 +466,7 @@ class SendOrchestratorMixin:
 
     def _latest_user_message(self) -> str:
         """Return the latest user text without depending on mutable state later in the worker."""
-        for message in reversed(self._conversation_history):
+        for message in reversed(getattr(self, "_conversation_history", ())):
             if message.get('role') != 'user':
                 continue
             content = message.get('content', '')
@@ -614,11 +614,11 @@ class SendOrchestratorMixin:
         terminal_events = self._pending_terminal_events
         user_last_msg = str(agent_params.get('user_message') or '')
         stopped = withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
-        paused = pending_paused(self) or stopped
-        plan_limits = restrictions(user_last_msg) if plan_mode else frozenset()
+        paused = pending_paused(self, plan=confirmed_plan_execution) or stopped
+        plan_limits = restrictions(user_last_msg) if plan_mode or confirmed_plan_execution else frozenset()
         if paused or plan_limits:
             run.yolo_mode = yolo = False
-        if "create_plan" in plan_limits:
+        if "create_plan" in plan_limits or (confirmed_plan_execution and "*" in plan_limits):
             # An explicit refusal overrides the planning shortcut, including its
             # mandatory draft tool. Keep the request available for read-only help.
             use_agent = plan_mode = confirmed_plan_execution = False
@@ -663,6 +663,8 @@ class SendOrchestratorMixin:
             # ★ Ask 模式：追加只读约束
             if not use_agent and not plan_mode:
                 sys_prompt = sys_prompt + tr('ai.ask_mode_prompt')
+                if "create_plan" in plan_limits:
+                    sys_prompt += '\nDo not draft, save, or run a plan. Clarify the request if necessary.'
             
             # ★ Plan 规划保持独立模式；确认后由 Agent 携带 Plan 执行上下文。
             if confirmed_plan_execution:
@@ -883,9 +885,11 @@ class SendOrchestratorMixin:
             # A named tool that is disabled, filtered or too large must fail
             # explicitly instead of disappearing before the budget check.
             affirmative = "\n".join(_clauses(user_last_msg)[0])
-            named = set(re.findall(r'[a-z0-9_]+', affirmative.lower()))
+            named = set(re.findall(r'[a-z0-9_]+', _NODE_PATH.sub(" ", affirmative).lower()))
             registry = get_tool_registry()
             required = {name for name in named if "_" in name and registry.has_tool(name)}
+            if "create_plan" in plan_limits:
+                required.discard("create_plan")  # A refused tool is not a required invocation.
             if exposure_mode == 'plan_planning' and registry.has_tool('create_plan'):
                 required.add('create_plan')
 

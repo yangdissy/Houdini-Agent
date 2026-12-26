@@ -39,6 +39,7 @@ from houdini_agent.qt_compat import QtCore, QtWidgets
 from ..ui.i18n import tr
 from ..utils.plan_manager import StalePlanTarget, PlanQualityError, get_plan_manager, normalize_plan_answers, validate_plan_questions
 from ..utils.plan_runtime import PlanRuntime
+from .turn_constraints import pending_paused, restrictions
 from ..ui.cursor_plan_widgets import AskQuestionCard, PlanViewer, StreamingPlanCard
 
 
@@ -96,11 +97,24 @@ class PlanMixin:
             session_id = self._agent_session_id
             if not session_id:
                 return {"success": False, "error": "No active Plan session"}
+            run = getattr(self, '_harness_state', None)
+            source = getattr(self, '_current_user_message', '')
+            limits = restrictions(source) if isinstance(source, str) else frozenset()
+            if "create_plan" in limits or getattr(run, 'writes_paused', False) is True:
+                return {"success": False, "error": "Plan creation is not authorized for this request."}
             binding = (getattr(self, '_last_agent_params', None) or {}).get('quick_selection')
             options = {'selection_binding': binding} if binding is not None else {}
-            plan_data = self._get_plan_manager().create_plan(session_id, kwargs, **options)
-            run = getattr(self, '_harness_state', None)
-            automatic = (getattr(run, 'yolo_mode', False) is True and run.session_id == session_id
+            manager = self._get_plan_manager()
+            session = getattr(self, '_sessions', {}).get(session_id, {})
+            if session.get("plan_blocked") is True:
+                existing = manager.load_plan(session_id)
+                if existing and existing.get("status") not in ("completed", "rejected"):
+                    return {"success": False, "error": "Previous plan retained. Clarify before replacing it."}
+            plan_data = manager.create_plan(session_id, kwargs, **options)
+            if not limits and getattr(run, 'writes_paused', False) is not True:
+                session.pop("plan_blocked", None)
+            automatic = (not limits and not pending_paused(self) and getattr(run, 'yolo_mode', False) is True
+                         and run.session_id == session_id and not run.writes_paused
                          and self._registry_execution_mode() == 'plan_planning')
             if automatic:
                 run.yolo_plan_id = plan_data["plan_id"]
@@ -498,12 +512,13 @@ class PlanMixin:
     def _continue_yolo_plan(self, session_id, result):
         # Consume the exact draft produced by this completed planning run only once.
         run = self._harness_state
-        plan_id, run.yolo_plan_id = run.yolo_plan_id, ""
+        plan_id = run.yolo_plan_id
         if (not plan_id or run.yolo_mode is not True or self._yolo_mode is not True
                 or not session_id or session_id != run.session_id or session_id != self._session_id
                 or result.get("ok") is not True or result.get("stopped") or result.get("stop_reason")
                 or run.audit_state.get("degraded") or self.client.is_stop_requested()
                 or getattr(self, "_pending_user_switch", None)):
+            run.yolo_plan_id = ""
             self._addStatus.emit(tr("ai.yolo_plan_skipped"))
             return
         self._on_plan_confirmed({"session_id": session_id, "plan_id": plan_id}, automatic=True)
@@ -511,8 +526,22 @@ class PlanMixin:
     def _on_plan_confirmed(self, plan_data: dict, *, automatic=False):
         """Start execution through the same identity, selection and quality gates."""
         from .runtime_state_mixin import run_admission_closed
-        from .turn_constraints import pending_paused
-        if run_admission_closed(self) or pending_paused(self):
+        if automatic:
+            run = self._harness_state
+            expected, run.yolo_plan_id = run.yolo_plan_id, ""
+            if not expected or plan_data.get('plan_id') != expected or run.writes_paused:
+                return
+        if run_admission_closed(self) or pending_paused(self, plan=True):
+            return
+        # Validate before the manager changes the persisted draft status. Tool
+        # output, a generated title and a later user turn cannot approve it.
+        user_message = self._latest_user_message()
+        limits = restrictions(user_message) if isinstance(user_message, str) else frozenset()
+        if automatic and (limits or not user_message or user_message != getattr(self, '_current_user_message', user_message)):
+            self._addStatus.emit(tr("ai.yolo_plan_skipped"))
+            return
+        if "create_plan" in limits or "*" in limits:
+            self._show_toast("当前请求未授权执行计划，请先明确执行范围。")
             return
         try:
             from .scene_actions import same_targets
@@ -547,7 +576,6 @@ class PlanMixin:
             self._active_plan_viewer.set_confirmed()
 
         # A model-generated plan title is not user consent to capture a panel.
-        user_message = self._latest_user_message()
         exec_msg = tr('ai.yolo_plan_msg' if automatic else 'ai.plan_confirmed_msg',
                       plan_data.get('title', 'Plan'))
         self._conversation_history.append({
@@ -611,8 +639,9 @@ class PlanMixin:
 
                 running 步骤只用于续接提示；没有工具结果证据时绝不自动完成。
         """
-        from .turn_constraints import pending_paused
-        if pending_paused(self) or getattr(getattr(self, "_harness_state", None), "writes_paused", False) is True:
+        limits = restrictions(getattr(self, '_current_user_message', '') or '')
+        if (pending_paused(self, plan=True) or limits.intersection({"*", "create_plan"})
+                or getattr(getattr(self, "_harness_state", None), "writes_paused", False) is True):
             return None
         if self._plan_resume_count >= self._MAX_PLAN_RESUMES:
             print(f"[Plan] 续接次数已达上限 ({self._MAX_PLAN_RESUMES})，停止续接")

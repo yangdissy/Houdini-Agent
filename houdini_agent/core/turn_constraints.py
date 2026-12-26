@@ -25,16 +25,24 @@ _HISTORY_COMMAND = re.compile(
     r"(?:(?:撤[销消]|重做|回滚|undo|redo)\s*(?:一下)?(?:"
     r"(?:上一步|上个步骤)(?:的?场景)?|(?:刚才[的对]|上一次的?)?场景(?:中|里|的)?"
     r"(?:上一步|已(?:经)?(?:完成|执行)的)?)"
-    r"(?:修改|操作|编辑|更改)?|(?:执行)?(?:场景|Houdini|scene)\s*(?:撤销|重做|undo|redo))"
+    r"(?:修改|操作|编辑|更改)?|"
+    r"(?:(?:执行)?(?:场景|Houdini|scene)|(?:对|在)\s*(?:当前)?(?:场景|Houdini)[中里]?\s*执行(?:一次)?)"
+    r"\s*(?:撤销|重做|undo|redo))"
     r"|(?:(?:(?P<polite>could|can|would) you )?please )?(?:undo|redo|roll back) "
     r"(?:the )?(?:last|previous) (?:(?:scene|houdini) )?(?:edit|change|action|step|operation)"
     r"(?: in (?:houdini|the scene))?(?:,? please)?(?(polite)\??)", re.I)
 _DRAFT_ONLY = re.compile(
     r"(?:只|仅)(?:需|要|做|给|出|拟定?|制[订定]|生成|提供|写|先|一份|个|修改|的)*(?:计划|方案|规划)|"
     r"\b(?:plan(?:ning)? only|only (?:draft|plan)|just (?:draft|plan))\b", re.I | re.ASCII)
-_PLAN_TARGET = re.compile(
-    r"(?:再|帮我|给我|先)*(?:制[定订]|拟[定订]?|编写|生成|创建|起草|做|写|出|给)?(?:一个|一份|个|任何)?(?:计划|方案|规划)|"
-    r"(?:(?:draft|make|write|prepare|create|generate|draw up)\s+(?:\w+ ){0,2})?plan(?:s|ning)?\b", re.I)
+_PLAN = re.compile(r"计划|方案|规划|草[案稿]|起草|草拟|拟[定订]|任务清单|\b(?:plans?|planning|draft(?:ing)?|create_plan)\b", re.I | re.ASCII)
+_DRAFT_REQUEST = re.compile(
+    r"^(?:(?:请|麻烦)你?)?(?:帮我|替我|给我)?(?:先)?(?:制[订定]|拟|起草|草拟|编写|生成|创建|做|写|列|出|规划|设计|给)|"
+    r"^(?:please )?(?:draft|make|write|prepare|create|generate|plan|propose|draw up|create_plan)\b|"
+    r"^(?:请)?(?:使用|用|调用|use )\s*create_plan\b", re.I | re.ASCII)
+_EXECUTE = re.compile(
+    r"(?:请|麻烦)?(?:帮我)?(?:再|现在|直接|立即|马上)?(?:按(?:此|计划|方案))?"
+    r"(?:执行|实施|落地|应用)(?:它|(?:这个|这份|该|此|刚才的)?(?:计划|方案))?|"
+    r"(?:please )?(?:now )?(?:execute|implement|apply|run)(?: it| (?:this|the|a) plan)?(?: now)?", re.I)
 _RETRACT = re.compile(
     r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
     r"^(?:(?:当前|正在进行|此|该|[上这那]个)的?)?(?:操作|动作|步骤|执行|进程)|"
@@ -49,6 +57,33 @@ _IDENTIFIER = re.compile(r"(?:命名|名为|改名|叫|标识符|变量|参数�
 _TAIL = re.compile(r"(?:一下|下去|来|下|住|掉|这里?|一停|执行|操作|继续|处理|运行|做|进行|了|吧|啊|呀|啦|哈|呢|嘛|呗|哦|先|please|for now|\s)*$", re.I)
 
 
+def _plan_intent(text, inquiry):
+    """Classify the plan object within each clause, regardless of its modifiers."""
+    if "/" in text:
+        text = _PATH.sub(" ", text)
+    if not _PLAN.search(text):
+        return ""
+    draft = execute = False
+    for clause in map(str.strip, _PATH_CLAUSE.split(text)):
+        negative = _NEGATION.search(clause)
+        if negative and _PLAN.search(clause):
+            # "Draft a plan but do not execute it" still permits a draft.
+            if not _EXECUTE.match(clause[negative.end():].strip()):
+                return "no_plan"
+        if not negative:
+            if _PLAN.search(clause) and _DRAFT_REQUEST.search(clause):
+                draft = True
+                clause = re.split(r"并且?|随后|\band\b", clause, flags=re.I)[-1].strip()
+            execute |= bool(_EXECUTE.fullmatch(clause))
+    if inquiry or re.search(r"如果|假如|\b(?:if|unless)\b", text, re.I):
+        return "no_plan"
+    if _DRAFT_ONLY.search(text) or (draft and re.search(r"确认|批准|同意|\b(?:approval|approve|confirm)\b", text, re.I)):
+        return "draft"
+    if execute:
+        return "execute_plan"
+    return "draft" if draft else "no_plan"
+
+
 def task_intent(text):
     """Classify live user text only. A pause or ambiguous undo stops pending writes."""
     if not isinstance(text, str):
@@ -58,7 +93,9 @@ def task_intent(text):
         return "redo" if history.group().lower() in ("重做", "redo") else "undo"
     plain = _QUOTE.sub(" ", text).strip()
     inquiry = _INQUIRY.search(plain)
-    draft = _DRAFT_ONLY.search(plain)
+    plan = _plan_intent(plain, inquiry)
+    if not plan and _PLAN.search(text) and not _PLAN.search(plain):
+        plan = "no_plan"  # Quoting a plan is not a request to draft it.
     for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
         clause = clause.strip()
         if re.fullmatch(r"(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等|别了|不弄了)[啊吧哈呀]?", clause):
@@ -69,7 +106,9 @@ def task_intent(text):
                     _IDENTIFIER.search(before) and (not after or after.startswith("的"))):
                 continue
             word = match.group().lower()
-            if draft and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
+            if plan and _PLAN.search(clause) and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?做", word):
+                continue
+            if plan == "draft" and re.fullmatch(r"(?:别|不要|不用|不必|无需|不)(?:再)?执行", word):
                 continue
             if _OBJECT.search(clause) or re.search(r"没说|作废|作罢|不算|算[了啦]|到此为止|到这", word):
                 return "withdraw"
@@ -82,29 +121,39 @@ def task_intent(text):
         return "query"
     if (inquiry or not plain) and _CONTROL.search(text):
         return "query"
-    return "draft" if draft else ""
+    return plan
 
 
 def withdraws_task(text):
     return task_intent(text) in {"withdraw", "pause", "clarify", "query"}
 
 
-def pending_paused(tab):
+def pending_paused(tab, *, plan=False):
     """Session-local latch. A worker may outlive the currently visible tab."""
     owner = getattr(tab, "_agent_session_id", None) or getattr(tab, "_session_id", None)
     state = getattr(tab, "_sessions", {}).get(owner, {})
-    return state.get("writes_paused") is True
+    return state.get("writes_paused") is True or (plan and state.get("plan_blocked") is True)
 
 
 def pause_pending(tab, text):
     """Handle a submitted stop before plan admission, credentials or a model call."""
     intent = task_intent(text)
-    if intent not in {"withdraw", "pause", "clarify"}:
-        return False
     active = getattr(tab, "_agent_session_id", None)
     if active and active != tab._session_id:
         return False
+    if active and intent == "no_plan":
+        params = getattr(tab, "_last_agent_params", {}) or {}
+        if not (params.get("plan_mode") or (params.get("execution_context") or {}).get("type") == "confirmed_plan"):
+            return False
     session = getattr(tab, "_sessions", {}).get(tab._session_id, {})
+    # An unrelated edit can restart the agent but cannot approve a previous
+    # draft. This also covers shortcuts rejected before history is appended.
+    if intent in {"no_plan", "withdraw", "pause", "clarify"}:
+        session["plan_blocked"] = True
+    elif not active and intent == "execute_plan":
+        session.pop("plan_blocked", None)
+    if intent not in {"withdraw", "pause", "clarify"} and not (active and intent == "no_plan"):
+        return False
     session["writes_paused"] = True
     session.pop("quick_turn", None)
     tab._routing_anchor = None
@@ -130,8 +179,8 @@ def pause_pending(tab, text):
 def new_user_goal(text):
     """Only actual submissions may clear the pause, never retries or tool messages."""
     intent = task_intent(text)
-    if intent:
-        return intent in ("undo", "redo")
+    if intent and intent != "no_plan":
+        return intent in ("undo", "redo", "execute_plan")
     plain = _QUOTE.sub(" ", text)
     if _INQUIRY.search(plain):
         return False
@@ -296,6 +345,8 @@ def restrictions(user_message):
     if intent in {"withdraw", "pause", "clarify", "query"}:
         return frozenset({"*", "create_plan"})
     denied = {"*"} if intent == "draft" else set()
+    if intent == "no_plan":
+        denied.add("create_plan")
     clauses = (_PATH_CLAUSE if _PATH.search(user_message) else _CLAUSE).split(user_message)
     for clause in clauses:
         negative = _NEGATION.search(clause)
@@ -314,8 +365,10 @@ def restrictions(user_message):
         paths = _PATH.findall(clause)
         target = _PATH.sub(" ", clause[negative.end():]).strip()
         blocked = {key for key, pattern in _ACTIONS.items() if pattern.search(target)}
-        if _PLAN_TARGET.match(target) or ("create" in blocked and re.search(r"计划|方案|\bplan\b", target, re.I)):
-            denied.add("create_plan")
+        if intent == "no_plan" and _PLAN.search(target) and not paths:
+            # "Do not create a plan" does not prohibit a separate node creation.
+            if not blocked or re.fullmatch(r"(?:创建|生成|create|make)\s*(?:一份|一个|a )?(?:计划|方案|plan)", target, re.I):
+                continue
         denied.update(re.findall(r"[a-z]\w*_\w+", target.lower(), re.ASCII))
         if not blocked and (_GENERAL.search(target) or paths):
             blocked.add("*")
@@ -352,6 +405,8 @@ def conflicts_with_turn(name, args, meta, context):
                 or direction not in {"undo", "redo"} or args.get("action") != direction):
             return True
     denied = restrictions(text) | context.get("inherited_limits", frozenset())
+    if context.get("mode") == "plan_executing" and "create_plan" in denied:
+        denied |= {"*"}
     return conflicts(name, args, meta, denied)
 
 
