@@ -8,7 +8,7 @@ import traceback
 
 from typing import List
 
-from houdini_agent.qt_compat import QtWidgets
+from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
@@ -852,5 +852,11 @@ class SendOrchestratorMixin:
                 run.audit_state['degraded'] = True
                 logging.getLogger(__name__).exception('Unable to record run_end for %s', run.run_id)
             finally:
-                terminal_events.put((run.run_id, run_outcome, payload))
-                self._agentFinished.emit()
+                if getattr(self, '_ai_tab_active', True) is not False:
+                    terminal_events.put((run.run_id, run_outcome, payload))
+                    try:
+                        self._agentFinished.emit()
+                    except RuntimeError:
+                        # The GUI can destroy the receiver between the check and emit.
+                        if is_qobject_alive(self):
+                            raise

@@ -223,16 +223,27 @@ class RuntimeStateMixin:
         当 AITab 被销毁（如切换用户）时，若 agent 仍在运行，运行中的
         QTimer 会在 C++ 对象销毁后继续触发，导致 RuntimeError。
         """
+        self._ai_tab_active = False
+        self._discard_run_output = True
+        self._is_running = False
         try:
             self.client.request_stop()
         except (RuntimeError, AttributeError):
             pass
+        executor = getattr(self, '_houdini_main_thread_executor', None)
+        if executor is not None:
+            # shutdown 本身也会置 blocked。只在此前宿主状态明确时恢复。
+            blocked = executor.is_blocked()
+            executor.shutdown()
+            if not blocked and getattr(self, '_pre_agent_update_mode', None) is not None:
+                if self._restore_update_mode() is False:
+                    logging.getLogger(__name__).warning('Unable to restore update mode on panel close')
         bar = getattr(self, 'node_context_bar', None)
         if bar is not None:
             bar.shutdown()
-        executor = getattr(self, '_houdini_main_thread_executor', None)
-        if executor is not None:
-            executor.shutdown()
+        timer = getattr(self, '_auto_save_timer', None)
+        if timer is not None:
+            timer.stop()
         self._stop_selection_watch()
         for attr in ("_thinking_timer", "_glow_timer"):
             timer = getattr(self, attr, None)
@@ -371,6 +382,8 @@ class RuntimeStateMixin:
 
     @QtCore.Slot()
     def _on_agent_finished(self):
+        if getattr(self, '_ai_tab_active', True) is False:
+            return
         try:
             run_id, outcome, payload = self._pending_terminal_events.get_nowait()
         except queue.Empty:
