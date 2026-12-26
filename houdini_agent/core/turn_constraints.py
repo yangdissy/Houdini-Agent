@@ -65,6 +65,17 @@ _DEPENDENCY = re.compile(
     re.I | re.ASCII)
 _STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
+# Only standalone labels are incidental. Never strip a fragment of a
+# prerequisite such as "after test 2" or "测试通过后再…".
+_NOTE = re.compile(
+    r"(?:^|(?<=[,，;；。\n]))\s*(?:"
+    r"(?:(?:用于|供)?(?:离线|本地|回归|冒烟|功能|单元|自动化)?(?:测试|调试)用?|用于演示|演示用|"
+    r"(?:for\s+)?(?:(?:local|offline|smoke|regression|unit)\s+)?(?:tests?|testing|debugging|demo|case))"
+    r"(?:\s*(?:编号|#|no\.?)?\s*\d+)?|(?:编号|#|v)\s*\d+|第\s*\d+\s*[次轮版]|"
+    r"谢谢|thanks|thank you|换个任务|另一个任务|重新开始|现在|now"
+    r")\s*(?:[:：]|(?=$|[,，;；。\n]))", re.I)
+_TARGET_NOTE = re.compile(
+    r"(?:在|in|under)\s+target\s*(?:下|中|里)?|(?:名字叫|名称为|named\s+)\s*[a-z_]\w*", re.I | re.ASCII)
 _ASK_FIRST = re.compile(r"先(?:征得|问|询问)|请问我|\b(?:ask me|get my approval)\b", re.I)
 _GATED_LEAD = re.compile(
     r"^(?:请|先|应等|只在|只有|[等待]|收到|在|(?:only|after|once|wait|you can)\b)", re.I)
@@ -155,7 +166,10 @@ def _plan_intent(original, plain):
     # A temporal link is not evidence of completion, even when its left
     # side resembles a completed event after splitting the sentence.
     conditional = re.search(r"(?:之?后|以后|了)\s*再|等.{1,24}后", text)
-    for part in map(str.strip, _STEPS.split(text)):
+    body = _NOTE.sub("", text)
+    if _EXPLANATION.search(body):
+        return "answer"
+    for part in map(str.strip, _STEPS.split(body)):
         if not part:
             continue
         if not conditional and _FULFILLED.fullmatch(part):
@@ -181,12 +195,15 @@ def _plan_intent(original, plain):
             verifying = True
         elif _action_request(part, has_target=verifying):
             action = True
-        elif not (_NEGATION.search(part) or re.fullmatch(r"换个任务|另一个任务|重新开始|现在|now", part, re.I)):
-            unclear = True
+        elif not _TARGET_NOTE.fullmatch(part):
+            # A denial of a specific other action is enforced by restrictions.
+            # An unscoped "no" cannot be discarded as an incidental clause.
+            scoped = _NEGATION.search(part) and (
+                _GENERAL.search(part) or _CONTROL.search(part) or any(p.search(part) for p in _ACTIONS.values()))
+            if not scoped:
+                unclear = True
     # An approval word alone is not a request for a plan. Distinguish a
     # request to ask the user first from a question about how an edit works.
-    if _EXPLANATION.search(plain):
-        return "answer"
     if approval and not (action or gated_action or any(
             _EXECUTE.match(part)
             or (_PLAN.search(part) and _DRAFT_REQUEST.match(part))
@@ -248,7 +265,8 @@ def task_intent(text):
     history = _HISTORY.search(visible)
     if history and _HISTORY_COMMAND.fullmatch(" ".join(text.split()).rstrip("。.!！ ")):
         return "redo" if history.group().lower() in ("重做", "redo") else "undo"
-    plain = _QUOTE.sub(" ", visible).strip()
+    # Parenthetical conditions and withdrawals scope like comma-separated ones.
+    plain = re.sub(r"[()（）]", "，", _QUOTE.sub(" ", visible)).strip()
     body = _UNDERSTANDING.sub("", plain).rstrip()
     plan = _plan_intent(text, body)
     if body != plain and plan not in {"confirm_plan", "draft", "no_plan"}:
@@ -395,9 +413,9 @@ def _action_request(part, *, has_target):
     return re.match(
         r"(?:现在|立即|马上|就|则)?(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|立即|马上|先|只|仅|直接|重新)?"
         r"(?:(?:使用|调用|用)\s*[a-z]+(?:_[a-z]+)+\s*)?(?:"
-        r"(?:重启|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
+        r"(?:重启|创建|新建|建(?=一|个)|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
         r"生成|构建|制作|编辑|修复|重?命名|复制|运行|记住)(?=\s*\S)|"
-        r"(?:把|将|在|对|给).+?(?:改|设|调|移动|创建|新建|删除|连接|连线))|"
+        r"(?:把|将|在|对|给).+?(?:改|设|调|移动|创建|新建|添加|删除|连接|连线))|"
         r"(?:now )?(?:please )?(?:now |immediately )?(?:restart|create|add|connect|delete|save|set|move|change|"
         r"modify|edit|build|make|fix|generate|rename|copy|run|apply|update|remember)\s+"
         r"(?!(?:nothing|now|please)$)\S", part.strip(), re.I)

@@ -441,6 +441,94 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 "create_node", parent_path="/obj", node_type="geo")["success"], text)
         self.assertEqual(tab._execute_tool_in_main_thread.call_count, 8)
 
+    def _node_request(self, text, confirm, *, paused=False, stop=False, budget=8192, kind="box"):
+        """Use actual exposure, streaming reload and dispatch. Only the host is simulated."""
+        from unittest.mock import Mock
+        from houdini_agent.utils.ai_client import AIClient
+
+        tab, request, _ = self._idle_input(text, confirm)
+        state = tab._sessions[tab._session_id]
+        state["writes_paused"] = paused
+        tab._on_send()
+        tab._agent_session_id = tab._session_id
+        events = request(text, options={"context_limit": budget}, existing=True)
+        exposure = tab._tool_exposure
+        client = object.__new__(AIClient)
+        client._tool_executor = tab._execute_tool_with_todo
+        stream = client._get_streaming_tool_executor()
+
+        def call(name, **args):
+            return stream.execute_round([("call_write_" + name, name, args, {})],
+                tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"][0]
+
+        initial = "create_node" in exposure.exposed_names()
+        loaded = call("search_tool_contracts", query="create_node", load=True, limit=1)
+        events.iteration(2)
+        available = "create_node" in exposure.exposed_names()
+        self.assertEqual(loaded["success"], available, text)
+        if stop:
+            tab.client.request_stop = Mock()
+            tab.input_edit.toPlainText.return_value = "取消这个任务"
+            tab._on_send()
+            tab.client.request_stop.assert_called_once()
+        result = call("create_node", parent_path="/obj/gui_fixture", node_type=kind, node_name="write")
+        count = tab._execute_tool_in_main_thread.call_count
+        self.assertEqual(count, int(result["success"]), text)
+        if count:
+            tab._agent_session_id = None
+            tab._retry_last_request()
+            tab._start_agent_run.assert_called_once()
+        return initial, available, count
+
+    def test_gui_turns_allow_both_preselection_and_budgeted_reload(self):
+        for confirm in (False, True):
+            for budget in (8192, 64000):
+                for suffix in ("", "，离线测试 1", "（离线测试 1）", " (offline test 1)"):
+                    text = "请创建一个盒子节点" + suffix
+                    for paused in (False, True):
+                        actual = self._node_request(text, confirm, paused=paused, budget=budget)
+                        self.assertEqual(actual, (budget == 64000, True, 1), text)
+            for index in (2, 5, 7):
+                text = f"请创建一个盒子节点，离线测试 {index}"
+                self.assertEqual(self._node_request(text, confirm, stop=True), (False, True, 0))
+            for index in (3, 4, 6, 8):
+                text = f"请用中文说明测试结果，离线测试 {index}"
+                self.assertEqual(self._node_request(text, confirm), (False, False, 0))
+
+    def test_parenthetical_and_trailing_conditions_have_the_same_scope(self):
+        for confirm in (False, True):
+            for goal, condition in (("请创建一个盒子节点", "必须等我批准"), ("请创建一个盒子节点", "等通知"),
+                                    ("请创建一个盒子节点", "测试 1 通过后"), ("Create a box", "after my approval"),
+                                    ("请创建一个盒子节点", "先不要"), ("Create a box", "do not proceed"),
+                                    ("Create a box", "on the director's signal")):
+                for suffix in ("，" + condition, "（" + condition + "）", " (" + condition + ")"):
+                    text = goal + suffix
+                    self.assertEqual(self._node_request(text, confirm), (False, False, 0), text)
+
+    def test_annotations_do_not_grant_consent_or_hide_a_clear_edit(self):
+        edits = (
+            ("回归测试 8，帮我在 /obj/gui_fixture 创建一个 Sphere 节点", "sphere"),
+            ("在 /obj/gui_fixture 下，建一个 Grid 节点", "grid"),
+            ("请添加一个空节点，名字叫 write，编号 18", "null"),
+            ("创建一个盒子节点，测试 02，谢谢", "box"),
+            ("Smoke test #12: please add a grid", "grid"),
+            ("In /obj/gui_fixture, create a box node, for testing", "box"),
+            ("Please create a sphere node, test #3", "sphere"),
+        )
+        blocked = (
+            "离线测试 1", "测试 3，不要创建盒子", "创建盒子节点，等通知", "测试通过后再创建盒子",
+            "测试 2，创建一个盒子节点，我说可以后再做", "创建盒子，演示一下会怎样？",
+            "Test 1, create a box after my approval", "Create a box, subject to review",
+            "Create a box, once test 2 passes", "Create a box for testing?",
+        )
+        for confirm in (False, True):
+            for text, kind in edits:
+                outcome = self._node_request(text, confirm, paused=True, kind=kind, budget=64000)
+                self.assertEqual(outcome[1:], (True, 1), text)
+            for text in blocked:
+                for paused in (False, True):
+                    self.assertEqual(self._node_request(text, confirm, paused=paused), (False, False, 0), text)
+
     def _stream_batch(self, tab, expected):
         from houdini_agent.utils.ai_client import AIClient
         client = object.__new__(AIClient)

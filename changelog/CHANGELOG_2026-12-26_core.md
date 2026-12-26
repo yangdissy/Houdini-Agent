@@ -371,3 +371,23 @@ python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py
 复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_context_parity.py tests/test_plan_quality_runtime.py`。产品只改动 turn_constraints.py，物理行 599 → 629，去空行和整行注释 521 → 545。
 
 按第十二轮全量命令，估算和实际分词各通过 2,069 项，各排除 21 项宿主测试。理解核实只识别独立的尾句，不凭理解核实恢复自动授权。未覆盖任意自然语言省略、路径通配或所有命名格式，未启动真实模型、GUI、宿主或生产镜头。
+
+## 第十七轮 · 带附注的明确编辑
+
+隔离还原五个差异模块，用原 GUI 首轮文本「请创建一个盒子节点，离线测试 1」走普通 Agent 请求组装、流式按名加载及模拟适配器。关闭逐步确认。表中依次为初始可见、按名加载成功和派发次数。
+
+| 版本 | 8,192 上下文 | 64,000 上下文 |
+| --- | --- | --- |
+| 535eba0 | 0 / 1 / 1 | 1 / 1 / 1 |
+| de81e23、770bdc8 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 本轮 | 0 / 1 / 1 | 1 / 1 / 1 |
+
+首个回归提交为 `de81e23`。编辑后面的测试编号被标成 unclear，action 与 unclear 同时成立触发 confirm_plan。发送层设置 plan_approval_pending，动态发现继承禁写，按名请求在 ToolExposureState.load 被拒绝。现仅把有明确边界的用途、编号、礼貌语及位置或名称附注与动作分开。附注本身不授权，未知条件仍待确认。未改权限、工具注册、预算和 GUI 探针。
+
+复跑 `python -m pytest -q tests/test_harness_execution_boundary.py -k "gui_turns or annotations_do_not or parenthetical_and_trailing"`。逐步确认、暂停状态及两档预算交叉，无附注、逗号、中文括号、英文括号四种写法各 8 组。每种预选 4/8、按名加载 8/8、各派发一次。770bdc8 的逗号写法为 0/8。另一组「等通知」放在括号内的提前派发由 8/8 降至 0/8，和逗号写法一致。
+
+按探针后续句序模拟，6 组重载后撤回、8 组说明请求均零写入。另有 14 组暂停后明确重启各派发一次，40 组否定、等待、问句及单独附注和 42 组分隔符与条件组合均零写入。产品文件 turn_constraints.py 物理行 629 → 647，去空行与整行注释 545 → 558。
+
+实测英文 `Smoke test #12: please add a grid` 会预选 FX 工具，实际分词、8,192 上下文时追加建节点工具超过预算，64,000 时可加载。未标明用途的独立括号内容（如单独的 Box）可能要求确认，直接写「创建一个 Box 节点」可执行。未启动宿主、GUI、真实模型或生产镜头，关窗和对象销毁仅复核对应句子及撤回后的模拟调用。
+
+按第十二轮全量命令，最终估算与实际分词各通过 2,072 项，各排除 21 项宿主测试。原样 `tests/integration/run_gui_chat.py` 待宿主复验。
