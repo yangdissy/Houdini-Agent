@@ -280,8 +280,9 @@ def _infer_tags(name: str) -> Set[str]:
               'parameter', 'children', 'selection', 'wrangle', 'copy', 'batch',
               'geometry', 'scene',
               'inputs', 'flag', 'layout', 'box')
+    lower_name = name.lower()
     for kw in geo_kw:
-        if kw in name.lower():
+        if kw in lower_name:
             tags.add("network")
             break
     # 系统/Shell
@@ -387,13 +388,15 @@ class ToolRegistry:
                     f"Tool '{name}' is already owned by "
                     f"{current.plugin_name or current.source}; refusing owner {plugin_name or source}"
                 )
+            tags = tags or set()
+            network_write = "network" in tags and "readonly" not in tags
             meta = ToolMeta(
                 name=name,
                 schema=schema,
                 handler=handler,
                 source=source,
                 plugin_name=plugin_name,
-                tags=tags or set(),
+                tags=tags,
                 modes=modes or set(),
                 enabled=enabled and (name not in self._disabled_tools),
                 concurrency_safe=concurrency_safe,
@@ -401,11 +404,11 @@ class ToolRegistry:
                 runtime=runtime,
                 requires_confirmation=requires_confirmation,
                 path_kinds=resolved_path_kinds,
-                mutating=mutating or ("network" in (tags or set()) and "readonly" not in (tags or set())),
-                undo=undo or ("network" in (tags or set()) and "readonly" not in (tags or set())),
+                mutating=mutating or network_write,
+                undo=undo or network_write,
                 cook_triggering=cook_triggering,
                 cook_before_read=cook_before_read,
-                cache_invalidation=cache_invalidation or ("network" in (tags or set()) and "readonly" in (tags or set())),
+                cache_invalidation=cache_invalidation or ("network" in tags and "readonly" in tags),
                 execution_barrier=execution_barrier or name in _EXECUTION_BARRIER_TOOLS,
                 external_mcp_visible=external_mcp_visible,
             )
@@ -452,15 +455,10 @@ class ToolRegistry:
         if self.policy.error:
             return []
         with self._lock:
-            result = []
-            for meta in self._tools.values():
-                if not meta.enabled:
-                    continue
-                if mode in meta.modes:
-                    if runtime is not None and meta.runtime != runtime:
-                        continue
-                    result.append(meta.schema)
-            return result
+            return [
+                m.schema for m in self._tools.values()
+                if m.enabled and mode in m.modes and (runtime is None or m.runtime == runtime)
+            ]
 
     def get_non_core_tools_for_mode(self, mode: str) -> List[dict]:
         """返回指定模式下启用的插件、Skill 和用户工具 schema。"""
@@ -481,14 +479,10 @@ class ToolRegistry:
 
     def get_tool_schemas(self, names: Optional[List[str]] = None) -> List[dict]:
         """获取指定工具的 schema 列表（如 names 为 None 则返回全部启用的）"""
+        selected = set(names) if names is not None else None
         with self._lock:
-            result = []
-            for meta in self._tools.values():
-                if not meta.enabled:
-                    continue
-                if names is None or meta.name in names:
-                    result.append(meta.schema)
-            return result
+            return [m.schema for m in self._tools.values()
+                    if m.enabled and (selected is None or m.name in selected)]
 
     def has_tool(self, name: str) -> bool:
         """检查工具是否已注册"""
@@ -576,30 +570,39 @@ class ToolRegistry:
         bounded_limit = min(100, max(1, int(limit)))
         terms = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", needle)
         intent_names = set().union(*(self._INTENT_TOOL_GROUPS.get(intent, set()) for intent in self.classify_intent(needle)))
+        # Rank cheap metadata first. Schemas remain mutable, so hash only the
+        # current winners, without persisting a potentially stale contract.
         with self._lock:
-            names = sorted(self._tools)
+            candidates = list(self._tools.items())
         results = []
-        for name in names:
+        for name, meta in candidates:
+            if enabled_only and not meta.enabled:
+                continue
+            if mode and mode not in meta.modes:
+                continue
+            if required_tags and not required_tags.issubset(meta.tags):
+                continue
+            score = int(name in intent_names)
+            if needle:
+                description = meta.schema.get("function", {}).get("description")
+                haystack = " ".join((name, str(description or ""), " ".join(sorted(meta.tags)))).lower()
+                score += 1000 if needle == name.lower() else 100 if needle in haystack else 0
+                score += sum(5 for term in terms if len(term) > 1 and term in haystack)
+                if not score:
+                    continue
+            results.append((-score, name))
+        results.sort()
+        contracts = []
+        for _, name in results:
             contract = self.inspect_contract(name)
-            if contract is None:
+            if contract is None or (enabled_only and not contract["enabled"]):
                 continue
-            if enabled_only and not contract["enabled"]:
+            if (mode and mode not in contract["modes"]) or not required_tags.issubset(contract["tags"]):
                 continue
-            if mode and mode not in contract["modes"]:
-                continue
-            if required_tags and not required_tags.issubset(set(contract["tags"])):
-                continue
-            function = contract["schema"].get("function", {})
-            haystack = " ".join((name, str(function.get("description") or ""), " ".join(contract["tags"]))).lower()
-            score = (1000 if needle == name.lower() else 100 if needle and needle in haystack else 0)
-            score += sum(5 for term in terms if len(term) > 1 and term in haystack)
-            if name in intent_names:
-                score += 1
-            if needle and not score:
-                continue
-            results.append((score, name, contract))
-        results.sort(key=lambda item: (-item[0], item[1]))
-        return [item[2] for item in results[:bounded_limit]]
+            contracts.append(contract)
+            if len(contracts) == bounded_limit:
+                break
+        return contracts
 
     def contract_version(self, name: str) -> str:
         contract = self.inspect_contract(name)
@@ -661,116 +664,39 @@ class ToolRegistry:
 
         Returns enabled tool-name sets used by executor dispatch and cache policy.
         """
+        live_reads = {
+            "inspect_fx_controls", "visual_review", "capture_viewport", "capture_network",
+            "get_operation_status", "list_operation_receipts", "search_memory",
+        }
+        static_reads = {
+            "search_node_types", "semantic_search_nodes", "search_local_doc",
+            "get_houdini_node_doc", "list_skills", "inspect_tool_contract",
+            "search_tool_contracts", "read_tool_result", "build_pdg_expression",
+        }
         with self._lock:
-            dedup_tools: Set[str] = set()
-            async_tools: Set[str] = set()
-            batch_readonly_tools: Set[str] = set()
-            network_mutating_tools: Set[str] = set()
-            cache_invalidate_tools: Set[str] = set()
-            history_query_tools: Set[str] = set()
-            compression_query_tools: Set[str] = set()
-            compression_operation_tools: Set[str] = set()
-            thinking_simple_success_tools: Set[str] = set()
-            thinking_deep_tools: Set[str] = set()
-            loop_guidance_query_tools: Set[str] = set()
-            execution_barrier_tools: Set[str] = set()
-
-            for meta in self._tools.values():
-                if not meta.enabled:
-                    continue
-
-                tags = meta.tags or set()
-                readonly = "readonly" in tags
-                is_async = "async" in tags
-                is_network = "network" in tags
-
-                if readonly or is_async or "system" in tags or "skill" in tags or "task" in tags:
-                    history_query_tools.add(meta.name)
-                    compression_query_tools.add(meta.name)
-
-                if is_async:
-                    async_tools.add(meta.name)
-
-                # 只读工具默认可去重；异步工具以及实时/轮询/有状态只读工具不参与去重缓存。
-                _no_dedup_readonly = {
-                    "inspect_fx_controls",
-                    "visual_review", "capture_viewport", "capture_network",
-                    "get_operation_status", "list_operation_receipts", "search_memory",
-                }
-                _static_doc_readonly = {
-                    "search_node_types", "semantic_search_nodes",
-                    "search_local_doc", "get_houdini_node_doc",
-                    "list_skills", "inspect_tool_contract",
-                    "search_tool_contracts", "read_tool_result",
-                    "build_pdg_expression",
-                }
-                if readonly and not is_async:
-                    if meta.name not in _no_dedup_readonly:
-                        dedup_tools.add(meta.name)
-                    batch_readonly_tools.add(meta.name)
-                    # 所有依赖 Houdini 场景状态的只读查询（含 USD/LOP、TOP/PDG、inspect_python 等）
-                    # 在场景变更/执行屏障后都应失效，防止跨写脏读。
-                    if meta.cache_invalidation or (
-                        meta.name in dedup_tools
-                        and meta.runtime == "houdini"
-                        and meta.name not in _static_doc_readonly
-                    ):
-                        cache_invalidate_tools.add(meta.name)
-
-                # 网络写操作会导致结构缓存失效。
-                if meta.mutating:
-                    network_mutating_tools.add(meta.name)
-                if meta.execution_barrier:
-                    execution_barrier_tools.add(meta.name)
-
-                if meta.name in {
-                    "create_node", "create_nodes_batch", "create_named_null",
-                    "connect_nodes", "cook_node", "set_node_parameter",
-                    "create_wrangle_node",
-                }:
-                    compression_operation_tools.add(meta.name)
-
-                if meta.name in {
-                    "create_node", "get_node_parameters", "get_parameter_schema",
-                    "inspect_node", "get_node_connections", "suggest_connection",
-                    "preview_node_operation", "validate_node_network", "list_children",
-                    "find_nodes", "get_geometry_summary", "get_scene_snapshot",
-                    "read_selection", "check_errors", "verify_network",
-                }:
-                    thinking_simple_success_tools.add(meta.name)
-
-                if meta.name in {
-                    "connect_nodes", "cook_node", "create_named_null", "delete_node",
-                    "disconnect_nodes", "rename_node", "preview_layout_nodes",
-                    "set_node_parameter", "batch_set_parameters", "create_nodes_batch",
-                    "create_wrangle_node", "copy_node", "set_display_flag", "set_node_flags",
-                    "execute_python", "execute_shell", "save_hip", "run_skill",
-                }:
-                    thinking_deep_tools.add(meta.name)
-
-                if meta.name in {
-                    "get_parameter_schema", "search_node_types", "search_local_doc",
-                    "list_node_parameters", "get_node_info", "search_parameters",
-                }:
-                    loop_guidance_query_tools.add(meta.name)
-
-            # 兼容旧行为：部分只读工具并非 network 标签，但应参与失效清理。
-            if "check_errors" in dedup_tools:
-                cache_invalidate_tools.add("check_errors")
-
+            enabled = {m.name: m for m in self._tools.values() if m.enabled}
+            async_tools = {n for n, m in enabled.items() if "async" in m.tags}
+            batch = {n for n, m in enabled.items() if "readonly" in m.tags} - async_tools
+            dedup = batch - live_reads
+            query_tags = {"readonly", "async", "system", "skill", "task"}
+            queries = {n for n, m in enabled.items() if not query_tags.isdisjoint(m.tags)}
+            invalidate = {n for n in batch if enabled[n].cache_invalidation}
+            invalidate.update(n for n in dedup - static_reads if enabled[n].runtime == "houdini")
+            invalidate.update(dedup & {"check_errors"})
+            # The pre-registration fallback includes some additional tools.
             return {
-                "dedup_tools": dedup_tools,
+                "dedup_tools": dedup,
                 "async_tools": async_tools,
-                "batch_readonly_tools": batch_readonly_tools,
-                "network_mutating_tools": network_mutating_tools,
-                "cache_invalidate_tools": cache_invalidate_tools,
-                "history_query_tools": history_query_tools,
-                "compression_query_tools": compression_query_tools,
-                "compression_operation_tools": compression_operation_tools,
-                "thinking_simple_success_tools": thinking_simple_success_tools,
-                "thinking_deep_tools": thinking_deep_tools,
-                "loop_guidance_query_tools": loop_guidance_query_tools,
-                "execution_barrier_tools": execution_barrier_tools,
+                "batch_readonly_tools": batch,
+                "network_mutating_tools": {n for n, m in enabled.items() if m.mutating},
+                "cache_invalidate_tools": invalidate,
+                "history_query_tools": queries,
+                "compression_query_tools": queries.copy(),
+                "compression_operation_tools": enabled.keys() & (_DEFAULT_COMPRESSION_OPERATION_TOOLS - {"cook_sample_frames"}),
+                "thinking_simple_success_tools": enabled.keys() & (_DEFAULT_THINKING_SIMPLE_SUCCESS_TOOLS - {"visual_review"}),
+                "thinking_deep_tools": enabled.keys() & (_DEFAULT_THINKING_DEEP_TOOLS - {"cook_sample_frames"}),
+                "loop_guidance_query_tools": enabled.keys() & _DEFAULT_LOOP_GUIDANCE_QUERY_TOOLS,
+                "execution_barrier_tools": {n for n, m in enabled.items() if m.execution_barrier},
             }
 
     # ---------- 执行 ----------
@@ -849,12 +775,13 @@ class ToolRegistry:
                 name = tool_def.get("function", {}).get("name", "")
                 if not name:
                     continue
+                tags = _infer_tags(name)
                 self.register(
                     name=name,
                     schema=tool_def,
                     handler=None,
                     source="core",
-                    tags=_infer_tags(name),
+                    tags=tags,
                     modes=_infer_modes(name, self.policy),
                     concurrency_safe=_infer_concurrency_safe(name),
                     risk_level=_infer_risk_level(name, self.policy),
@@ -865,7 +792,6 @@ class ToolRegistry:
                     undo=name in _MUTATING_TOOLS,
                     cook_triggering=name in _COOK_TRIGGERING_TOOLS,
                     cook_before_read=name in _COOK_BEFORE_READ_TOOLS,
-                    cache_invalidation=name in _READONLY_TOOLS and "network" in _infer_tags(name),
                     external_mcp_visible=name in _EXTERNAL_MCP_VISIBLE_TOOLS,
                 )
                 registered_names.append(name)

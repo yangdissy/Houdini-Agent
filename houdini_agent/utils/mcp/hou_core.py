@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -304,6 +305,42 @@ def layout_children(parent_path: str) -> Tuple[bool, str]:
 # 节点布局工具
 # ============================================================
 
+def _layout_parent(parent_path):
+    parent = hou.node(parent_path) if parent_path else None
+    if parent is None:
+        try:
+            editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
+            if editor:
+                parent = editor.pwd()
+        except Exception:
+            pass
+    return parent
+
+
+def _layout_nodes_or_error(parent, node_paths):
+    if node_paths:
+        nodes = [node for node in map(hou.node, node_paths) if node]
+        return nodes, "" if nodes else "指定的节点路径均无效"
+    if parent is None:
+        return [], "未找到目标网络"
+    nodes = list(parent.children())
+    return nodes, "" if nodes else f"{parent.path()} 下没有子节点"
+
+
+def _read_positions(nodes, include_type=False):
+    positions = []
+    for node in nodes:
+        pos = node.position()
+        item = {
+            "name": node.name(), "path": node.path(),
+            "x": round(pos[0], 3), "y": round(pos[1], 3),
+        }
+        if include_type:
+            item["type"] = node.type().name()
+        positions.append(item)
+    return positions
+
+
 def layout_nodes(
     parent_path: str = "",
     node_paths: Optional[List[str]] = None,
@@ -327,18 +364,7 @@ def layout_nodes(
     if hou is None:
         return False, "Houdini 环境不可用", []
 
-    # 解析父网络
-    parent = None
-    if parent_path:
-        parent = hou.node(parent_path)
-    if parent is None:
-        # 尝试当前网络编辑器的 pwd
-        try:
-            editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
-            if editor:
-                parent = editor.pwd()
-        except Exception:
-            pass
+    parent = _layout_parent(parent_path)
     if parent is None:
         try:
             parent = hou.node("/obj")
@@ -348,15 +374,9 @@ def layout_nodes(
         return False, "未找到目标网络", []
 
     try:
-        # ---------- 收集目标节点 ----------
-        if node_paths:
-            nodes = [hou.node(p) for p in node_paths if hou.node(p)]
-            if not nodes:
-                return False, "指定的节点路径均无效", []
-        else:
-            nodes = list(parent.children())
-            if not nodes:
-                return False, f"{parent.path()} 下没有子节点", []
+        nodes, error = _layout_nodes_or_error(parent, node_paths)
+        if error:
+            return False, error, []
 
         # ---------- 执行布局 ----------
         layout_method_used = method
@@ -406,17 +426,7 @@ def layout_nodes(
         else:
             return False, f"未知布局方法: {method}", []
 
-        # ---------- 收集结果位置 ----------
-        positions = []
-        for n in nodes:
-            pos = n.position()
-            positions.append({
-                "name": n.name(),
-                "path": n.path(),
-                "x": round(pos[0], 3),
-                "y": round(pos[1], 3),
-            })
-
+        positions = _read_positions(nodes)
         return (
             True,
             f"已布局 {len(nodes)} 个节点（方法: {layout_method_used}）",
@@ -435,8 +445,7 @@ def snapshot_node_layout(nodes: list) -> Tuple[
     node_set = set(node_ids)
     edges = []
     original_positions = {}
-    for node in nodes:
-        node_id = node.path()
+    for node_id, node in zip(node_ids, nodes):
         try:
             pos = node.position()
             original_positions[node_id] = (float(pos[0]), float(pos[1]))
@@ -444,8 +453,9 @@ def snapshot_node_layout(nodes: list) -> Tuple[
             original_positions[node_id] = (0.0, 0.0)
         try:
             for input_index, input_node in enumerate(node.inputs() or []):
-                if input_node is not None and input_node.path() in node_set:
-                    edges.append((input_node.path(), node_id, input_index))
+                source = input_node.path() if input_node is not None else None
+                if source in node_set:
+                    edges.append((source, node_id, input_index))
         except Exception:
             continue
     return node_ids, edges, original_positions
@@ -600,6 +610,75 @@ def _fit_groups_into_network(
     return result
 
 
+class _RectIndex:
+    """A center grid. One cell spans the largest possible collision distance."""
+
+    def __init__(self, width, height):
+        self.width = width
+        self.height = height
+        self.cells = {}
+
+    def cell(self, x, y):
+        return (int(x / self.width) if isfinite(x) else 0,
+                int(y / self.height) if isfinite(y) else 0)
+
+    def add(self, rect):
+        self.cells.setdefault(self.cell(rect[1], rect[2]), []).append(rect)
+
+    def collisions(self, x, y, width, height, pad_x=0.0, pad_y=0.0):
+        col, row = self.cell(x, y)
+        for i in (col - 1, col, col + 1):
+            for j in (row - 1, row, row + 1):
+                for rect in self.cells.get((i, j), ()):
+                    if (abs(x - rect[1]) < (width + rect[3]) / 2.0 + pad_x
+                            and abs(y - rect[2]) < (height + rect[4]) / 2.0 + pad_y):
+                        yield rect
+
+
+def overlapping_pairs(rectangles, height):
+    """Yield (earlier, later) indices for (x, y, width) rectangles."""
+    # Separated rows cannot overlap, irrespective of label width.
+    rows = sorted(y for _, y, _ in rectangles)
+    if all(b - a >= height for a, b in zip(rows, rows[1:])):
+        return
+    index = _RectIndex(max(r[2] for r in rectangles), height)
+    for i, (x, y, width) in enumerate(rectangles):
+        for other in index.collisions(x, y, width, height):
+            yield other[0], i
+        index.add((i, x, y, width, height))
+
+
+def _crossing_count(lines):
+    """Sweep the longer axis, applying the original strict crossing test to candidates."""
+    if len(lines) < 2:
+        return 0
+
+    def span(axis):
+        coords = [p[axis] for line in lines for p in line[2:]]
+        return max(coords) - min(coords)
+
+    def orientation(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    axis = int(span(1) >= span(0))
+    intervals = [(min(a[axis], b[axis]), max(a[axis], b[axis]), i)
+                 for i, (_, _, a, b) in enumerate(lines)]
+    active = []
+    count = 0
+    for start, end, i in sorted(intervals):
+        src, dst, a, b = lines[i]
+        active = [(right, j) for right, j in active if right >= start]
+        for _, j in active:
+            other_src, other_dst, c, d = lines[j]
+            if src in (other_src, other_dst) or dst in (other_src, other_dst):
+                continue
+            if (orientation(a, b, c) * orientation(a, b, d) < 0
+                    and orientation(c, d, a) * orientation(c, d, b) < 0):
+                count += 1
+        active.append((end, i))
+    return count
+
+
 def plan_node_layout(
     node_ids: List[str],
     edges: List[Tuple[str, str, int]],
@@ -633,54 +712,39 @@ def plan_node_layout(
     for node_id in pinned:
         positions[node_id] = original_positions.get(node_id, positions[node_id])
 
-    fixed_rects = [dict(item) for item in (obstacles or [])]
-    for node_id in pinned:
-        x, y = positions[node_id]
-        fixed_rects.append({
-            "id": node_id, "x": x, "y": y,
-            "width": max(3.2, len(node_id.rsplit('/', 1)[-1]) * 0.12 + 2.4),
-            "height": 1.2,
-        })
+    widths = {node_id: _estimated_width(node_id) for node_id in node_ids}
+    fixed = [(i, float(item.get("x", 0.0)), float(item.get("y", 0.0)),
+              float(item.get("width", 3.2)), float(item.get("height", 1.2)), item.get("id"))
+             for i, item in enumerate(obstacles or ())]
+    max_width = max([3.2, *widths.values()] + [r[3] for r in fixed])
+    max_height = max([1.2] + [r[4] for r in fixed])
+    index = _RectIndex(max_width + 0.3, max_height + 0.2)
+    for rect in fixed:
+        index.add(rect)
 
-    def overlaps_fixed(node_id: str, x: float, y: float, item: Dict[str, Any]) -> bool:
-        if item.get("id") == node_id:
-            return False
-        width = max(3.2, len(node_id.rsplit('/', 1)[-1]) * 0.12 + 2.4)
-        return (
-            abs(x - float(item.get("x", 0.0))) < (width + float(item.get("width", 3.2))) / 2.0 + 0.3
-            and abs(y - float(item.get("y", 0.0))) < (1.2 + float(item.get("height", 1.2))) / 2.0 + 0.2
-        )
-
-    for node_id in node_ids:
-        if node_id in pinned:
-            continue
+    def place(node_id, ordinal, move):
         x, y = positions[node_id]
-        width = max(3.2, len(node_id.rsplit('/', 1)[-1]) * 0.12 + 2.4)
-        for _ in range(len(fixed_rects) + len(node_ids) + 1):
-            collision = next(
-                (item for item in fixed_rects if overlaps_fixed(node_id, x, y, item)),
-                None,
-            )
-            if collision is None:
-                break
-            x = float(collision.get("x", 0.0)) + (
-                float(collision.get("width", 3.2)) + width
-            ) / 2.0 + 0.5
-        positions[node_id] = (x, y)
-        fixed_rects.append({"id": node_id, "x": x, "y": y, "width": width, "height": 1.2})
+        width = widths[node_id]
+        if move:
+            for _ in range(ordinal + len(node_ids) + 1):
+                # Honor the original obstacle/pin/insertion order across grid cells.
+                collision = min((r for r in index.collisions(x, y, width, 1.2, 0.3, 0.2)
+                                 if r[5] != node_id), default=None)
+                if collision is None:
+                    break
+                x = collision[1] + (collision[3] + width) / 2.0 + 0.5
+            positions[node_id] = (x, y)
+        index.add((ordinal, x, y, width, 1.2, node_id))
+
+    for ordinal, node_id in enumerate(pinned, len(fixed)):
+        place(node_id, ordinal, False)
+    moving = (n for n in node_ids if n not in pinned)
+    for ordinal, node_id in enumerate(moving, len(fixed) + len(pinned)):
+        place(node_id, ordinal, True)
+
     def quality_metrics(layout_positions: Dict[str, Tuple[float, float]]) -> Dict[str, Any]:
-        node_rects = []
-        for metric_node_id in node_ids:
-            metric_x, metric_y = layout_positions[metric_node_id]
-            metric_width = max(3.2, len(metric_node_id.rsplit('/', 1)[-1]) * 0.12 + 2.4)
-            node_rects.append((metric_node_id, metric_x, metric_y, metric_width, 1.2))
-        overlap_count = sum(
-            1
-            for index, first in enumerate(node_rects)
-            for second in node_rects[index + 1:]
-            if abs(first[1] - second[1]) < (first[3] + second[3]) / 2.0
-            and abs(first[2] - second[2]) < (first[4] + second[4]) / 2.0
-        )
+        node_rects = [(*layout_positions[n], widths[n]) for n in node_ids]
+        overlap_count = sum(1 for _ in overlapping_pairs(node_rects, 1.2))
 
         edge_lines = [
             (source, target, layout_positions[source], layout_positions[target])
@@ -688,22 +752,7 @@ def plan_node_layout(
             if source in layout_positions and target in layout_positions
         ]
 
-        def orientation(a, b, c):
-            return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-
-        crossing_count = 0
-        for index, first in enumerate(edge_lines):
-            for second in edge_lines[index + 1:]:
-                if {first[0], first[1]} & {second[0], second[1]}:
-                    continue
-                if (
-                    orientation(first[2], first[3], second[2])
-                    * orientation(first[2], first[3], second[3]) < 0
-                    and orientation(second[2], second[3], first[2])
-                    * orientation(second[2], second[3], first[3]) < 0
-                ):
-                    crossing_count += 1
-
+        crossing_count = _crossing_count(edge_lines)
         total_wire_length = sum(
             ((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5
             for _, _, start, end in edge_lines
@@ -817,12 +866,15 @@ def _compute_tidy_layout(
         for idx, node_id in enumerate(layer_nodes):
             x_pos[node_id] = (idx - (len(layer_nodes) - 1) / 2.0) * h_sp
 
-    def input_count(child_id: str) -> int:
-        input_indexes = [input_index for _, input_index in parents[child_id]]
-        return max(input_indexes) + 1 if input_indexes else 1
+    input_counts = {child: max((i for _, i in links), default=0) + 1
+                    for child, links in parents.items()}
 
     def pack_by_targets(items: List[Tuple[str, float]]) -> None:
         if not items:
+            return
+        if len(items) == 1:
+            node_id, target = items[0]
+            x_pos[node_id] = target + 0.0
             return
         items = sorted(items, key=lambda item: (item[1], order[item[0]]))
         packed: List[Tuple[str, float, float]] = []
@@ -837,6 +889,7 @@ def _compute_tidy_layout(
 
     sorted_layers = sorted(layers)
     for _ in range(3):
+        previous = x_pos.copy()
         for layer_index in sorted_layers:
             targets = []
             for node_id in layers[layer_index]:
@@ -855,11 +908,13 @@ def _compute_tidy_layout(
                     continue
                 child_targets = []
                 for child_id, input_index in children[node_id]:
-                    count = max(input_count(child_id), 1)
+                    count = max(input_counts[child_id], 1)
                     offset = (input_index - (count - 1) / 2.0) * min(h_sp * 0.9, h_sp)
                     child_targets.append(x_pos.get(child_id, 0.0) + offset)
                 targets.append((node_id, sum(child_targets) / float(len(child_targets))))
             pack_by_targets(targets)
+        if x_pos == previous:
+            break
 
     positions: Dict[str, Tuple[float, float]] = {}
     for node_id in node_ids:
@@ -871,27 +926,6 @@ def _compute_tidy_layout(
         iso_x = main_max_x + h_sp * 1.6
         for idx, node_id in enumerate(isolated):
             positions[node_id] = (iso_x, -idx * v_sp)
-
-    # ── Label-aware collision pass ──────────────────────────────────────────
-    # 估算节点名宽度（每字符 ~0.12 hou units，最小节点宽 3.2 units）
-    def _estimate_width(node_id: str) -> float:
-        name = node_id.rsplit('/', 1)[-1]
-        return max(3.2, len(name) * 0.12 + 2.4)
-
-    # 按层扫一遍，检测并消除 x 轴重叠
-    for layer_index in sorted(layers):
-        layer_nodes_sorted = sorted(layers[layer_index], key=lambda nid: x_pos.get(nid, 0.0))
-        for i in range(1, len(layer_nodes_sorted)):
-            prev_id = layer_nodes_sorted[i - 1]
-            curr_id = layer_nodes_sorted[i]
-            prev_x = x_pos.get(prev_id, 0.0)
-            prev_w = _estimate_width(prev_id)
-            curr_x = x_pos.get(curr_id, 0.0)
-            min_x = prev_x + prev_w * 0.5 + _estimate_width(curr_id) * 0.5 + 0.3
-            if curr_x < min_x:
-                x_pos[curr_id] = min_x
-                layer_nodes_sorted[i] = curr_id  # keep sorted view consistent
-    # ────────────────────────────────────────────────────────────────────────
 
     if anchor_position is not None or original_positions:
         if anchor_position is not None:
@@ -929,40 +963,11 @@ def get_node_positions(
     if hou is None:
         return False, "Houdini 环境不可用", []
 
-    nodes = []
-    if node_paths:
-        for p in node_paths:
-            n = hou.node(p)
-            if n:
-                nodes.append(n)
-        if not nodes:
-            return False, "指定的节点路径均无效", []
-    else:
-        parent = hou.node(parent_path) if parent_path else None
-        if parent is None:
-            try:
-                editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
-                if editor:
-                    parent = editor.pwd()
-            except Exception:
-                pass
-        if parent is None:
-            return False, "未找到目标网络", []
-        nodes = list(parent.children())
-        if not nodes:
-            return False, f"{parent.path()} 下没有子节点", []
-
-    positions = []
-    for n in nodes:
-        pos = n.position()
-        positions.append({
-            "name": n.name(),
-            "path": n.path(),
-            "x": round(pos[0], 3),
-            "y": round(pos[1], 3),
-            "type": n.type().name(),
-        })
-
+    parent = None if node_paths else _layout_parent(parent_path)
+    nodes, error = _layout_nodes_or_error(parent, node_paths)
+    if error:
+        return False, error, []
+    positions = _read_positions(nodes, include_type=True)
     return True, f"获取了 {len(positions)} 个节点的位置", positions
 
 

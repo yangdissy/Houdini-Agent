@@ -1,0 +1,133 @@
+"""Offline cross-checks for tool search, indexed pages and layout pruning."""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
+from random import Random
+from unittest.mock import patch
+
+from houdini_agent.utils.mcp import hou_core
+from houdini_agent.utils.mcp.client import HoudiniMCP
+from houdini_agent.utils.tool_registry import ToolRegistry
+
+
+def test_search_materializes_only_winners_and_sees_live_changes():
+    registry = ToolRegistry()
+    for name in ("z", "m", "b", "a"):
+        registry.register(name, {"function": {"name": name, "description": "demo"}},
+                          modes={"ask"}, tags={"readonly"})
+    registry.set_enabled("a", False)
+    with patch.object(registry, "_contract_hash", wraps=registry._contract_hash) as hashed:
+        found = registry.search_contracts("demo", mode="ask", tags={"readonly"}, limit=2, enabled_only=True)
+        assert [item["name"] for item in found] == ["b", "m"]
+        assert hashed.call_count == 2
+    registry.get_meta("b").schema["function"]["description"] = "different"
+    assert registry.contract_version("b") != found[0]["contract_version"]
+    assert [c["name"] for c in registry.search_contracts("demo", enabled_only=True)] == ["m", "z"]
+    assert registry.get_tool_schemas(["a", "b", "m", "b"]) == [
+        registry.get_meta(n).schema for n in ("m", "b")
+    ]
+
+
+def test_cached_pages_match_split_including_blank_lines_and_concurrent_jumps():
+    client = HoudiniMCP()
+    text = "甲\r\nβ\n\n😀\n" * 102
+    lines = text.split("\n")
+    with patch.object(HoudiniMCP, "_tool_page_cache", OrderedDict()):
+        client._paginate_tool_result(text, "key", "", 1, 8)
+
+        def check(page):
+            page_text = client._cached_page("key", f"read(page={page})", page)["result"]
+            n = min(page, 52)
+            content = "\n".join(lines[(n - 1) * 8:n * 8])
+            header = f"[第 {n}/52 页, 共 409 行]\n\n"
+            assert page_text.startswith(header + content + "\n\n[")
+            if n == 52:
+                assert page_text.endswith("[第 52/52 页 - 最后一页]")
+            else:
+                assert f"read(page={n + 1})" in page_text
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(check, [20, 5, 51, 55, *range(2, 53)]))
+        client._paginate_tool_result("updated", "key", "")
+        assert client._cached_page("key", "", 50)["result"] == "updated"
+
+
+def test_network_text_reads_once_and_keeps_box_order():
+    client = HoudiniMCP()
+    data = {
+        "network_path": "/obj", "node_count": 2, "network_type": "obj",
+        "nodes": [{"path": "a", "type": "Sop/box"}, {"path": "b", "type": "Sop/null"}],
+        "connections": [], "boxed_node_paths": ["a", "b"],
+        "network_boxes": [
+            {"name": "one", "nodes": ["b", "a"], "comment": "", "node_count": 2},
+            {"name": "two", "nodes": ["b"], "comment": "", "node_count": 1},
+        ],
+    }
+    with patch.object(client, "get_network_structure", return_value=(True, data)) as fetch, \
+            patch.object(HoudiniMCP, "_tool_page_cache", OrderedDict()):
+        result = client._tool_get_network_structure({"network_path": "/obj"})
+        fetch.assert_called_once_with("/obj")
+        assert "[box×1, null×1]" in result["result"]
+        assert "[null×1]" in result["result"]
+        assert client._tool_get_network_structure({"network_path": "/obj", "page": 2}) == result
+        assert fetch.call_count == 1
+
+
+def test_spatial_candidates_match_pairwise_oracle():
+    rng = Random(141)
+    for _ in range(30):
+        rects = [(rng.randrange(-20, 21), rng.randrange(-20, 21) / 5, rng.uniform(3, 25))
+                 for _ in range(40)]
+        expected = {(i, j) for i, j in combinations(range(len(rects)), 2)
+                    if abs(rects[i][0] - rects[j][0]) < (rects[i][2] + rects[j][2]) / 2
+                    and abs(rects[i][1] - rects[j][1]) < 1.2}
+        assert sorted(hou_core.overlapping_pairs(rects, 1.2)) == sorted(expected)
+        lines = [(i, j, rects[i][:2], rects[j][:2]) for i, j in
+                 (rng.sample(range(40), 2) for _ in range(50))]
+
+        def side(a, b, p):
+            return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+        count = sum(1 for (i, j, a, b), (k, m, c, d) in combinations(lines, 2)
+                    if {i, j}.isdisjoint({k, m})
+                    and side(a, b, c) * side(a, b, d) < 0
+                    and side(c, d, a) * side(c, d, b) < 0)
+        assert hou_core._crossing_count(lines) == count
+
+
+def test_lru_eviction_and_disabling_prevent_cached_dispatch():
+    from houdini_agent.utils import tool_registry
+
+    client = HoudiniMCP()
+    registry = ToolRegistry()
+    name = "get_network_structure"
+    registry.register(name, {"function": {"name": name}}, modes={"ask"}, tags={"readonly"})
+    cache = OrderedDict()
+    with patch.object(tool_registry, "_instance", registry), \
+            patch.object(HoudiniMCP, "_tool_page_cache", cache), \
+            patch.object(HoudiniMCP, "_TOOL_PAGE_CACHE_MAX", 2):
+        key = name + ":/obj"
+        client._paginate_tool_result("first\nsecond", key, "", page_lines=1)
+        client._paginate_tool_result("unused", "other", "")
+        assert "second" in client._cached_page(key, "", 2)["result"]
+        client._paginate_tool_result("new", "new", "")
+        assert list(cache) == [key, "new"]
+        registry.set_enabled(name, False)
+        with patch.object(client, "_cached_page", side_effect=AssertionError) as read:
+            result = client.execute_tool(name, {"network_path": "/obj", "page": 2}, mode="ask")
+            assert not result["success"] and "已禁用" in result["error"]
+            read.assert_not_called()
+
+
+def test_position_readback_resolves_each_requested_path_once():
+    with patch.object(hou_core, "hou") as host:
+        node = host.node.return_value
+        node.position.return_value = (1.23456, -1.23456)
+        node.name.return_value = "A"
+        node.path.return_value = "/obj/A"
+        node.type.return_value.name.return_value = "geo"
+        ok, _, rows = hou_core.get_node_positions(node_paths=["/obj/A"])
+        assert ok and rows == [
+            {"name": "A", "path": "/obj/A", "type": "geo", "x": 1.235, "y": -1.235}
+        ]
+        host.node.assert_called_once_with("/obj/A")

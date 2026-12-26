@@ -196,6 +196,153 @@ class _SuspendHoudiniUIRedraw:
         return False
 
 
+def _change_multiparm(node_path, param_name, index, *, insert):
+    if hou is None:
+        return False, "未检测到 Houdini API", None
+    node = hou.node(node_path)
+    if node is None:
+        return False, f"未找到节点: {node_path}", None
+    parm = node.parm(param_name)
+    method = "insertMultiParmInstance" if insert else "removeMultiParmInstance"
+    if parm is None or not hasattr(parm, method):
+        return False, f"参数 {param_name} 不是 Multiparm", None
+
+    try:
+        old_count = int(parm.evalAsInt())
+        instance_index = int(index)
+    except (TypeError, ValueError) as exc:
+        return False, f"无效的实例索引: {exc}", None
+    upper = old_count if insert else old_count - 1
+    if instance_index < 0 or instance_index > upper:
+        return False, f"实例索引超出范围: {instance_index}（允许 0 到 {upper}）", None
+
+    try:
+        getattr(parm, method)(instance_index)
+    except Exception as exc:
+        action = "插入" if insert else "删除"
+        return False, f"{action} Multiparm 实例失败: {exc}", None
+
+    snapshot = {
+        "node_path": node_path,
+        "param_name": param_name,
+        "operation": "insert" if insert else "remove",
+        "index": instance_index,
+        "old_count": old_count,
+        "new_count": old_count + (1 if insert else -1),
+        "is_multiparm": True,
+    }
+    if insert:
+        return True, f"已在 {param_name}[{instance_index}] 插入实例", snapshot
+    return True, f"已删除 {param_name}[{instance_index}] 实例", snapshot
+
+
+def _child_snapshot(parent_path):
+    try:
+        parent = hou.node(parent_path) if hou is not None and parent_path else None
+        if parent is not None:
+            return parent, {child.path() for child in parent.children()}
+    except Exception:
+        pass
+    return None, set()
+
+
+def _create_without_init(network, clean_type, safe_name):
+    """Avoid re-entering OnCreated scripts in both single and batch creation."""
+    return network.createNode(
+        clean_type, safe_name, run_init_scripts=False, load_contents=True, exact_type_name=False,
+    )
+
+
+def _home_to_selection():
+    try:
+        editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
+        if editor:
+            editor.homeToSelection()
+    except Exception:
+        pass
+
+
+def _parse_paths(value):
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    return value
+
+
+def _message_result(ok, msg, snapshot=None):
+    result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+    if ok and snapshot:
+        result["_undo_snapshot"] = snapshot
+    return result
+
+
+def _json_result(ok, data, error, *, include_data=False):
+    if not ok:
+        return {"success": False, "error": str(data.get("error", error))}
+    result = {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
+    if include_data:
+        result["data"] = data
+    return result
+
+
+def _inspection_result(inspected, error, error_code):
+    if not inspected.get("success"):
+        return {
+            "success": False,
+            "error": inspected.get("error", error),
+            "error_code": inspected.get("error_code", error_code),
+        }
+    data = inspected["data"]
+    return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2), "data": data}
+
+
+def _fresh_read(data, node_path):
+    stale = bool(data.get("manual_mode") and data.get("is_empty_geometry"))
+    return {
+        "success": True,
+        "result": json.dumps(data, ensure_ascii=False, indent=2),
+        "data": data,
+        "health": "unknown" if stale else "healthy",
+        "freshness": {
+            "status": "stale" if stale else "fresh",
+            "target": node_path,
+            "cook_succeeded": None,
+            "read_succeeded": True,
+        },
+    }
+
+
+class _ToolPages:
+    """Retain one string and only index page boundaries reached by readers."""
+
+    def __init__(self, text, page_lines):
+        self.text = text
+        self.page_lines = page_lines
+        self.total_lines = text.count("\n") + 1
+        self.total_pages = (self.total_lines + page_lines - 1) // page_lines
+        self._starts = [0]
+        self._lock = threading.Lock()
+
+    def render(self, tool_hint, page):
+        page = max(1, min(page, self.total_pages))
+        if self.total_pages == 1:
+            return self.text
+        with self._lock:
+            if len(self._starts) <= page and len(self._starts) < self.total_pages:
+                # Match full pages only, from a known line boundary. Empty lines count.
+                full_page = re.compile(r"(?:[^\n]*\n){%d}" % self.page_lines)
+                for _ in range(len(self._starts), min(page + 1, self.total_pages)):
+                    self._starts.append(full_page.match(self.text, self._starts[-1]).end())
+            start = self._starts[page - 1]
+            end = self._starts[page] - 1 if page < self.total_pages else len(self.text)
+        label = f"第 {page}/{self.total_pages} 页"
+        if page < self.total_pages:
+            hint = tool_hint.replace(f"page={page}", f"page={page + 1}")
+            footer = f"[{label}] 还有更多内容，调用 {hint} 查看下一页"
+        else:
+            footer = f"[{label} - 最后一页]"
+        return f"[{label}, 共 {self.total_lines} 行]\n\n{self.text[start:end]}\n\n{footer}"
+
+
 class HoudiniMCP:
     """Houdini 节点操作客户端
     
@@ -217,6 +364,7 @@ class HoudiniMCP:
     # 通用工具结果分页缓存：key = "tool_name:unique_key" → 完整文本
     # 使用 OrderedDict 实现 LRU，上限 _TOOL_PAGE_CACHE_MAX 条，防止内存无限增长
     _tool_page_cache: OrderedDict = OrderedDict()
+    _tool_page_lock = threading.Lock()
     _TOOL_PAGE_LINES = 50       # 每页行数
     _TOOL_PAGE_CACHE_MAX = 100  # 最多缓存 100 条分页结果
 
@@ -249,39 +397,23 @@ class HoudiniMCP:
             page: 页码（从 1 开始）
             page_lines: 每页行数，0 表示使用默认值
         """
-        if not page_lines:
-            page_lines = cls._TOOL_PAGE_LINES
+        pages = _ToolPages(text, page_lines or cls._TOOL_PAGE_LINES)
+        with cls._tool_page_lock:
+            cls._tool_page_cache[cache_key] = pages
+            cls._tool_page_cache.move_to_end(cache_key)
+            while len(cls._tool_page_cache) > cls._TOOL_PAGE_CACHE_MAX:
+                cls._tool_page_cache.popitem(last=False)
+        return pages.render(tool_hint, page)
 
-        # LRU 写入：先移除旧条目（如果存在），再插入到末尾
-        cls._tool_page_cache.pop(cache_key, None)
-        cls._tool_page_cache[cache_key] = text
-        # 超出上限时淘汰最旧的条目
-        while len(cls._tool_page_cache) > cls._TOOL_PAGE_CACHE_MAX:
-            cls._tool_page_cache.popitem(last=False)
-
-        lines = text.split('\n')
-        total_lines = len(lines)
-        total_pages = max(1, (total_lines + page_lines - 1) // page_lines)
-
-        page = max(1, min(page, total_pages))
-
-        start = (page - 1) * page_lines
-        end = min(start + page_lines, total_lines)
-        page_text = '\n'.join(lines[start:end])
-
-        if total_pages == 1:
-            return page_text
-
-        header = f"[第 {page}/{total_pages} 页, 共 {total_lines} 行]\n\n"
-
-        if page < total_pages:
-            # 将 page_hint 中的页码替换为下一页
-            next_page = page + 1
-            footer = f"\n\n[第 {page}/{total_pages} 页] 还有更多内容，调用 {tool_hint.replace(f'page={page}', f'page={next_page}')} 查看下一页"
-        else:
-            footer = f"\n\n[第 {page}/{total_pages} 页 - 最后一页]"
-
-        return header + page_text + footer
+    def _cached_page(self, key, hint, page):
+        if page <= 1:
+            return None
+        with self._tool_page_lock:
+            cached = self._tool_page_cache.get(key)
+            if cached is None:
+                return None
+            self._tool_page_cache.move_to_end(key)
+        return {"success": True, "result": cached.render(hint, page)}
 
     # ========================================
     # 网络结构读取（轻量级，只返回拓扑信息）
@@ -400,7 +532,7 @@ class HoudiniMCP:
                         if input_node is not None:
                             conn_info = {
                                 "from": input_node.path(),
-                                "to": node.path(),
+                                "to": node_info["path"],
                                 "input_index": input_idx,
                             }
                             # 尝试获取输入端口标签
@@ -455,7 +587,9 @@ class HoudiniMCP:
         ok, data = self.get_network_structure(network_path)
         if not ok:
             return False, data.get("error", "未知错误")
-        
+        return self._format_network_structure(data, box_name)
+
+    def _format_network_structure(self, data, box_name):
         boxes = data.get("network_boxes", [])
         boxed_paths = set(data.get("boxed_node_paths", []))
 
@@ -515,14 +649,19 @@ class HoudiniMCP:
                 "",
                 "### NetworkBox 概览:"
             ]
-            for b in boxes:
-                # 统计 box 内节点类型摘要（取前 3 种）
-                box_paths_set = set(b["nodes"])
-                type_counts: Dict[str, int] = {}
-                for n in data["nodes"]:
-                    if n["path"] in box_paths_set:
-                        short_type = n["type"].split("/")[-1] if "/" in n["type"] else n["type"]
-                        type_counts[short_type] = type_counts.get(short_type, 0) + 1
+            # Preserve traversal order for equal counts, including overlapping boxes.
+            path_to_box = {}
+            memberships = {}
+            counts = [{} for _ in boxes]
+            for i, box in enumerate(boxes):
+                for path in set(box["nodes"]):
+                    path_to_box[path] = box["name"]
+                    memberships.setdefault(path, []).append(counts[i])
+            for node in data["nodes"]:
+                for totals in memberships.get(node["path"], ()):
+                    short_type = node["type"].rsplit("/", 1)[-1]
+                    totals[short_type] = totals.get(short_type, 0) + 1
+            for b, type_counts in zip(boxes, counts):
                 top_types = sorted(type_counts.items(), key=lambda x: -x[1])[:3]
                 types_str = ", ".join(f"{t}×{c}" for t, c in top_types)
                 if len(type_counts) > 3:
@@ -544,11 +683,6 @@ class HoudiniMCP:
             
             # 跨组连接：两端不在同一个 box 中的连接
             cross_conns = []
-            # 构建 node_path → box_name 映射
-            path_to_box: Dict[str, str] = {}
-            for b in boxes:
-                for np in b["nodes"]:
-                    path_to_box[np] = b["name"]
             for conn in data["connections"]:
                 src_box = path_to_box.get(conn["from"], "__unboxed__")
                 dst_box = path_to_box.get(conn["to"], "__unboxed__")
@@ -2957,12 +3091,7 @@ class HoudiniMCP:
         except Exception:
             pass
         
-        try:
-            editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
-            if editor:
-                editor.homeToSelection()
-        except Exception:
-            pass
+        _home_to_selection()
         
         # 主动 cook + 收集编译诊断（不 cook 的话 errors() 经常拿到空 list 错过 VEX 编译错误）
         report = self._cook_and_report(new_node, force=True)
@@ -3057,13 +3186,7 @@ class HoudiniMCP:
         clean_type = type_hint.split("/", 1)[-1] if "/" in (type_hint or "") else type_hint
         
         try:
-            new_node = network.createNode(
-                clean_type,
-                safe_name,
-                run_init_scripts=False,
-                load_contents=True,
-                exact_type_name=False,
-            )
+            new_node = _create_without_init(network, clean_type, safe_name)
         except hou.OperationFailed as exc:
             # 提供更详细的错误信息
             error_detail = str(exc)
@@ -3142,12 +3265,7 @@ class HoudiniMCP:
         self._place_new_node(new_node, network)
         new_node.setSelected(True, clear_all_selected=True)
         
-        try:
-            editor = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.NetworkEditor)
-            if editor:
-                editor.homeToSelection()
-        except Exception:
-            pass
+        _home_to_selection()
         
         record_created(new_node, _undo_nodes)
         # 返回节点路径 + diff 信息（让 AI 了解变化）
@@ -3372,13 +3490,7 @@ class HoudiniMCP:
                 # 剥离类别前缀（如 "sop/box" → "box"），防止模糊匹配崩溃
                 clean_type = type_hint.split("/", 1)[-1] if "/" in (type_hint or "") else type_hint
                 try:
-                    new_node = network.createNode(
-                        clean_type,
-                        safe_name,
-                        run_init_scripts=False,
-                        load_contents=True,
-                        exact_type_name=False,
-                    )
+                    new_node = _create_without_init(network, clean_type, safe_name)
                 except hou.OperationFailed as exc:
                     node_errors.append(f"[{node_id}] 创建失败: {type_hint} - {exc}")
                     continue
@@ -4432,75 +4544,12 @@ class HoudiniMCP:
     def insert_multiparm_instance(self, node_path: str, param_name: str, index: int
                                   ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """在给定零基索引插入一个 Multiparm 实例。"""
-        if hou is None:
-            return False, "未检测到 Houdini API", None
-        node = hou.node(node_path)
-        if node is None:
-            return False, f"未找到节点: {node_path}", None
-        parm = node.parm(param_name)
-        if parm is None or not hasattr(parm, "insertMultiParmInstance"):
-            return False, f"参数 {param_name} 不是 Multiparm", None
-
-        try:
-            old_count = int(parm.evalAsInt())
-            instance_index = int(index)
-        except (TypeError, ValueError) as exc:
-            return False, f"无效的实例索引: {exc}", None
-        if instance_index < 0 or instance_index > old_count:
-            return False, f"实例索引超出范围: {instance_index}（允许 0 到 {old_count}）", None
-
-        try:
-            parm.insertMultiParmInstance(instance_index)
-        except Exception as exc:
-            return False, f"插入 Multiparm 实例失败: {exc}", None
-
-        snapshot = {
-            "node_path": node_path,
-            "param_name": param_name,
-            "operation": "insert",
-            "index": instance_index,
-            "old_count": old_count,
-            "new_count": old_count + 1,
-            "is_multiparm": True,
-        }
-        return True, f"已在 {param_name}[{instance_index}] 插入实例", snapshot
+        return _change_multiparm(node_path, param_name, index, insert=True)
 
     def remove_multiparm_instance(self, node_path: str, param_name: str, index: int
                                   ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """删除给定零基索引处的一个 Multiparm 实例。"""
-        if hou is None:
-            return False, "未检测到 Houdini API", None
-        node = hou.node(node_path)
-        if node is None:
-            return False, f"未找到节点: {node_path}", None
-        parm = node.parm(param_name)
-        if parm is None or not hasattr(parm, "removeMultiParmInstance"):
-            return False, f"参数 {param_name} 不是 Multiparm", None
-
-        try:
-            old_count = int(parm.evalAsInt())
-            instance_index = int(index)
-        except (TypeError, ValueError) as exc:
-            return False, f"无效的实例索引: {exc}", None
-        if instance_index < 0 or instance_index >= old_count:
-            upper = old_count - 1
-            return False, f"实例索引超出范围: {instance_index}（允许 0 到 {upper}）", None
-
-        try:
-            parm.removeMultiParmInstance(instance_index)
-        except Exception as exc:
-            return False, f"删除 Multiparm 实例失败: {exc}", None
-
-        snapshot = {
-            "node_path": node_path,
-            "param_name": param_name,
-            "operation": "remove",
-            "index": instance_index,
-            "old_count": old_count,
-            "new_count": old_count - 1,
-            "is_multiparm": True,
-        }
-        return True, f"已删除 {param_name}[{instance_index}] 实例", snapshot
+        return _change_multiparm(node_path, param_name, index, insert=False)
 
     def create_object_merges_batch(self, parent_path: str, source_paths: List[str]
                                    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
@@ -5237,7 +5286,7 @@ class HoudiniMCP:
             vex_code, args.get("wrangle_type", "attribwrangle"),
             args.get("node_name"), args.get("run_over", "Points"),
             args.get("parent_path"), targets)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok and targets:
             result["_undo_snapshot"] = {"created_nodes": targets}
         return result
@@ -5250,22 +5299,17 @@ class HoudiniMCP:
         # 分页快速路径（box_name 也参与缓存键）
         cache_suffix = f":{box_name}" if box_name else ""
         cache_key = f"get_network_structure:{network_path or '_current'}{cache_suffix}"
-        if page > 1 and cache_key in self._tool_page_cache:
-            np_arg = f'network_path="{network_path}", ' if network_path else ''
-            bx_arg = f'box_name="{box_name}", ' if box_name else ''
-            hint = f'get_network_structure({np_arg}{bx_arg}page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                self._tool_page_cache[cache_key], cache_key, hint, page)}
-
+        np_arg = f'network_path="{network_path}", ' if network_path else ''
+        bx_arg = f'box_name="{box_name}", ' if box_name else ''
+        hint = f'get_network_structure({np_arg}{bx_arg}page={page})'
+        cached = self._cached_page(cache_key, hint, page)
+        if cached:
+            return cached
         ok, data = self.get_network_structure(network_path)
-        if ok:
-            _, text = self.get_network_structure_text(network_path, box_name=box_name)
-            np_arg = f'network_path="{network_path}", ' if network_path else ''
-            bx_arg = f'box_name="{box_name}", ' if box_name else ''
-            hint = f'get_network_structure({np_arg}{bx_arg}page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                text, cache_key, hint, page)}
-        return {"success": False, "error": data.get("error", "未知错误")}
+        if not ok:
+            return {"success": False, "error": data.get("error", "未知错误")}
+        _, text = self._format_network_structure(data, box_name)
+        return {"success": True, "result": self._paginate_tool_result(text, cache_key, hint, page)}
 
     def _tool_build_fx_study(self, args):
         from ..fx_design import build
@@ -5314,10 +5358,10 @@ class HoudiniMCP:
 
         # 分页快速路径：缓存中已有完整结果
         cache_key = f"get_node_parameters:{node_path}"
-        if page > 1 and cache_key in self._tool_page_cache:
-            hint = f'get_node_parameters(node_path="{node_path}", page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                self._tool_page_cache[cache_key], cache_key, hint, page)}
+        hint = f'get_node_parameters(node_path="{node_path}", page={page})'
+        cached = self._cached_page(cache_key, hint, page)
+        if cached:
+            return cached
 
         node = hou.node(node_path)
         if node is None:
@@ -5441,7 +5485,6 @@ class HoudiniMCP:
             full_text = "\n".join(lines)
 
             # 分页返回
-            hint = f'get_node_parameters(node_path="{node_path}", page={page})'
             return {"success": True, "result": self._paginate_tool_result(
                 full_text, cache_key, hint, page)}
 
@@ -5461,37 +5504,22 @@ class HoudiniMCP:
             include_hidden=bool(args.get("include_hidden", False)),
         )
         if ok:
-            stale = bool(data.get("manual_mode") and data.get("is_empty_geometry"))
-            return {
-                "success": True,
-                "result": json.dumps(data, ensure_ascii=False, indent=2),
-                "data": data,
-                "health": "unknown" if stale else "healthy",
-                "freshness": {
-                    "status": "stale" if stale else "fresh",
-                    "target": node_path,
-                    "cook_succeeded": None,
-                    "read_succeeded": True,
-                },
-            }
+            return _fresh_read(data, node_path)
         return {"success": False, "error": str(data.get("error", "获取参数 schema 失败"))}
 
     def _tool_find_parameter_references(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        node_path = str(args.get("node_path", ""))
-        param_name = str(args.get("param_name", ""))
-        if not node_path or not param_name:
-            return {"success": False, "error": "缺少 node_path 或 param_name 参数"}
-        result = self.find_parameter_references(node_path, param_name)
-        if result.get("success"):
-            result["result"] = result["data"]
-        return result
+        return self._parameter_query(args, self.find_parameter_references)
 
     def _tool_list_multiparm_instances(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self._parameter_query(args, self.list_multiparm_instances)
+
+    @staticmethod
+    def _parameter_query(args, query):
         node_path = str(args.get("node_path", ""))
         param_name = str(args.get("param_name", ""))
         if not node_path or not param_name:
             return {"success": False, "error": "缺少 node_path 或 param_name 参数"}
-        result = self.list_multiparm_instances(node_path, param_name)
+        result = query(node_path, param_name)
         if result.get("success"):
             result["result"] = result["data"]
         return result
@@ -5521,30 +5549,18 @@ class HoudiniMCP:
         }
 
     def _tool_insert_multiparm_instance(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        node_path = str(args.get("node_path", ""))
-        param_name = str(args.get("param_name", ""))
-        if not node_path or not param_name or "index" not in args:
-            return {"success": False, "error": "缺少 node_path、param_name 或 index 参数"}
-        ok, msg, snapshot = self.insert_multiparm_instance(
-            node_path, param_name, args.get("index")
-        )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
-        if ok and snapshot:
-            result["_undo_snapshot"] = snapshot
-        return result
+        return self._edit_multiparm(args, self.insert_multiparm_instance)
 
     def _tool_remove_multiparm_instance(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self._edit_multiparm(args, self.remove_multiparm_instance)
+
+    @staticmethod
+    def _edit_multiparm(args, edit):
         node_path = str(args.get("node_path", ""))
         param_name = str(args.get("param_name", ""))
         if not node_path or not param_name or "index" not in args:
             return {"success": False, "error": "缺少 node_path、param_name 或 index 参数"}
-        ok, msg, snapshot = self.remove_multiparm_instance(
-            node_path, param_name, args.get("index")
-        )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
-        if ok and snapshot:
-            result["_undo_snapshot"] = snapshot
-        return result
+        return _message_result(*edit(node_path, param_name, args.get("index")))
 
     def _tool_create_object_merges_batch(self, args: Dict[str, Any]) -> Dict[str, Any]:
         parent_path = str(args.get("parent_path", ""))
@@ -5554,7 +5570,7 @@ class HoudiniMCP:
         ok, msg, snapshot = self.create_object_merges_batch(
             parent_path, [str(path) for path in source_paths]
         )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok and snapshot:
             result["verification"] = {
                 "status": "applied_unknown",
@@ -5590,9 +5606,7 @@ class HoudiniMCP:
             parm_filter=parm_filter,
             max_parms=int(args.get("max_parms", 40) or 40),
         )
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "获取节点 card 失败"))}
+        return _json_result(ok, data, "获取节点 card 失败")
 
     def _tool_inspect_node(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -5607,13 +5621,7 @@ class HoudiniMCP:
             include_connections=bool(args.get("include_connections", True)),
             compact=bool(args.get("compact", False)),
         )
-        if ok:
-            return {
-                "success": True,
-                "result": json.dumps(data, ensure_ascii=False, indent=2),
-                "data": data,
-            }
-        return {"success": False, "error": str(data.get("error", "读取节点状态失败"))}
+        return _json_result(ok, data, "读取节点状态失败", include_data=True)
 
     def _tool_set_node_parameter(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -5660,7 +5668,7 @@ class HoudiniMCP:
             except Exception as exc:
                 return {"success": False, "error": "Visual selection unavailable. " + str(exc)}
         ok, msg, snapshot = self.set_parameter(node_path, param_name, value)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok and "visual_choice" in args:
             result["visual_choice"] = args["visual_choice"]
             trial = args["_visual_baseline"]
@@ -5704,7 +5712,7 @@ class HoudiniMCP:
         if missing:
             return {"success": False, "error": f"缺少必要参数: {', '.join(missing)}"}
         ok, msg, snapshot = self.set_parameter_expression(node_path, param_name, expression, language)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok and snapshot:
             result["_undo_snapshot"] = snapshot  # 供 UI 撤销使用，不会发给 AI
         return result
@@ -5723,23 +5731,14 @@ class HoudiniMCP:
             str(args["source_node_path"]),
             str(args["source_param_name"]),
         )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
-        if ok and snapshot:
-            result["_undo_snapshot"] = snapshot
-        return result
+        return _message_result(ok, msg, snapshot)
 
     def _tool_create_node(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_type = args.get("node_type", "")
         if not node_type:
             return {"success": False, "error": "缺少 node_type 参数"}
         parent_path = args.get("parent_path")
-        before_paths = set()
-        try:
-            parent = hou.node(parent_path) if hou is not None and parent_path else None
-            if parent is not None:
-                before_paths = {child.path() for child in parent.children()}
-        except Exception:
-            parent = None
+        parent, before_paths = _child_snapshot(parent_path)
         targets = []
         ok, msg = self.create_node(
             node_type, args.get("node_name"),
@@ -5809,13 +5808,7 @@ class HoudiniMCP:
                 "error": "计划已过期或与本批内容不一致 (plan mismatch)；请重新 dry_run 获取 plan_hash",
                 "plan_hash": plan_hash,
             }
-        before_paths = set()
-        try:
-            parent = hou.node(parent_path) if hou is not None and parent_path else None
-            if parent is not None:
-                before_paths = {child.path() for child in parent.children()}
-        except Exception:
-            parent = None
+        parent, before_paths = _child_snapshot(parent_path)
         # 仅在这个内部计划上收集撤销凭据；旧版覆写仍用 create_network(plan)。
         undo_nodes = []
         if not plan['dry_run']:
@@ -5903,7 +5896,7 @@ class HoudiniMCP:
                 args.get("output_index", 0),
                 bool(args.get("replace", True)),
             )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok:
             verification = {
                 "status": "applied_unknown",
@@ -5930,16 +5923,14 @@ class HoudiniMCP:
         if input_index is not None:
             input_index = int(input_index)
         ok, msg = self.disconnect_nodes(node_path, input_index)
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_get_node_connections(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
         if not node_path:
             return {"success": False, "error": "缺少 node_path 参数"}
         ok, data = self.get_node_connections(node_path)
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "读取节点连接失败"))}
+        return _json_result(ok, data, "读取节点连接失败")
 
     def _tool_suggest_connection(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from_path = args.get("from_path", "")
@@ -5947,9 +5938,7 @@ class HoudiniMCP:
         if not from_path or not to_path:
             return {"success": False, "error": "缺少 from_path 或 to_path 参数"}
         ok, data = self.suggest_connection(from_path, to_path)
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "推荐连接失败"))}
+        return _json_result(ok, data, "推荐连接失败")
 
     def _tool_preview_node_operation(self, args: Dict[str, Any]) -> Dict[str, Any]:
         operation = args.get("operation", "")
@@ -5957,9 +5946,7 @@ class HoudiniMCP:
         if not isinstance(operation_args, dict):
             operation_args = {}
         ok, data = self.preview_node_operation(operation, operation_args)
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "预览操作失败"))}
+        return _json_result(ok, data, "预览操作失败")
 
     def _tool_create_named_null(self, args: Dict[str, Any]) -> Dict[str, Any]:
         ok, data = self.create_named_null(
@@ -5971,9 +5958,7 @@ class HoudiniMCP:
             display=bool(args.get("display", False)),
             render=bool(args.get("render", False)),
         )
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "创建 named null 失败"))}
+        return _json_result(ok, data, "创建 named null 失败")
 
     def preview_layout_nodes(
         self,
@@ -5985,12 +5970,12 @@ class HoudiniMCP:
         """Dry-run 预览布局：返回当前位置和计划位置，不实际移动节点。"""
         if hou is None:
             return False, {"error": "未检测到 Houdini API"}
-        from .hou_core import plan_node_layout, snapshot_layout_context, snapshot_node_layout
+        from .hou_core import overlapping_pairs, plan_node_layout, snapshot_layout_context, snapshot_node_layout
         parent = hou.node(parent_path) if parent_path else self._current_network()
         if parent is None:
             return False, {"error": "未找到目标网络"}
         if node_paths:
-            nodes = [hou.node(p) for p in node_paths if hou.node(p)]
+            nodes = [node for node in map(hou.node, node_paths) if node]
         else:
             nodes = list(parent.children())
         if not nodes:
@@ -6018,21 +6003,17 @@ class HoudiniMCP:
             x, y = planned.get(n.path(), (0.0, 0.0))
             after[n.path()] = {"name": n.name(), "x": round(x, 3), "y": round(y, 3)}
 
-        # 检测潜在重叠（估算节点宽度）
-        def _est_w(name: str) -> float:
-            return max(3.5, len(name) * 0.13 + 2.5)
-
+        # Preview uses rounded coordinates and wider labels than the planner.
+        labels = list(after.values())
+        rectangles = [(d["x"], d["y"], max(3.5, len(d["name"]) * 0.13 + 2.5)) for d in labels]
         overlap_warnings = []
-        after_list = list(after.items())
-        for i in range(len(after_list)):
-            for j in range(i + 1, len(after_list)):
-                p1, d1 = after_list[i]
-                p2, d2 = after_list[j]
-                if abs(d1["y"] - d2["y"]) < 1.0:  # 同层
-                    gap = abs(d1["x"] - d2["x"])
-                    min_gap = (_est_w(d1["name"]) + _est_w(d2["name"])) / 2.0
-                    if gap < min_gap:
-                        overlap_warnings.append({"a": d1["name"], "b": d2["name"], "gap": round(gap, 2), "min_gap": round(min_gap, 2)})
+        for i, j in sorted(overlapping_pairs(rectangles, 1.0)):
+            gap = abs(rectangles[i][0] - rectangles[j][0])
+            min_gap = (rectangles[i][2] + rectangles[j][2]) / 2.0
+            overlap_warnings.append({
+                "a": labels[i]["name"], "b": labels[j]["name"],
+                "gap": round(gap, 2), "min_gap": round(min_gap, 2),
+            })
 
         moves = []
         for path in node_ids:
@@ -6055,17 +6036,14 @@ class HoudiniMCP:
 
     def _tool_preview_layout_nodes(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_paths = args.get("node_paths")
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
+        node_paths = _parse_paths(node_paths)
         ok, data = self.preview_layout_nodes(
             parent_path=args.get("parent_path", ""),
             node_paths=node_paths or None,
             method=args.get("method", "tidy"),
             spacing=float(args.get("spacing", 1.0) or 1.0),
         )
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "预览布局失败"))}
+        return _json_result(ok, data, "预览布局失败")
 
     def _tool_validate_node_network(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_paths = args.get("node_paths")
@@ -6102,9 +6080,7 @@ class HoudiniMCP:
                     return {"success": False, "error": f"Expected {expected}; observed {observed} at {target}[{slot}]"}
                 verified.append({"from": actual[0], "output": actual[1], "to": target, "input": slot})
             data["verified_connections"] = verified
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "验证网络失败"))}
+        return _json_result(ok, data, "验证网络失败")
 
     def _tool_set_node_flags(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -6129,7 +6105,7 @@ class HoudiniMCP:
             select=select,
             current=current,
         )
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok:
             verification = {"status": "applied_unknown", "node_path": node_path, "flags": {}}
             try:
@@ -6221,7 +6197,7 @@ class HoudiniMCP:
         if not node_path:
             return {"success": False, "error": "缺少 node_path 参数"}
         ok, msg, snapshot = self.delete_node_by_path(node_path)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok and snapshot:
             result["_undo_snapshot"] = snapshot  # 供 UI 撤销使用，不会发给 AI
         return result
@@ -6234,7 +6210,7 @@ class HoudiniMCP:
         if not new_name:
             return {"success": False, "error": "缺少 new_name 参数"}
         ok, msg = self.rename_node(node_path, new_name)
-        result = {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        result = _message_result(ok, msg)
         if ok:
             parent_path = node_path.rsplit("/", 1)[0]
             expected_path = parent_path + "/" + new_name
@@ -6252,14 +6228,14 @@ class HoudiniMCP:
             return {"success": False, "error": "缺少 keyword 参数"}
         ok, msg = self.search_nodes(
             keyword, args.get("limit", 10), category=args.get("category"))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_semantic_search_nodes(self, args: Dict[str, Any]) -> Dict[str, Any]:
         description = args.get("description", "")
         if not description:
             return {"success": False, "error": "缺少 description 参数"}
         ok, msg = self.semantic_search_nodes(description, args.get("category", "sop"))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_list_children(self, args: Dict[str, Any]) -> Dict[str, Any]:
         network_path = args.get("network_path")
@@ -6268,18 +6244,16 @@ class HoudiniMCP:
 
         # 分页快速路径
         cache_key = f"list_children:{network_path or '_current'}:r={recursive}"
-        if page > 1 and cache_key in self._tool_page_cache:
-            np_arg = f'network_path="{network_path}", ' if network_path else ''
-            hint = f'list_children({np_arg}recursive={recursive}, page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                self._tool_page_cache[cache_key], cache_key, hint, page)}
+        np_arg = f'network_path="{network_path}", ' if network_path else ''
+        hint = f'list_children({np_arg}recursive={recursive}, page={page})'
+        cached = self._cached_page(cache_key, hint, page)
+        if cached:
+            return cached
 
         ok, msg = self.list_children(network_path, recursive, args.get("show_flags", True))
         if not ok:
             return {"success": False, "error": msg}
 
-        np_arg = f'network_path="{network_path}", ' if network_path else ''
-        hint = f'list_children({np_arg}recursive={recursive}, page={page})'
         return {"success": True, "result": self._paginate_tool_result(
             msg, cache_key, hint, page)}
 
@@ -6293,9 +6267,7 @@ class HoudiniMCP:
             max_results=int(args.get("max_results", 100) or 100),
             offset=int(args.get("offset", 0) or 0),
         )
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "查找节点失败"))}
+        return _json_result(ok, data, "查找节点失败")
 
     def _tool_get_geometry_summary(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -6315,19 +6287,7 @@ class HoudiniMCP:
             sample_primitives=bool(args.get("sample_primitives", False)),
         )
         if ok:
-            stale = bool(data.get("manual_mode") and data.get("is_empty_geometry"))
-            return {
-                "success": True,
-                "result": json.dumps(data, ensure_ascii=False, indent=2),
-                "data": data,
-                "health": "unknown" if stale else "healthy",
-                "freshness": {
-                    "status": "stale" if stale else "fresh",
-                    "target": node_path,
-                    "cook_succeeded": None,
-                    "read_succeeded": True,
-                },
-            }
+            return _fresh_read(data, node_path)
         return {**data, "success": False, "health": "unknown", "freshness": {
             "status": "unknown", "target": node_path, "read_succeeded": False,
         }}
@@ -6345,13 +6305,7 @@ class HoudiniMCP:
             group=str(args.get("group", "") or ""),
             output_index=int(args.get("output_index", 0) or 0),
         )
-        if ok:
-            return {
-                "success": True,
-                "result": json.dumps(data, ensure_ascii=False, indent=2),
-                "data": data,
-            }
-        return {"success": False, "error": str(data.get("error", "读取几何元素失败"))}
+        return _json_result(ok, data, "读取几何元素失败", include_data=True)
 
     def _tool_get_geometry_points(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return self._tool_get_geometry_elements(args, "point")
@@ -6366,26 +6320,29 @@ class HoudiniMCP:
             max_depth=int(args.get("max_depth", 6) or 6),
             max_nodes=int(args.get("max_nodes", 300) or 300),
         )
-        if ok:
-            return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2)}
-        return {"success": False, "error": str(data.get("error", "获取场景快照失败"))}
+        return _json_result(ok, data, "获取场景快照失败")
+
+    @staticmethod
+    def _usd_stage(args):
+        node_path = str(args.get("node_path", "") or "")
+        if not node_path:
+            return None, {"success": False, "error": "缺少 node_path 参数"}
+        node = hou.node(node_path) if hou else None
+        if node is None:
+            return None, {"success": False, "error": f"未找到节点: {node_path}"}
+        if not hasattr(node, "stage"):
+            return None, {"success": False, "error": f"节点不是 LOP 或不支持 stage(): {node_path}"}
+        try:
+            return node.stage(), None
+        except Exception as exc:
+            return None, {"success": False, "error": f"无法读取 USD stage: {exc}"}
 
     def _tool_get_usd_prim_info(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..usd_inspection import inspect_usd_prim
 
-        node_path = str(args.get("node_path", "") or "")
-        if not node_path:
-            return {"success": False, "error": "缺少 node_path 参数"}
-        node = hou.node(node_path) if hou else None
-        if node is None:
-            return {"success": False, "error": f"未找到节点: {node_path}"}
-        if not hasattr(node, "stage"):
-            return {"success": False, "error": f"节点不是 LOP 或不支持 stage(): {node_path}"}
-        try:
-            stage = node.stage()
-        except Exception as exc:
-            return {"success": False, "error": f"无法读取 USD stage: {exc}"}
-
+        stage, error = self._usd_stage(args)
+        if error:
+            return error
         attributes = args.get("attribute_names")
         if attributes is not None and not isinstance(attributes, list):
             attributes = [str(attributes)]
@@ -6398,52 +6355,20 @@ class HoudiniMCP:
             max_prim_stack=int(args.get("max_prim_stack", 100) or 100),
             binding_purpose=str(args.get("binding_purpose", "allPurpose") or "allPurpose"),
         )
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "USD prim 查询失败"),
-                "error_code": inspected.get("error_code", "usd_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {
-            "success": True,
-            "result": json.dumps(data, ensure_ascii=False, indent=2),
-            "data": data,
-        }
+        return _inspection_result(inspected, "USD prim 查询失败", "usd_inspection_failed")
 
     def _tool_get_usd_layer_stack(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..usd_inspection import inspect_usd_layer_stack
 
-        node_path = str(args.get("node_path", "") or "")
-        if not node_path:
-            return {"success": False, "error": "缺少 node_path 参数"}
-        node = hou.node(node_path) if hou else None
-        if node is None:
-            return {"success": False, "error": f"未找到节点: {node_path}"}
-        if not hasattr(node, "stage"):
-            return {"success": False, "error": f"节点不是 LOP 或不支持 stage(): {node_path}"}
-        try:
-            stage = node.stage()
-        except Exception as exc:
-            return {"success": False, "error": f"无法读取 USD stage: {exc}"}
-
+        stage, error = self._usd_stage(args)
+        if error:
+            return error
         inspected = inspect_usd_layer_stack(
             stage=stage,
             max_layers=int(args.get("max_layers", 100) or 100),
             max_sublayers=int(args.get("max_sublayers", 100) or 100),
         )
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "USD layer stack 查询失败"),
-                "error_code": inspected.get("error_code", "usd_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {
-            "success": True,
-            "result": json.dumps(data, ensure_ascii=False, indent=2),
-            "data": data,
-        }
+        return _inspection_result(inspected, "USD layer stack 查询失败", "usd_inspection_failed")
 
     def _tool_get_top_network_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..pdg_inspection import inspect_top_network
@@ -6451,14 +6376,7 @@ class HoudiniMCP:
         node_path = str(args.get("node_path", "") or "")
         node = hou.node(node_path) if hou and node_path else None
         inspected = inspect_top_network(node)
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "TOP network 查询失败"),
-                "error_code": inspected.get("error_code", "pdg_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2), "data": data}
+        return _inspection_result(inspected, "TOP network 查询失败", "pdg_inspection_failed")
 
     def _tool_analyze_top_dependencies(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..pdg_inspection import analyze_top_dependencies
@@ -6470,14 +6388,7 @@ class HoudiniMCP:
             max_nodes=int(args.get("max_nodes", 500) or 500),
             max_edges=int(args.get("max_edges", 2000) or 2000),
         )
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "TOP dependency 查询失败"),
-                "error_code": inspected.get("error_code", "pdg_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2), "data": data}
+        return _inspection_result(inspected, "TOP dependency 查询失败", "pdg_inspection_failed")
 
     def _tool_list_top_work_items(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..pdg_inspection import list_work_items
@@ -6491,14 +6402,7 @@ class HoudiniMCP:
             max_attributes=int(args.get("max_attributes", 50) or 50),
             max_output_files=int(args.get("max_output_files", 50) or 50),
         )
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "TOP work item 查询失败"),
-                "error_code": inspected.get("error_code", "pdg_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2), "data": data}
+        return _inspection_result(inspected, "TOP work item 查询失败", "pdg_inspection_failed")
 
     def _tool_get_top_errors(self, args: Dict[str, Any]) -> Dict[str, Any]:
         from ..pdg_inspection import get_top_errors
@@ -6510,21 +6414,14 @@ class HoudiniMCP:
             start=int(args.get("start", 0) or 0),
             count=int(args.get("count", 100) or 100),
         )
-        if not inspected.get("success"):
-            return {
-                "success": False,
-                "error": inspected.get("error", "TOP error 查询失败"),
-                "error_code": inspected.get("error_code", "pdg_inspection_failed"),
-            }
-        data = inspected["data"]
-        return {"success": True, "result": json.dumps(data, ensure_ascii=False, indent=2), "data": data}
+        return _inspection_result(inspected, "TOP error 查询失败", "pdg_inspection_failed")
 
     def _tool_get_geometry_info(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
         if not node_path:
             return {"success": False, "error": "缺少 node_path 参数"}
         ok, msg = self.get_geometry_info(node_path, args.get("output_index", 0))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_read_selection(self, args: Dict[str, Any]) -> Dict[str, Any]:
         include_params = args.get("include_params", True)
@@ -6536,7 +6433,7 @@ class HoudiniMCP:
                 geo_ok, geo_msg = self.get_geometry_info(node.path())
                 if geo_ok:
                     msg += f"\n\n{geo_msg}"
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_set_display_flag(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_path = args.get("node_path", "")
@@ -6544,7 +6441,7 @@ class HoudiniMCP:
             return {"success": False, "error": "缺少 node_path 参数"}
         ok, msg = self.set_display_flag(
             node_path, args.get("display", True), args.get("render", True))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_copy_node(self, args: Dict[str, Any]) -> Dict[str, Any]:
         source_path = args.get("source_path", "")
@@ -6553,7 +6450,7 @@ class HoudiniMCP:
         with _SuspendHoudiniUIRedraw():
             ok, msg = self.copy_node(
                 source_path, args.get("dest_network"), args.get("new_name"))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_batch_set_parameters(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_paths = args.get("node_paths", [])
@@ -6613,7 +6510,7 @@ class HoudiniMCP:
         ok, msg = self.find_nodes_by_param(
             param_name, args.get("value"),
             args.get("network_path"), args.get("recursive", True))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_save_hip(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if args.get("checkpoint") is True:
@@ -6626,14 +6523,14 @@ class HoudiniMCP:
         if args.get("checkpoint") not in (False, None) or "reviewed_outputs" in args or "frames" in args:
             return {"success": False, "error": "Malformed checkpoint request"}
         ok, msg = self.save_hip(args.get("file_path"))
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_undo_redo(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = args.get("action", "")
         if not action:
             return {"success": False, "error": "缺少 action 参数"}
         ok, msg = self.undo_redo(action)
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_execute_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
         code = args.get("code", "")
@@ -6661,10 +6558,9 @@ class HoudiniMCP:
         cache_key = f"execute_python:{call_hash}"
         hint = f'execute_python(code="...同上...", inputs=原输入, timeout=原超时, page={page})'
         if page > 1:
-            if cache_key not in self._tool_page_cache:
-                return {**rejected, "error": "分页结果不存在或已过期；未重新执行脚本。"}
-            return {"success": True, "result": self._paginate_tool_result(
-                self._tool_page_cache[cache_key], cache_key, hint, page)}
+            return self._cached_page(cache_key, hint, page) or {
+                **rejected, "error": "分页结果不存在或已过期；未重新执行脚本。"
+            }
 
         # 安全检查：检测危险操作
         security_msg = self._check_code_security(code)
@@ -6944,10 +6840,10 @@ class HoudiniMCP:
         cache_identity = json.dumps([command, cwd], ensure_ascii=False, separators=(",", ":"))
         cmd_hash = hashlib.md5(cache_identity.encode("utf-8")).hexdigest()[:12]
         cache_key = f"shell:{cmd_hash}"
-        if page > 1 and cache_key in self._tool_page_cache:
-            hint = f'execute_shell(command="...同上...", page={page})'
-            return {"success": True, "result": self._paginate_tool_result(
-                self._tool_page_cache[cache_key], cache_key, hint, page)}
+        hint = f'execute_shell(command="...同上...", page={page})'
+        cached = self._cached_page(cache_key, hint, page)
+        if cached:
+            return cached
 
         # 安全检查
         security_msg = self._check_shell_security(command)
@@ -7065,7 +6961,6 @@ class HoudiniMCP:
             full_text = "\n".join(parts)
 
             success = proc.returncode == 0
-            hint = f'execute_shell(command="...同上...", page={page})'
             return {"success": success, "result": self._paginate_tool_result(
                 full_text, cache_key, hint, page)}
 
@@ -7105,22 +7000,20 @@ class HoudiniMCP:
     # 节点布局工具
     # ========================================
 
-    def _tool_layout_nodes(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        """布局节点 — 多策略自动整理节点位置"""
-        from . import hou_core
-
+    def _layout_targets(self, args):
         parent_path = args.get("network_path", "") or args.get("parent_path", "")
         if not parent_path:
             net = self._current_network()
             if net is not None:
                 parent_path = net.path()
 
-        node_paths = args.get("node_paths", None)
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
-        if node_paths is not None and len(node_paths) == 0:
-            node_paths = None
+        return parent_path, _parse_paths(args.get("node_paths")) or None
 
+    def _tool_layout_nodes(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """布局节点 — 多策略自动整理节点位置"""
+        from . import hou_core
+
+        parent_path, node_paths = self._layout_targets(args)
         method = args.get("method", "auto")
         spacing = float(args.get("spacing", 1.0))
 
@@ -7180,18 +7073,7 @@ class HoudiniMCP:
         """获取节点位置信息"""
         from . import hou_core
 
-        parent_path = args.get("network_path", "") or args.get("parent_path", "")
-        if not parent_path:
-            net = self._current_network()
-            if net is not None:
-                parent_path = net.path()
-
-        node_paths = args.get("node_paths", None)
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
-        if node_paths is not None and len(node_paths) == 0:
-            node_paths = None
-
+        parent_path, node_paths = self._layout_targets(args)
         ok, msg, positions = hou_core.get_node_positions(
             parent_path=parent_path,
             node_paths=node_paths,
@@ -7207,24 +7089,25 @@ class HoudiniMCP:
     # NetworkBox 操作
     # ========================================
 
+    def _box_parent(self, args):
+        if args.get("parent_path"):
+            return args["parent_path"]
+        network = self._current_network()
+        return network.path() if network is not None else None
+
     def _tool_create_network_box(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """创建 NetworkBox 并可选地将节点加入其中"""
         from . import hou_core
 
-        parent_path = args.get("parent_path", "")
-        if not parent_path:
-            # 默认使用当前网络
-            net = self._current_network()
-            if net is None:
-                return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
-            parent_path = net.path()
+        parent_path = self._box_parent(args)
+        if parent_path is None:
+            return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
 
         name = args.get("name", "")
         comment = args.get("comment", "")
         color_preset = args.get("color_preset", "")
         node_paths = args.get("node_paths", [])
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
+        node_paths = _parse_paths(node_paths)
 
         with _SuspendHoudiniUIRedraw():
             ok, msg, box = hou_core.create_network_box(
@@ -7238,38 +7121,31 @@ class HoudiniMCP:
         """将节点添加到已有的 NetworkBox"""
         from . import hou_core
 
-        parent_path = args.get("parent_path", "")
-        if not parent_path:
-            net = self._current_network()
-            if net is None:
-                return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
-            parent_path = net.path()
+        parent_path = self._box_parent(args)
+        if parent_path is None:
+            return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
 
         box_name = args.get("box_name", "")
         if not box_name:
             return {"success": False, "error": "缺少 box_name 参数"}
 
         node_paths = args.get("node_paths", [])
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
+        node_paths = _parse_paths(node_paths)
         if not node_paths:
             return {"success": False, "error": "缺少 node_paths 参数"}
 
         auto_fit = args.get("auto_fit", True)
         with _SuspendHoudiniUIRedraw():
             ok, msg = hou_core.add_nodes_to_box(parent_path, box_name, node_paths, auto_fit)
-        return {"success": ok, "result": msg if ok else "", "error": "" if ok else msg}
+        return _message_result(ok, msg)
 
     def _tool_set_network_box_comment(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """原地修改已有 NetworkBox 的注释。"""
         from . import hou_core
 
-        parent_path = args.get("parent_path", "")
-        if not parent_path:
-            net = self._current_network()
-            if net is None:
-                return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
-            parent_path = net.path()
+        parent_path = self._box_parent(args)
+        if parent_path is None:
+            return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
         box_name = args.get("box_name", "")
         if not box_name:
             return {"success": False, "error": "缺少 box_name 参数"}
@@ -7299,12 +7175,9 @@ class HoudiniMCP:
         """列出网络中所有 NetworkBox 及其内容"""
         from . import hou_core
 
-        parent_path = args.get("parent_path", "")
-        if not parent_path:
-            net = self._current_network()
-            if net is None:
-                return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
-            parent_path = net.path()
+        parent_path = self._box_parent(args)
+        if parent_path is None:
+            return {"success": False, "error": "未找到当前网络，请指定 parent_path"}
 
         ok, msg, boxes_info = hou_core.list_network_boxes(parent_path)
         if ok:
@@ -8530,8 +8403,7 @@ class HoudiniMCP:
             return self._grab_framed_network()
 
         node_paths = args.get("node_paths")
-        if isinstance(node_paths, str):
-            node_paths = [p.strip() for p in node_paths.split(",") if p.strip()]
+        node_paths = _parse_paths(node_paths)
         network_path = str(args.get("network_path") or "").strip()
         output_path = str(args.get("output_path") or "").strip()
 
