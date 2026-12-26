@@ -267,44 +267,23 @@ class MemoryMixin:
 
             candidates = []
 
-            # ── L1: 核心偏好 (top_k=3, threshold=0.15) ──
-            l1_results = store.search_by_level(query, level=1, top_k=3, threshold=0.15)
-            for rec, score in l1_results:
-                candidates.append(MemoryActivationCandidate(
-                    kind="semantic",
-                    text=f"[L1 Preference] (conf={rec.confidence:.2f}) {rec.rule[:120]}",
-                    score=score,
-                    priority=1.20,
-                    confidence=rec.confidence,
-                    record_id=rec.id,
-                    source=rec,
-                ))
-
-            # ── L2: 经验规则 (top_k=3, threshold=0.25) ──
-            l2_results = store.search_by_level(query, level=2, top_k=3, threshold=0.25)
-            for rec, score in l2_results:
-                candidates.append(MemoryActivationCandidate(
-                    kind="semantic",
-                    text=f"[L2 Rule] (conf={rec.confidence:.2f}) {rec.rule[:120]}",
-                    score=score,
-                    priority=1.00,
-                    confidence=rec.confidence,
-                    record_id=rec.id,
-                    source=rec,
-                ))
-
-            # ── L3: 工作流模式 (top_k=2, threshold=0.35) ──
-            l3_results = store.search_by_level(query, level=3, top_k=2, threshold=0.35)
-            for rec, score in l3_results:
-                candidates.append(MemoryActivationCandidate(
-                    kind="semantic",
-                    text=f"[L3 Workflow] (conf={rec.confidence:.2f}) {rec.rule[:120]}",
-                    score=score,
-                    priority=0.92,
-                    confidence=rec.confidence,
-                    record_id=rec.id,
-                    source=rec,
-                ))
+            # Retrieve each semantic level independently before cross-layer ranking.
+            for level, label, top_k, threshold, priority in (
+                (1, "Preference", 3, 0.15, 1.20),
+                (2, "Rule", 3, 0.25, 1.00),
+                (3, "Workflow", 2, 0.35, 0.92),
+            ):
+                matches = store.search_by_level(query, level=level, top_k=top_k, threshold=threshold)
+                for rec, score in matches:
+                    candidates.append(MemoryActivationCandidate(
+                        kind="semantic",
+                        text=f"[L{level} {label}] (conf={rec.confidence:.2f}) {rec.rule[:120]}",
+                        score=score,
+                        priority=priority,
+                        confidence=rec.confidence,
+                        record_id=rec.id,
+                        source=rec,
+                    ))
 
             # ── Episodic: 相关经历 (top_k=2) ──
             episodes = store.search_episodic(query, top_k=2, min_importance=0.3)

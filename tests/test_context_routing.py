@@ -214,7 +214,7 @@ def test_offline_estimate_keeps_cjk_and_ascii_weights(monkeypatch):
         assert estimate(text) == int(len(cjk) / 1.5 + len(symbols) + len(other) / 3.8)
 
 
-def long_request():
+def long_request(*, complete=False):
     history = []
     for i in range(384):
         history.extend([
@@ -224,8 +224,9 @@ def long_request():
     context = build_context([], history, [
         DynamicContextSection("memory", [dict(role="system", content="保留原始缓存")]),
     ])
-    return finalize_context_request(context, selection([], "你好"), [], True, False, 12000,
-                                    TokenOptimizer().calculate_message_tokens, None).budget_result
+    request = finalize_context_request(context, selection([], "你好"), [], True, False, 12000,
+                                       TokenOptimizer().calculate_message_tokens, None)
+    return request if complete else request.budget_result
 
 
 if __name__ == "__main__":
