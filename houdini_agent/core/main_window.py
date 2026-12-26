@@ -336,6 +336,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             if event_type in (hou.hipFileEventType.BeforeClear,
                               hou.hipFileEventType.BeforeLoad):
+                if getattr(self, 'ai_tab', None) is not None:
+                    self.ai_tab._routing_anchor = None  # Even reloading the same path invalidates references.
                 if not self._already_saved:
                     self._save_workspace()
         except Exception:

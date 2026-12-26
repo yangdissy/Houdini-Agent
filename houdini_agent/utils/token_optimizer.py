@@ -454,7 +454,7 @@ def prune_context_assembly_to_token_target(
     render_messages: Optional[Callable[[ContextAssembly], List[Dict[str, Any]]]] = None,
     count_round_tokens: Optional[Callable[[List[Dict[str, Any]]], int]] = None,
 ) -> ContextPruneResult:
-    """统一退化：旧图片→旧 tool 结果→旧 rounds→按优先级删除 dynamic sections。"""
+    """压缩旧图片与工具结果，裁剪整轮历史，按优先级降级动态上下文。"""
     tools = tools or []
 
     def count(current=assembly) -> int:
@@ -486,6 +486,16 @@ def prune_context_assembly_to_token_target(
         summarize_fn=summarize_fn,
     )
     rounds = assembly.history_rounds
+    # Once we must drop a round the notice replaces the prior summary.
+    # Planning against a long obsolete summary would discard extra turns.
+    replaced_summary = 0
+    if assembly.summary_message and len(rounds) > min_rounds:
+        total = count()
+        if total <= target_tokens:
+            return ContextPruneResult(0, total, target_tokens)
+        assembly.summary_message = None
+        del rounds[0]
+        replaced_summary = 1
     if count_round_tokens is not None and 0 < min_rounds < len(rounds):
         # Only for additive counters. The mandatory suffix owns the last user
         # message (including attached context), prefix and schema overhead.
@@ -501,22 +511,42 @@ def prune_context_assembly_to_token_target(
         removed = prune_context_rounds_to_token_target(
             rounds, target_tokens, lambda _: count(), min_rounds=min_rounds,
         )
-    # The notice can push an otherwise fitting suffix back over budget.
-    # Account for it before giving up retrievals or rejecting the request.
+    removed += replaced_summary
+    sections = sorted(assembly.dynamic_sections, key=lambda item: item.degrade_priority)
     while True:
-        if removed:
-            assembly.summary_message = {
-                'role': 'system',
-                'content': f'[Context] 已自动压缩 {removed} 个早期对话轮次。',
-            }
+        if not removed:
+            total = count()
+            break
+        assembly.summary_message = {
+            'role': 'system',
+            'content': f'[Context] 已自动压缩 {removed} 个早期对话轮次。',
+        }
         total = count()
-        if not removed or total <= target_tokens or len(rounds) <= min_rounds:
+        if total <= target_tokens:
+            break
+        # A notice alone should not displace a whole turn if a shorter notice
+        # and dropping optional retrievals suffice. Keep plan and FX guidance.
+        assembly.summary_message = {'role': 'system', 'content': f'已省略{removed}轮'}
+        total = count()
+        trial = replace(assembly, dynamic_sections=list(assembly.dynamic_sections))
+        omitted = []
+        for section in sections:
+            if total <= target_tokens or section.degrade_priority >= 2:
+                break
+            trial.dynamic_sections.remove(section)
+            omitted.append(section)
+            total = count(trial)
+        if total <= target_tokens or len(rounds) <= min_rounds:
+            for section in omitted:
+                section.messages.clear()
             break
         del rounds[0]
         removed += 1
-    for section in sorted(assembly.dynamic_sections, key=lambda item: item.degrade_priority):
+    for section in sections:
         if total <= target_tokens:
             break
+        if not section.messages:
+            continue
         section.messages.clear()
         total = count()
     return ContextPruneResult(removed, total, target_tokens)

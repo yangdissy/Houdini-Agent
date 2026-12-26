@@ -92,6 +92,13 @@ def test_actual_messages_roles_and_pairs():
         messages = request.messages
         users = [m for m in messages if m["role"] == "user"]
         assert len(users) >= 2 and request.tools[0]["function"]["name"] == "inspect_node"
+        if case.endswith(("-3-0", "-3-1", "-2--1", "-2-0", "-2-1")):
+            assert request.budget_result.within_budget
+            retained = int(case.split("-")[2])
+            assert len(users) == retained and request.budget_result.removed_rounds == 6 - retained
+            assert messages[2] == dict(role="system", content=f"已省略{6 - retained}轮")
+            assert [message["tool_call_id"] for message in messages if message["role"] == "tool"] == [
+                f"{i}-{j}" for i in range(6 - retained, 6) for j in (1, 0)]
         if not request.budget_result.within_budget:
             assert len(users) == 2 and not request.retained_dynamic_sections
         assert messages[0] == dict(role="system", content="required")
@@ -194,6 +201,147 @@ def test_nonstream_retry_preserves_request_controls():
     assert request["json"]["response_format"] == {"type": "json_object"}
     assert "stream_options" not in request["json"]
     assert request["headers"]["X-OpenRouter-Title"] == "Houdini Agent"
+
+
+# Independent follow-ups and negative controls, all history is synthetic.
+FOLLOW_UPS = [
+    "行，那就照刚才的方案往下做吧",
+    "那麻烦你接着上次的计划继续做",
+    "请继续完成刚才的步骤",
+    "就按前面说的来吧",
+    "好的，请接着往下做一下。",
+    "按你刚才说的继续执行",
+]
+WIRING = ["给这俩节点拉一条线", "在两个 SOP 之间牵根线", "节点之间接一根线"]
+BLOCKED = [
+    (["创建参数界面", "可以"], "别照刚才的办了"),
+    (["创建参数界面", "可以"], "继续查看 USD 图层"),
+    (["创建参数界面", "可以"], "就按刚才说的来，不过改成查文档"),
+    (["创建参数界面", "可以"], "继续吗？"),
+    (["创建参数界面", "可以"], "先不要继续"),
+    (["创建参数界面", "可以"], "换个场景继续"),
+    (["不要创建参数界面", "好"], "继续"),
+    (["创建参数界面还是整理布局", "选哪个？"], "继续"),
+    (["创建参数界面", "已完成"], "继续"),
+    (["创建参数界面", "取消了"], "继续"),
+    (["创建参数界面", ""], "继续"),
+    ([], "照刚才说的做"),
+    ([], "别给这两个节点拉一根线"),
+    ([], "画一条曲线"),
+    ([], "连根线"),
+    (["删除节点", "好"], "继续"),
+    (["保存工程", "可以"], "继续"),
+    (["检查节点", "我会调用 delete_node"], "继续"),
+]
+
+
+def test_modified_continuations_and_negative_controls():
+    assert not variants()
+    for message in FOLLOW_UPS:
+        assert "upsert_spare_parameter" in _tool_names(selection(["创建参数界面", "可以"], message))
+    for history, message in BLOCKED:
+        names = _tool_names(selection(history, message))
+        # A new topic may trigger its own tools. It must not inherit earlier ones.
+        assert names == _tool_names(selection([], message)), (history, message)
+        assert not names.intersection({"connect_nodes", "delete_node", "save_hip"})
+
+
+def test_scene_bound_reference_expires_on_reload_session_or_history_change():
+    from houdini_agent.core.main_window import MainWindow
+    from houdini_agent.core.send_orchestrator_mixin import _previous_task, _routing_anchor
+    tab = Mock(_agent_session_id="A", _routing_anchor=None)
+    tab._operation_identity.return_value = dict(scene_id="a", hip_path="synthetic")
+    history = [dict(role="user", content="整理布局"), dict(role="assistant", content="可以"),
+               dict(role="user", content="继续")]
+    for change in ("reload", "clear", "session", "scene", "unknown", "history"):
+        tab._agent_session_id = "A"
+        tab._operation_identity.return_value["scene_id"] = "a"
+        _routing_anchor(tab, "整理布局")
+        anchor = _routing_anchor(tab, "继续")
+        assert anchor is not None and "整理布局" in _previous_task(history, anchor)
+        if change in ("reload", "clear"):
+            with patch("houdini_agent.core.main_window.hou") as hou:
+                events = hou.hipFileEventType
+                MainWindow._on_hip_event(Mock(ai_tab=tab), events.BeforeLoad if change == "reload" else events.BeforeClear)
+        elif change == "session":
+            tab._agent_session_id = "B"
+        elif change == "history":
+            assert not _previous_task([dict(role="user", content="调整镜头")] + history[1:], anchor)
+            continue
+        else:
+            tab._operation_identity.return_value["scene_id"] = change
+        assert _routing_anchor(tab, "照刚才说的做") is None
+        assert _routing_anchor(tab, "继续") is None
+
+
+def test_worker_routes_without_guessing_endpoints_or_authorizing_writes():
+    from queue import Queue
+    from types import SimpleNamespace
+    from tests.test_context_routing import AITab
+    from houdini_agent.core.send_orchestrator_mixin import SendOrchestratorMixin
+
+    run = Mock(_agent_session_id="A", _pending_terminal_events=Queue(), _cached_prompt_core_no_think="base",
+               _memory_initialized=False, _auto_optimize=False, _SILENT_TOOLS=set(), _PLAN_SILENT_TOOLS=set())
+    run._harness_state = SimpleNamespace(run_id="test", session_id="A", audit_state={})
+    run._get_personality_injection.return_value = run._get_user_rules_injection.return_value = ""
+    run._build_manual_mode_directive.return_value = run._get_context_reminder.return_value = ""
+    run._auto_rag_retrieve.return_value = run._activate_long_term_memory.return_value = ""
+    run._fix_message_alternation.side_effect = lambda messages: messages
+    run._select_agent_tools_for_message.side_effect = lambda *a, **kw: AITab._select_agent_tools_for_message(run, *a, **kw)
+    run.client.is_stop_requested.return_value = False
+    run.token_optimizer = TokenOptimizer()
+
+    def request(text, anchor=None, previous="创建参数界面"):
+        run._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="可以"),
+                              dict(role="user", content=text)]
+        run._run_session = SimpleNamespace(session_id="A", context_anchor={}, context_summary="",
+                                           conversation_history=run._agent_history)
+        with patch("houdini_agent.core.send_orchestrator_mixin.execute_agent_request", return_value={}) as send:
+            SendOrchestratorMixin._run_agent(run, dict(provider="offline", model="offline", use_agent=True,
+                use_web=False, use_think=False, context_limit=64000, user_message=text, routing_anchor=anchor))
+        result = send.call_args.args[1]
+        assert result.messages[-1]["content"] == text
+        assert not any("tool_calls" in m for m in result.messages)
+        return result
+
+    for message in WIRING:
+        result = request(message)
+        schema = next(t["function"] for t in result.tools if t["function"]["name"] == "connect_nodes")
+        assert set(schema["parameters"]["required"]) >= {"from_path", "to_path"}
+        assert "禁止猜测" in result.messages[0]["content"]
+    assert "connect_nodes" not in _tool_names(request("不要给两个节点连根线").tools)
+    current = "照刚才说的办"
+    valid = request(current, hash("创建参数界面"))
+    assert "upsert_spare_parameter" in _tool_names(valid.tools)
+    assert "重新明确确认" in valid.messages[0]["content"]
+    modified = request("接着，按照之前那套方案执行", hash("创建参数界面"))
+    assert "upsert_spare_parameter" in _tool_names(modified.tools)
+    for anchor, previous in ((None, "创建参数界面"), (hash("删除节点"), "删除节点")):
+        refused = request(current, anchor, previous)
+        assert "澄清" in refused.messages[0]["content"]
+        assert run._tool_exposure.mode == "ask"
+        run._tool_exposure.load("delete_node")
+        assert not run._tool_exposure.exposed_names().intersection({"delete_node", "upsert_spare_parameter"})
+    run._operation_identity.assert_not_called()
+    run._execute_tool_with_policy.assert_not_called()
+
+
+def test_notice_replaces_old_summary_without_charging_for_discarded_text():
+    count = TokenOptimizer().calculate_message_tokens
+    history = [dict(role="user", content=str(i) + "新任务" * 50) for i in range(6)]
+
+    def assemble(summary, limit, counter=count):
+        context = build_context([], copy.deepcopy(history), [])
+        context.summary_message = dict(role="system", content=summary)
+        return finalize_context_request(context, [], [], False, False, limit, counter, None)
+
+    limit = assemble("old", 99999).budget_result.final_tokens - 1
+    expected = assemble("old", limit)
+    assert expected.messages[-5:] == history[-5:]
+    assert expected.budget_result.removed_rounds == 1
+    assert expected.budget_result.within_budget
+    for counter in (count, lambda m, t: count(m, t)):
+        assert assemble("old " * 5000, limit, counter) == expected
 
 
 if __name__ == "__main__":

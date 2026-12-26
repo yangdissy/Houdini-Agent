@@ -57,3 +57,30 @@ python -m pytest -q -m "not houdini_integration"
 新增变体独立于首轮 12 题，未用来调整规则。第二轮 16 条排除项都通过，仍漏选“照刚才说的办”和“给两个节点连根线”的预期工具。首轮六文件为 agent_request_assembly、prompt_manager、send_orchestrator_mixin、ai_client、provider_adapters、token_optimizer。为保持兼容，保留 OF3D 独立计量、分协议结束条件、原有摘要接口、模板缺失时的提示与工具契约。未达到源码减半。
 
 第二轮全套离线回归 1944 项通过，排除 20 项宿主集成。另在启用真实分词器后运行两份上下文测试文件，15 项通过。在工作树复跑差分命令得到 13.936 / 80.952 ms，输出与隔离副本相同。未调用模型或加载生产场景。
+
+## 第三轮续接与预算边界
+
+以 `4838356` 为对照。使用同一份第三轮测试语料，在两个隔离源码目录中运行上面的差分命令。第三轮新增的回归断言只在新版本执行。以下均为本地工具预选和权限过滤结果，未查看独立评测保留题。
+
+| 合成检查 | 4838356 | 第三轮 |
+| --- | ---: | ---: |
+| 原始多轮 / 恢复 | 12/12、14/14 | 12/12、14/14 |
+| 原始 12 题工具定义回退估算 Token | 65468 | 65468 |
+| 第二轮变体 | 14/16 | 16/16 |
+| 带修饰的续接 | 1/6 | 6/6 |
+| 口语连线 | 0/3 | 3/3 |
+| 否定、切题、无有效前文及风险拒识 | 10/18 | 18/18 |
+
+用 `test_context_parity` 的 `FOLLOW_UPS`、`WIRING`、`BLOCKED` 复现。续接要求出现参数界面工具，连线要求出现 `connect_nodes`。拒识要求与空历史相比候选集不变，且不出现连线、删除和保存。当前句本身触发的其他工具仍可能出现。运行时只在主线程为续接记录会话、场景标识和进程内文本散列，同路径重载或清空也会失效。缺失有效指代时，Agent 的预选与发现限制为 Ask 范围。口语连线只补足初始意图分类，通用契约检索未改动。模拟请求检查了连线必填路径与先核实端口的提示，未产生调用。规则可能保守拒识，模型能否正确追问仍需独立验证。
+
+两种计量分别比较 48 个边界请求，各 28 个完全相同。其余各 20 个使用短系统通知，必要时按检索、记忆顺序降级，各 8 个保住了第三轮，另各 12 个仍保留两轮。回退超限保持 0，真实分词从 12 降至 0。检查了完整角色、逆序工具结果、计量与通用重算路径。旧摘要被压缩通知替换时也不再按旧摘要长度多删历史。若必需内容仍超预算，继续拒发。384 轮请求两种模式的完整快照都与第二轮相同，最终三次中位数为 10.428 / 80.162 ms。
+
+复测 cl100k_base 时按首轮、二轮、本轮循环轮换起始版本，每轮每版用独立进程预热后计 9 次。最终扩展修饰语之前，三批中位数依次为 76.851 / 89.225 / 166.452 ms、114.648 / 78.569 / 83.548 ms、81.920 / 82.017 / 112.168 ms。各版有明显波动，未据此重写分词器。
+
+```powershell
+$env:HOUDINI_AGENT_USE_TIKTOKEN='1'
+python -c "from tests.test_context_routing import long_request; from houdini_agent.utils.token_optimizer import _get_encoding; import statistics,timeit; assert _get_encoding('').name=='cl100k_base'; f=lambda:long_request(complete=True); f(); print(1000*statistics.median(timeit.repeat(f,number=1,repeat=9)))"
+python -m pytest -q tests/test_context_parity.py tests/test_context_routing.py tests/test_agent_tool_selection.py tests/test_agent_request_assembly.py tests/test_harness_execution_boundary.py tests/test_session_manifest.py tests/test_runtime_session_ownership.py
+```
+
+回退全套 1948 项通过，排除 20 项宿主集成。启用真实分词的上述 122 项通过。未启动 Houdini、模型或生产镜头。

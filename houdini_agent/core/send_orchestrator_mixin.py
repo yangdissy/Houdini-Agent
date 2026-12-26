@@ -38,36 +38,69 @@ from houdini_agent.utils.plan_manager import (
 
 _HOST_CONTEXT = ('[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ')
 _ACK = r'(?:好的?|可以|行|没问题|确认|ok|yes)'
+_REFERENCE = (
+    r'(?:(?:你|我们)?(?:刚才|之前|上面|上次|前面|这个|原来|刚刚)(?:你)?(?:说|提|讲|定)?的?'
+    r'(?:(?:那[个套]|这[个套])?(?:方案|计划|步骤|思路|任务|操作|建议|方法|办法))?|你说的?(?:方案|建议)?|方案|计划|步骤)'
+)
 _CONTINUE = re.compile(
-    rf'(?:{_ACK}|(?:{_ACK}[，, ]*)?(?:请|那就|就|还是)?'
-    r'(?:继续|接着(?:上次)?|开始|执行|下一步|就这样|照做|go ahead|continue|proceed|'
-    r'按(?:(?:刚才|之前|上面|上次|这个|原来|你说)(?:说的|的)?(?:方案|计划|步骤)?|方案|计划|步骤))'
-    r'(?:做|来|执行|操作|下一步|完成|往下做)?)(?:吧|一下)?[。.!！ ]*', re.I)
+    rf'(?:{_ACK}|(?:{_ACK}[，, ]*)?(?:那就?|就|还是)?(?:请你?|麻烦你?)?(?:现在|直接|先)?'
+    rf'(?:(?:继续|接着)(?:(?:把|完成|做完)?{_REFERENCE})?|'
+    rf'(?:(?:继续|接着)[，, ]*)?(?:按|按照|照|依照){_REFERENCE}|'
+    r'开始|执行|下一步|就这样|照做|go ahead|continue|proceed)'
+    r'(?:继续|接着|往下)?(?:做完|做|办|来|执行|操作|下一步|完成|推进)?)(?:一下)?(?:吧|啊)?[。.!！ ]*', re.I)
+_NEGATIVE = re.compile(r'(?<![分特识区])别|不要|不用|不想|不许|禁止|取消|停止|暂停|先不|暂不|无需|不能|勿')
+_UNRESOLVED = re.compile(
+    r'[?？]|还是|或|二选一|哪个|哪种|请确认|已(?:经)?(?:完成|执行)|取消|失败|超时|报错|无法|你确定|'
+    r'\[(?:error|stopped)\]|\b(?:failed|cancelled|completed)\b', re.I)
+_RISK = re.compile(
+    r'删|移除|清空|覆盖|保存|另存|脚本|执行代码|命令行|上传|发布|记住|delete|remove_|save_|shell|overwrite', re.I)
+_WIRE = re.compile(r'接起来|连起来|接到|连到|接上(?!次)|(?:节点|\bsop\b|/obj/).{0,36}?(?:连|接|拉|牵)一?[条根]线', re.I)
 _PROPOSAL = re.compile(
     r"(?:我(?:会|将|准备|打算)?(?:使用|调用|用)|I(?: will|[’']ll) use)\s*`?([a-z]+_[a-z_]+)", re.I)
 
 
-def _selection_context(text, history):
+def _routing_anchor(tab, current):
+    """GUI thread only. Bind the last explicit turn to this live session and HIP."""
+    identity = getattr(tab, '_operation_identity', lambda: {})()
+    scene = identity.get('scene_id')
+    session = getattr(tab, '_agent_session_id', None)
+    previous = getattr(tab, '_routing_anchor', None)
+    if not session or not scene or scene == 'unknown' or not identity.get('hip_path'):
+        tab._routing_anchor = None
+    elif not _CONTINUE.fullmatch(current):
+        tab._routing_anchor = (session, scene, hash(current))
+    elif previous and previous[:2] == (session, scene):
+        return previous[2]
+    else:
+        tab._routing_anchor = None
+    return None
+
+
+def _selection_context(text, history, prior_task=None):
     """Build routing hints only. Never use historical text as permission."""
     current = text.split('\nFX context ', 1)[0].strip()
     if _CONTINUE.fullmatch(current):
-        text += _previous_task(history)
+        text += _previous_task(history) if prior_task is None else prior_task
     if re.search(r'报错|出错|排查|没(?:有)?生效|不生效|没反应|失败了', text):
         text += '\n诊断'
-    if re.search(r'接起来|连起来|接到|连到|接上(?!次)', text):
+    if _WIRE.search(text) and not _NEGATIVE.search(text):
         text += '\n连接'
     return text
 
 
-def _previous_task(history):
-    # The current user turn has already been appended. Skip host turns and
-    # tool output. Only explicit proposed tool names carry over from replies.
+def _previous_task(history, anchor=None):
+    # Only user text and explicit assistant proposals are routing hints.
     seen = 0
     proposed = []
+    replied = False
     for message in reversed(history):
         content = message.get('content')
         if message.get('role') == 'assistant' and seen and isinstance(content, str):
-            proposed.extend(_PROPOSAL.findall(strip_ephemeral_context(content)[:2000]))
+            reply = strip_ephemeral_context(content).strip()
+            if _UNRESOLVED.search(reply):
+                return ''
+            replied = replied or bool(reply)
+            proposed.extend(_PROPOSAL.findall(reply[:2000]))
         if message.get('role') != 'user':
             continue
         previous = strip_ephemeral_context(message_content_text(content)).strip()
@@ -76,8 +109,19 @@ def _previous_task(history):
         seen += 1
         if seen > 5:
             break
-        if seen == 1 or _CONTINUE.fullmatch(previous):
+        if seen == 1:
             continue
+        if not replied:
+            break
+        if _CONTINUE.fullmatch(previous):
+            replied = False
+            continue
+        if (not previous or (anchor is not None and hash(previous) != anchor)
+                or _NEGATIVE.search(previous) or _UNRESOLVED.search(previous)
+                or _RISK.search(previous) or 'python' in previous.lower()):
+            break
+        if any(_RISK.search(name) for name in proposed):
+            break
         return '\n' + '\n'.join([previous[:2000]] + proposed[:3])
     return ''
 
@@ -162,6 +206,8 @@ class SendOrchestratorMixin:
         agent_params['user_message'] = current_user_message
         from ..utils.fx_direction import production_brief
         session_data = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {})
+        current = (current_user_message or '').strip()
+        agent_params['routing_anchor'] = _routing_anchor(self, current)
         brief, fx_message = production_brief(session_data.get('fx_brief'), current_user_message)
         session_data['fx_brief'] = brief
         agent_params.update(fx_message=fx_message, fx_brief=brief)
@@ -294,7 +340,8 @@ class SendOrchestratorMixin:
             self._start_agent_run(user_message=user_message)
 
     def _select_agent_tools_for_message(
-        self, user_message: str, use_web: bool = True, remember: bool = False, mode: str = 'agent'
+        self, user_message: str, use_web: bool = True, remember: bool = False, mode: str = 'agent',
+        prior_task: str = None,
     ) -> List[dict]:
         """Prewarm relevant tools; discovery supplies missing capabilities per run."""
         try:
@@ -302,7 +349,8 @@ class SendOrchestratorMixin:
             reg = get_tool_registry()
             history = (self._agent_history if getattr(self, '_agent_session_id', None)
                        else getattr(self, '_conversation_history', []))
-            selected = reg.select_tools_for_request(_selection_context(user_message or "", history), mode=mode)
+            context = _selection_context(user_message or "", history, prior_task)
+            selected = reg.select_tools_for_request(context, mode=mode)
             if any(t['function']['name'] == 'remember_memory' for t in selected):
                 from ..utils.explicit_memory import ExplicitMemoryService
                 if not ExplicitMemoryService.has_explicit_save_intent(user_message):
@@ -484,6 +532,18 @@ class SendOrchestratorMixin:
             gate = 'on' if capture_permission.auto_gate else 'off'
             sys_prompt += (f'\n\n[Run settings] Mode: {execution_mode}. Personal automatic visual review setting: {setting}. '
                            f'Automatic visual review this turn: {gate}. {capture_rule}')
+            prior_task = ''
+            continuation = not confirmed_plan_execution and _CONTINUE.fullmatch(user_last_msg.strip())
+            if continuation:
+                anchor = agent_params.get('routing_anchor')
+                if anchor is not None:
+                    prior_task = _previous_task(history, anchor)
+                if not prior_task:
+                    sys_prompt += '\n指代缺少本场景的明确任务。先向用户澄清，本轮禁止执行操作。'
+                else:
+                    sys_prompt += '\n续接意图不代表授权。涉及高风险操作必须重新明确确认。'
+            if _WIRE.search(user_last_msg + prior_task):
+                sys_prompt += '\n连线前必须核实上下游节点、方向和端口，信息不足或涉及覆盖先询问，禁止猜测或直接写入。'
             prefix_messages = [{'role': 'system', 'content': sys_prompt}]
             
             # ================================================================
@@ -513,6 +573,9 @@ class SendOrchestratorMixin:
             from ..utils.fx_direction import guidance
             fx_message = agent_params.get("fx_message") or user_last_msg
             brief = agent_params.get("fx_brief") or {}
+            unresolved = continuation and not prior_task
+            if unresolved:
+                fx_message, brief = user_last_msg, {}
             fx_guide = guidance(fx_message)
             if fx_guide and brief:
                 if supports_vision:
@@ -592,7 +655,10 @@ class SendOrchestratorMixin:
             
             # 工具必须先选定，messages 与实际 tools 才能共同参与预算。
             from ..utils.tool_registry import get_tool_registry
-            tools = self._select_agent_tools_for_message(fx_message, use_web=use_web, mode=execution_mode)
+            exposure_mode = 'ask' if unresolved and execution_mode == 'agent' else execution_mode
+            tools = self._select_agent_tools_for_message(
+                fx_message, use_web=use_web, mode=exposure_mode, prior_task=prior_task,
+            )
 
             def record_exposure(record):
                 payload = dict(record, run_id=self._harness_state.run_id)
@@ -600,7 +666,7 @@ class SendOrchestratorMixin:
                     self._harness_state.audit_state['degraded'] = True
 
             self._tool_exposure = ToolExposureState(
-                get_tool_registry(), tools, mode=execution_mode, use_web=use_web, yolo_mode=yolo,
+                get_tool_registry(), tools, mode=exposure_mode, use_web=use_web, yolo_mode=yolo,
                 supports_vision=supports_vision, max_schema_tokens=max(1, min(16000, context_limit // 3)),
                 record_event=record_exposure, capture_permission=capture_permission,
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
