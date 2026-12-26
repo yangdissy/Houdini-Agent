@@ -531,6 +531,11 @@ class ExecutePythonResultTest(unittest.TestCase):
         self.assertEqual(first_page["data"], {"frame": 42})
         self.assertNotIn("data", second_page)
         self.assertIn("line-74", second_page["result"])
+        self.assertEqual((second_page["page"], second_page["total_pages"]), (2, 2))
+        invalid = self.client._tool_execute_python(dict(args, page=3))
+        self.assertFalse(invalid["success"])
+        self.assertEqual(invalid["error_code"], "page_out_of_range")
+        self.assertEqual(invalid["execution_stage"], "not_started")
         self.hou.frame.assert_called_once_with()
 
     def test_runtime_syntax_error_does_not_retry_expression(self):

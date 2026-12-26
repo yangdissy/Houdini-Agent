@@ -318,6 +318,15 @@ def _fresh_read(data, node_path):
     }
 
 
+def _page_error(page, total=None):
+    if type(page) is not int or page < 1:
+        return {"success": False, "error_code": "invalid_page", "error": "page 必须是正整数"}
+    if total is not None and page > total:
+        return {"success": False, "error_code": "page_out_of_range", "page": page,
+                "total_pages": total, "error": f"页码超出范围，共 {total} 页。"}
+    return None
+
+
 class _ToolPages:
     """Retain one string and only index page boundaries reached by readers."""
 
@@ -329,8 +338,14 @@ class _ToolPages:
         self._starts = [0]
         self._lock = threading.Lock()
 
+    def response(self, tool_hint, page):
+        error = _page_error(page, self.total_pages)
+        if error:
+            return error
+        return {"success": True, "result": self.render(tool_hint, page),
+                "page": page, "total_pages": self.total_pages}
+
     def render(self, tool_hint, page):
-        page = max(1, min(page, self.total_pages))
         if self.total_pages == 1:
             return self.text
         with self._lock:
@@ -343,7 +358,7 @@ class _ToolPages:
             end = self._starts[page] - 1 if page < self.total_pages else len(self.text)
         label = f"第 {page}/{self.total_pages} 页"
         if page < self.total_pages:
-            hint = tool_hint.replace(f"page={page}", f"page={page + 1}")
+            hint = re.sub(r"page=\d+(?=\)$)", f"page={page + 1}", tool_hint)
             footer = f"[{label}] 还有更多内容，调用 {hint} 查看下一页"
         else:
             footer = f"[{label} - 最后一页]"
@@ -405,23 +420,31 @@ class HoudiniMCP:
             page: 页码（从 1 开始）
             page_lines: 每页行数，0 表示使用默认值
         """
+        response = cls._paged_result(text, cache_key, tool_hint, page, page_lines)
+        if not response["success"]:
+            raise ValueError(response["error"])
+        return response["result"]
+
+    @classmethod
+    def _paged_result(cls, text, cache_key, hint, page, page_lines=0):
         pages = _ToolPages(text, page_lines or cls._TOOL_PAGE_LINES)
         with cls._tool_page_lock:
             cls._tool_page_cache[cache_key] = pages
             cls._tool_page_cache.move_to_end(cache_key)
             while len(cls._tool_page_cache) > cls._TOOL_PAGE_CACHE_MAX:
                 cls._tool_page_cache.popitem(last=False)
-        return pages.render(tool_hint, page)
+        return pages.response(hint, page)
 
     def _cached_page(self, key, hint, page):
-        if page <= 1:
-            return None
+        error = _page_error(page)
+        if error or page == 1:
+            return error
         with self._tool_page_lock:
             cached = self._tool_page_cache.get(key)
             if cached is None:
                 return None
             self._tool_page_cache.move_to_end(key)
-        return {"success": True, "result": cached.render(hint, page)}
+        return cached.response(hint, page)
 
     # ========================================
     # 网络结构读取（轻量级，只返回拓扑信息）
@@ -5326,7 +5349,7 @@ class HoudiniMCP:
     def _tool_get_network_structure(self, args: Dict[str, Any]) -> Dict[str, Any]:
         network_path = args.get("network_path")
         box_name = args.get("box_name")  # NetworkBox 钻入参数
-        page = int(args.get("page", 1))
+        page = args.get("page", 1)
 
         # 分页快速路径（box_name 也参与缓存键）
         cache_suffix = f":{box_name}" if box_name else ""
@@ -5341,7 +5364,7 @@ class HoudiniMCP:
         if not ok:
             return {"success": False, "error": data.get("error", "未知错误")}
         _, text = self._format_network_structure(data, box_name)
-        return {"success": True, "result": self._paginate_tool_result(text, cache_key, hint, page)}
+        return self._paged_result(text, cache_key, hint, page)
 
     def _tool_build_fx_study(self, args):
         from ..fx_design import build
@@ -5383,7 +5406,10 @@ class HoudiniMCP:
         node_path = args.get("node_path", "")
         if not node_path:
             return {"success": False, "error": "缺少 node_path 参数"}
-        page = int(args.get("page", 1))
+        page = args.get("page", 1)
+        error = _page_error(page)
+        if error:
+            return error
 
         if hou is None:
             return {"success": False, "error": "未检测到 Houdini API"}
@@ -5517,8 +5543,7 @@ class HoudiniMCP:
             full_text = "\n".join(lines)
 
             # 分页返回
-            return {"success": True, "result": self._paginate_tool_result(
-                full_text, cache_key, hint, page)}
+            return self._paged_result(full_text, cache_key, hint, page)
 
         except Exception as e:
             return {"success": False, "error": f"获取参数失败: {str(e)}"}
@@ -6272,22 +6297,22 @@ class HoudiniMCP:
     def _tool_list_children(self, args: Dict[str, Any]) -> Dict[str, Any]:
         network_path = args.get("network_path")
         recursive = args.get("recursive", False)
-        page = int(args.get("page", 1))
+        page = args.get("page", 1)
+        show_flags = args.get("show_flags", True)
 
         # 分页快速路径
-        cache_key = f"list_children:{network_path or '_current'}:r={recursive}"
+        cache_key = f"list_children:{network_path or '_current'}:r={recursive}:flags={show_flags}"
         np_arg = f'network_path="{network_path}", ' if network_path else ''
-        hint = f'list_children({np_arg}recursive={recursive}, page={page})'
+        hint = f'list_children({np_arg}recursive={recursive}, show_flags={show_flags}, page={page})'
         cached = self._cached_page(cache_key, hint, page)
         if cached:
             return cached
 
-        ok, msg = self.list_children(network_path, recursive, args.get("show_flags", True))
+        ok, msg = self.list_children(network_path, recursive, show_flags)
         if not ok:
             return {"success": False, "error": msg}
 
-        return {"success": True, "result": self._paginate_tool_result(
-            msg, cache_key, hint, page)}
+        return self._paged_result(msg, cache_key, hint, page)
 
     def _tool_find_nodes(self, args: Dict[str, Any]) -> Dict[str, Any]:
         ok, data = self.find_nodes(
@@ -6590,9 +6615,10 @@ class HoudiniMCP:
         cache_key = f"execute_python:{call_hash}"
         hint = f'execute_python(code="...同上...", inputs=原输入, timeout=原超时, page={page})'
         if page > 1:
-            return self._cached_page(cache_key, hint, page) or {
-                **rejected, "error": "分页结果不存在或已过期；未重新执行脚本。"
-            }
+            cached = self._cached_page(cache_key, hint, page)
+            if not cached:
+                return {**rejected, "error": "分页结果不存在或已过期；未重新执行脚本。"}
+            return dict(cached, execution_stage="not_started")
 
         # 安全检查：检测危险操作
         security_msg = self._check_code_security(code)
@@ -6625,8 +6651,8 @@ class HoudiniMCP:
             output_parts.append(f"执行时间: {result['execution_time']:.3f}s")
             full_text = "\n".join(output_parts)
 
-            payload = {"success": True, "execution_stage": execution_stage,
-                       "result": self._paginate_tool_result(full_text, cache_key, hint, page)}
+            payload = self._paged_result(full_text, cache_key, hint, page)
+            payload["execution_stage"] = execution_stage
             if "data" in result:
                 payload["data"] = result["data"]
             if verification:
@@ -7554,9 +7580,24 @@ class HoudiniMCP:
         node_type = args.get("node_type", "")
         if not node_type:
             return {"success": False, "error": "缺少 node_type 参数"}
-        page = int(args.get("page", 1))
-        ok, doc_text = self._get_houdini_local_doc(node_type, args.get("category", "sop"), page)
-        return {"success": ok, "result": doc_text if ok else "", "error": "" if ok else doc_text}
+        page = args.get("page", 1)
+        error = _page_error(page)
+        if error:
+            return error
+        category = args.get("category", "sop")
+        key = f"{category}/{node_type}".lower()
+        if page == 1 or key not in self._doc_page_cache:
+            ok, doc_text = self._get_houdini_local_doc(node_type, category, 1)
+            if not ok:
+                return _message_result(False, doc_text)
+        text = self._doc_page_cache.get(key, "")
+        total = max(1, (len(text) + self._DOC_PAGE_SIZE - 1) // self._DOC_PAGE_SIZE)
+        error = _page_error(page, total)
+        if error:
+            return error
+        if page > 1:
+            doc_text = self._paginate_doc(text, node_type, category, page)
+        return dict(_message_result(True, doc_text), page=page, total_pages=total)
 
     def _tool_get_node_inputs(self, args: Dict[str, Any]) -> Dict[str, Any]:
         node_type = args.get("node_type", "")
@@ -7588,6 +7629,7 @@ class HoudiniMCP:
         try:
             profile = hou.perfMon.startProfile(title)
             self._active_perf_profile = profile
+            self._perf_page_key = object()
         except Exception as e:
             return {"success": False, "error": f"启动 perfMon profile 失败: {e}"}
 
@@ -7610,6 +7652,14 @@ class HoudiniMCP:
 
     def _tool_perf_stop_and_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """停止 perfMon profile 并返回分析报告"""
+        page = args.get("page", 1)
+        cache_key = (self.__dict__.setdefault("_perf_page_key", object()), getattr(self, "_username", None))
+        hint = f'perf_stop_and_report(page={page})'
+        cached = self._cached_page(cache_key, hint, page)
+        if cached:
+            return cached
+        if page > 1:
+            return {"success": False, "error": "性能报告分页不存在或已失效。未停止分析或保存文件。"}
         if hou is None:
             return {"success": False, "error": "Houdini 环境不可用"}
 
@@ -7700,11 +7750,7 @@ class HoudiniMCP:
         full_report = "\n".join(report_parts)
 
         # 使用分页返回
-        page = int(args.get("page", 1))
-        cache_key = "perf_stop_and_report:latest"
-        hint = f'perf_stop_and_report(page={page})'
-        return {"success": True, "result": self._paginate_tool_result(
-            full_report, cache_key, hint, page)}
+        return self._paged_result(full_report, cache_key, hint, page)
 
     # ========================================
     # 工具分派表 & 用法提示 & 安全检查
@@ -9137,8 +9183,9 @@ class HoudiniMCP:
         page_size = self._DOC_PAGE_SIZE
         total_pages = max(1, (total_chars + page_size - 1) // page_size)
 
-        # 限制页码范围
-        page = max(1, min(page, total_pages))
+        error = _page_error(page, total_pages)
+        if error:
+            raise ValueError(error["error"])
 
         start = (page - 1) * page_size
         end = min(start + page_size, total_chars)

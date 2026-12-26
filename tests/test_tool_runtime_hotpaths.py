@@ -78,20 +78,24 @@ def test_cached_pages_match_split_including_blank_lines_and_concurrent_jumps():
         client._paginate_tool_result(text, "key", "", 1, 8)
 
         def check(page):
-            page_text = client._cached_page("key", f"read(page={page})", page)["result"]
-            n = min(page, 52)
-            content = "\n".join(lines[(n - 1) * 8:n * 8])
-            header = f"[第 {n}/52 页, 共 409 行]\n\n"
+            answer = client._cached_page("key", f"read(page={page})", page)
+            assert (answer["page"], answer["total_pages"]) == (page, 52)
+            if page > 52:
+                assert not answer["success"] and "result" not in answer
+                return
+            page_text = answer["result"]
+            content = "\n".join(lines[(page - 1) * 8:page * 8])
+            header = f"[第 {page}/52 页, 共 409 行]\n\n"
             assert page_text.startswith(header + content + "\n\n[")
-            if n == 52:
+            if page == 52:
                 assert page_text.endswith("[第 52/52 页 - 最后一页]")
             else:
-                assert f"read(page={n + 1})" in page_text
+                assert f"read(page={page + 1})" in page_text
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(check, [20, 5, 51, 55, *range(2, 53)]))
-        client._paginate_tool_result("updated", "key", "")
-        assert client._cached_page("key", "", 50)["result"] == "updated"
+        assert client._paginate_tool_result("updated", "key", "") == "updated"
+        assert client._cached_page("key", "", 50)["error_code"] == "page_out_of_range"
 
 
 def test_network_text_reads_once_and_keeps_box_order():
@@ -111,8 +115,48 @@ def test_network_text_reads_once_and_keeps_box_order():
         fetch.assert_called_once_with("/obj")
         assert "[box×1, null×1]" in result["result"]
         assert "[null×1]" in result["result"]
-        assert client._tool_get_network_structure({"network_path": "/obj", "page": 2}) == result
+        assert result["page"] == result["total_pages"] == 1
+        beyond = client._tool_get_network_structure({"network_path": "/obj", "page": 2})
+        assert beyond["error_code"] == "page_out_of_range"
         assert fetch.call_count == 1
+
+
+def test_invalid_page_is_rejected_before_any_work_and_cold_misses_do_not_clamp():
+    client = HoudiniMCP()
+    with patch.object(HoudiniMCP, "_tool_page_cache", OrderedDict()), \
+            patch.object(client, "list_children", return_value=(True, "line")) as read:
+        for page in (False, True, None, [], 0, -1, "2", 1.5):
+            for call in (client._tool_get_network_structure, client._tool_list_children,
+                         client._tool_perf_stop_and_report, client._tool_get_houdini_node_doc):
+                assert call({"page": page, "node_type": "box"})["error_code"] == "invalid_page"
+        read.assert_not_called()
+        assert client._tool_list_children({"page": 3})["error_code"] == "page_out_of_range"
+        assert read.call_count == 1
+        assert not client._tool_list_children({"page": 2, "show_flags": False})["success"]
+        assert read.call_count == 2
+
+
+def test_document_and_profile_continuations_report_exact_page_without_replay():
+    client = HoudiniMCP()
+    with patch("houdini_agent.utils.mcp.client.hou") as host, \
+            patch.object(client, "_doc_page_cache", {"sop/box": "x" * 2501}), \
+            patch.object(HoudiniMCP, "_tool_page_cache", OrderedDict()):
+        doc = client._tool_get_houdini_node_doc
+        assert doc(dict(node_type="box", page=2))["page"] == 2
+        assert doc(dict(node_type="box", page=3))["error_code"] == "page_out_of_range"
+        profile = client._active_perf_profile = Mock()
+        profile.stats.return_value = {"scriptStats": {"sample": "row\n" * 80}}
+        report = client._tool_perf_stop_and_report
+        assert not report({"page": 2})["success"]
+        profile.stop.assert_not_called()
+        assert report({})["total_pages"] == 2
+        assert report({"page": 2, "save_path": "unused"})["page"] == 2
+        assert report({"page": 3})["error_code"] == "page_out_of_range"
+        profile.stop.assert_called_once()
+        host.perfMon.saveProfile.assert_not_called()
+        assert client._tool_perf_start_profile({})["success"]
+        assert not report({"page": 2})["success"]
+        host.perfMon.startProfile.return_value.stop.assert_not_called()
 
 
 def test_spatial_candidates_match_pairwise_oracle():
