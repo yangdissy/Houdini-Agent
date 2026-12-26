@@ -3,31 +3,120 @@ import re
 from typing import NamedTuple
 
 
-# Do not confuse a request to stop a profiler or clear a selection with
-# withdrawal of the current task. Match task references and standalone stops.
-_TASK_REF = r"(?:刚才|刚刚|前面|之前|上面|原来|[上本这那]一?[轮次条件步项]|(?:当前|[上这那]个)(?=的?(?:事|任务|计划|请求|指令|操作|方案|了|$)))"
-_WITHDRAW = re.compile(
-    r"(?<![计估])算了|不(?:用|需要|要)了|打住|到此为止|就到这[里儿]?|先放一?放|"
-    r"^(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等)[啊吧哈]?$|"
-    r"(?:别|不要|不用|不再|不必|无需|不想|不需要|不)(?:再)?(?:往下)?(?:继续|做|干|执行|操作|往下|弄|搞|进行)"
-    rf"(?:下去|做|执行|操作)?(?:{_TASK_REF}的?(?:事|任务|计划|请求|指令|操作|方案)?)?[了吧啊啦哈]*$|"
-    r"(?:取消|撤回|暂停|停止|中止|终止|停下?|停一停)"
-    r"(?:一下|下来|住|掉|了|吧|啊|啦|哈|执行|操作|继续|处理|任务|计划|请求|指令|工作|运行|这件事|\s)*$|"
-    rf"(?:取消|撤回|暂停|停止|中止|终止)\s*{_TASK_REF}|"
-    r"(?<!/)\b(?:never\s*mind|forget it|call it off|(?:do not|don['’]t)\s+(?:continue|proceed|go ahead)|"
-    r"(?:stop|cancel|pause|abort|withdraw)(?:\s+(?:it|that|this|the|my|current|previous|last|task|request|plan|operation|now|please))*)\s*$",
+# A request can be retracted without ever having touched the scene. Treat a
+# history operation as a separate intent, never as the default way to cancel.
+_QUOTE = re.compile(r'“[^”\n]*”|「[^」\n]*」|‘[^’\n]*’|"[^"\n]*"|(?<!\w)\'[^\'\n]*\'|\x60[^\x60\n]*\x60')
+_CONTROL = re.compile(
+    r"撤[销消回]|收回|取消|作废|作罢|不算[了啦]?|放弃|忽略|重做|回滚|退回|反悔|当.{0,5}没说|"
+    r"暂停|中止|停止|终止|打住|停下?|搁置|搁一?搁|缓一?缓|放一?放|放着|到此为止|(?:先|就)到这[里儿]?|"
+    r"(?<![估计])算[了啦]|不用了|不要了|不需要了|"
+    r"(?:别|不要|不用|不必|不想|无需|不需要|不)(?:再)?(?:往下)?(?:继续|做|干|执行|操作|往下|弄|搞|进行|动手|处理)|"
+    r"(?<!/)\b(?:undo|redo|roll back|cancel|pause|stop|abort|withdraw|retract|discard|"
+    r"hold (?:off|on)|never\s*mind|forget|drop|(?:do not|don['’]t)\s+(?:continue|proceed|go ahead))\b",
     re.I | re.ASCII)
+_OBJECT = re.compile(
+    r"请求|要求|任务|需求|指令|命令|提议|想法|待办|消息|问题|计划|方案|安排|工作|说的|说过|那句|这句|那条|这条|"
+    r"\b(?:requests?|instructions?|messages?|plans?|tasks?|commands?|suggestions?)\b", re.I | re.ASCII)
+_HISTORY = re.compile(r"撤[销消]|重做|回滚|\b(?:undo|redo|roll back)\b", re.I | re.ASCII)
+_SCENE = re.compile(
+    r"场景|已(?:经)?(?:执行|完成|做|提交|修改)|上一步|上个步骤|刚才(?:对|做|改|创建|删除|添加|设置|连接)|"
+    r"\b(?:scene|houdini|hip|committed|applied|last (?:edit|change|action|step))\b", re.I | re.ASCII)
+_RETRACT = re.compile(
+    r"刚才|刚刚|之前|前面|上面|原来|[上本这那]一?[轮次条件步项]|^(?:当前|[上这那]个)$|"
+    r"\b(?:it|that|this|previous|last|earlier|now|everything)\b", re.I | re.ASCII)
+_NEGATED_CONTROL = re.compile(r"(?:别|不要|不用|不必|不能|不想|不准|勿|不|没(?:有)?(?:说|要)|do not|don['’]t|never)(?:再)?\s*$", re.I)
+_IDENTIFIER = re.compile(r"(?:命名|名为|改名|叫|标识符|变量|参数名|named?|identifier|label|[=:])\s*(?:为|成|is|to)?\s*$", re.I)
+_TAIL = re.compile(r"(?:一下|下去|来|下|住|掉|这里?|一停|执行|操作|继续|处理|运行|做|进行|了|吧|啊|呀|啦|哈|呢|嘛|呗|哦|先|please|for now|\s)*$", re.I)
+
+
+def task_intent(text):
+    """Classify live user text only. A pause or ambiguous undo stops pending writes."""
+    if not isinstance(text, str):
+        return ""
+    plain = _QUOTE.sub(" ", text).strip()
+    if not plain and _CONTROL.search(text):
+        return "clarify"
+    direction = ""
+    for clause in re.split(r"[,，;；。.!！?？\n]|\bbut\b|但是?|而是", plain):
+        clause = clause.strip()
+        if re.fullmatch(r"(?:请|麻烦)?先?(?:等一下|等等|稍等|等一等|别了|不弄了)[啊吧哈呀]?", clause):
+            return "pause"
+        for match in _CONTROL.finditer(clause):
+            before, after = clause[:match.start()], clause[match.end():].strip()
+            if _NEGATED_CONTROL.search(before) or (_IDENTIFIER.search(before) and not after):
+                continue
+            word = match.group().lower()
+            if _OBJECT.search(clause) or re.search(r"没说|作废|作罢|不算|算[了啦]|到此为止|到这", word):
+                return "withdraw"
+            if _HISTORY.fullmatch(word):
+                if not _SCENE.search(clause) or re.search(r"怎么|如何|解释|能否|是否|how|explain", before, re.I):
+                    return "clarify"
+                action = "redo" if word in ("重做", "redo") else "undo"
+                if direction and direction != action:
+                    return "clarify"
+                direction = action
+            elif _TAIL.fullmatch(after) or _RETRACT.search(after):
+                return "pause"
+    if not direction and _CONTROL.search(text) and re.search(r"意思|解释|举例|翻译|explain|means?", plain, re.I):
+        return "clarify"
+    return direction
 
 
 def withdraws_task(text):
-    for clause in re.split(r"[,，;；。.!！?？\n]", text):
-        clause = clause.strip()
-        match = _WITHDRAW.search(clause)
-        if match and not re.search(r"(?:别|不要|不要再|不用|不能|不想|勿|不|do not|don['’]t)\s*$",
-                                   clause[:match.start()], re.I):
-            return True
-    return False
+    return task_intent(text) in {"withdraw", "pause", "clarify"}
 
+
+def pending_paused(tab):
+    """Session-local latch. A worker may outlive the currently visible tab."""
+    owner = getattr(tab, "_agent_session_id", None) or getattr(tab, "_session_id", None)
+    state = getattr(tab, "_sessions", {}).get(owner, {})
+    return state.get("writes_paused") is True
+
+
+def pause_pending(tab, text):
+    """Handle a submitted stop before plan admission, credentials or a model call."""
+    intent = task_intent(text)
+    if intent not in {"withdraw", "pause", "clarify"}:
+        return False
+    active = getattr(tab, "_agent_session_id", None)
+    if active and active != tab._session_id:
+        return False
+    session = getattr(tab, "_sessions", {}).get(tab._session_id, {})
+    session["writes_paused"] = True
+    session.pop("quick_turn", None)
+    tab._routing_anchor = None
+    if active:
+        run = tab._harness_state
+        run.writes_paused = True
+        run.yolo_plan_id = ""
+        tab.client.request_stop()
+        exposure = getattr(tab, "_tool_exposure", None)
+        if exposure is not None:
+            exposure.pause_writes()
+        tab._show_toast("已请求停止后续操作。已进入 Houdini 的操作可能完成，未自动回滚。")
+        return True
+    if re.search(r"查|看|分析|解释|诊断|inspect|check|explain|show", text, re.I):
+        return False  # The user also asked for an observation. Keep it read-only.
+    message = ("已暂停待办，未回滚。请明确是取消请求，还是撤销已执行的场景修改。"
+               if intent == "clarify" else "已停止后续写入。未撤销已有场景操作。重新开始时请明确说明操作。")
+    tab._conversation_history.extend((dict(role="user", content=text), dict(role="assistant", content=message)))
+    tab._slash_command_reply(text, message)
+    return True
+
+
+def new_user_goal(text):
+    """Only actual submissions may clear the pause, never retries or tool messages."""
+    intent = task_intent(text)
+    if intent:
+        return intent in ("undo", "redo")
+    plain = _QUOTE.sub(" ", text)
+    if re.search(r"如何|怎么|解释|说明|[?？]|\b(?:explain|how)\b", plain, re.I):
+        return False
+    return any(
+        not _NEGATION.search(part) and not _READ_ONLY.search(part) and re.search(
+            r"重[新启]|新任务|换个任务|创建|新建|添加|连[线接]|接[线到]|删除?|保存|执行|设置|改|调[整节]|移动|整理|搭建|"
+            r"\b(?:restart|create|add|connect|delete|save|set|move|modify|edit|build)\b", part, re.I)
+        for part in _CLAUSE.split(plain))
 
 _NEGATION = re.compile(
     r"(?<!要)不要|不是|不准|不许|不允许|不可以|禁止|不得|不用|不需要|无需|不想|不必|暂不|先不|(?<!能)不能|勿|"
@@ -222,7 +311,13 @@ def conflicts(name, args, meta, denied):
 
 
 def conflicts_with_turn(name, args, meta, context):
-    denied = restrictions(context.get("user_message") or "") | context.get("inherited_limits", frozenset())
+    text = context.get("user_message") or ""
+    if name == "undo_redo" and "user_message" in context:
+        direction = task_intent(text)
+        if (context.get("mode", "agent") not in {"agent", "plan_executing"}
+                or direction not in {"undo", "redo"} or args.get("action") != direction):
+            return True
+    denied = restrictions(text) | context.get("inherited_limits", frozenset())
     return conflicts(name, args, meta, denied)
 
 

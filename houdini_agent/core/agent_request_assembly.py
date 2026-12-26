@@ -148,6 +148,12 @@ class ToolExposureState:
         with self._lock:
             return frozenset(self._names)
 
+    def pause_writes(self):
+        """Revoke existing schemas as well as future discovery for this run."""
+        with self._lock:
+            self._denied_effects |= {"*"}
+            self._names = [name for name in self._names if self._allowed(name)]
+
     def load(self, query: str = "", tags=None, mode: str = "", limit: int = 5) -> dict:
         if mode and mode != self.mode:
             return {"success": False, "error": "Discovery cannot change the host execution mode"}
@@ -155,10 +161,10 @@ class ToolExposureState:
         if self.registry.has_tool(exact) and not self._allowed(exact):
             return {"success": False, "error": "Requested tool is unavailable for this turn"}
         contracts = self.registry.search_contracts(query=query, mode=self.mode, tags=set(tags or ()), limit=min(20, max(1, limit)), enabled_only=True)
-        matches = [contract for contract in contracts if self._allowed(contract["name"])]
-        if not matches:
-            return {"success": False, "error": "No enabled, permitted tools match this query"}
         with self._lock:
+            matches = [contract for contract in contracts if self._allowed(contract["name"])]
+            if not matches:
+                return {"success": False, "error": "No enabled, permitted tools match this query"}
             requested = self.registry._expand_tool_dependencies({contract["name"] for contract in matches})
             added = [meta["name"] for meta in self.registry.list_all()
                      if meta["name"] in requested and meta["name"] not in self._names and self._allowed(meta["name"])]

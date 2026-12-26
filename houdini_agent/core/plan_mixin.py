@@ -511,7 +511,8 @@ class PlanMixin:
     def _on_plan_confirmed(self, plan_data: dict, *, automatic=False):
         """Start execution through the same identity, selection and quality gates."""
         from .runtime_state_mixin import run_admission_closed
-        if run_admission_closed(self):
+        from .turn_constraints import pending_paused
+        if run_admission_closed(self) or pending_paused(self):
             return
         try:
             from .scene_actions import same_targets
@@ -610,6 +611,9 @@ class PlanMixin:
 
                 running 步骤只用于续接提示；没有工具结果证据时绝不自动完成。
         """
+        from .turn_constraints import pending_paused
+        if pending_paused(self) or getattr(getattr(self, "_harness_state", None), "writes_paused", False) is True:
+            return None
         if self._plan_resume_count >= self._MAX_PLAN_RESUMES:
             print(f"[Plan] 续接次数已达上限 ({self._MAX_PLAN_RESUMES})，停止续接")
             return None

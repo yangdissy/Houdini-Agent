@@ -176,6 +176,7 @@ class HarnessRuntimeState:
     yolo_plan_id: str = ""
     trace: List[Dict[str, Any]] = field(default_factory=list)
     inherited_limits: frozenset = frozenset()
+    writes_paused: bool = False
 
     def add_trace(self, event: str, **payload: Any):
         item = {"ts": round(time.time(), 3), "event": event}
@@ -795,6 +796,14 @@ class GovernedToolExecutor:
             return {"success": False, "error": reason or f"Tool blocked by policy: {tool_name}",
                     "error_code": "policy_denied", "execution_stage": "not_started"}
 
+        # A live stop can supersede the immutable turn snapshot while the
+        # confirmation UI is open. Preserve the distinction in the audit log.
+        cancelled = context.get("dispatch_cancelled")
+        def stopped():
+            self._record_decision(tool_name, "deny", "request_stopped")
+            return {"success": False, "error": "请求已停止，未派发工具。",
+                    "error_code": "policy_denied", "execution_stage": "not_started"}
+
         # Only an actual scene read releases the inspection requirement. An identical
         # partial batch remains unsafe to replay for the rest of the run.
         batch_key = None
@@ -849,6 +858,8 @@ class GovernedToolExecutor:
                                  "Submit a minimal correction, never the full failed script."}
 
         if action == "ask":
+            if cancelled and cancelled():
+                return stopped()
             # The panel sets this on the run context, never on model-supplied arguments.
             # Re-evaluate policy below even when the decision is automatic.
             automatic = (context.get("yolo_mode") is True
@@ -864,6 +875,8 @@ class GovernedToolExecutor:
                 except Exception:
                     confirmation_code = "confirmation_error"
                     confirmed = False
+            if cancelled and cancelled():
+                return stopped()
             self._record_audit({
                 "event_type": "tool_confirmation", "tool": tool_name,
                 "action": "yolo_approved" if automatic else ("confirmed" if confirmed else confirmation_code),
@@ -908,6 +921,8 @@ class GovernedToolExecutor:
         elif action not in {"allow", "ask"}:
             return {"success": False, "error": f"Unsupported policy action: {action}"}
 
+        if cancelled and cancelled():
+            return stopped()
         started_at = time.time()
         start_audit = {
             "event_type": "tool_call", "phase": "start", "tool": tool_name,

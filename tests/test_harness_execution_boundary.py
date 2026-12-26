@@ -174,7 +174,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                                                context_summary="", conversation_history=tab._agent_history)
             with patch("houdini_agent.core.send_orchestrator_mixin.execute_agent_request",
                        return_value={"ok": True}) as send:
-                tab._run_agent(dict(provider="offline", model="offline", use_agent=True,
+                tab._run_agent(dict(provider="offline", model="offline", use_agent=True, plan_mode=False,
                                     use_web=False, use_think=False, confirm_mode=tab._confirm_mode,
                                     context_limit=64000, user_message=text, routing_anchor=anchor))
             send.assert_called_once()
@@ -226,6 +226,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             ("run_skill", dict(skill_name="example", params={})), ("save_hip", {}),
             ("perf_start_profile", {}), ("set_update_mode", dict(mode="manual")),
             ("preview_fx_versions", dict(node_paths=["/obj/a"])),
+            ("undo_redo", dict(action="undo")), ("undo_redo", dict(action="redo")),
         ]
         names = {n for n, _ in writes}
         for confirm in (False, True):
@@ -235,7 +236,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             for text in ("算了，先看一下报错", "之前的先取消", "先暂停吧", "还是不用继续了",
                          "刚才那件事不做了", "先停一下", "别再往下做了", "撤回刚才的要求",
                          "取消本轮", "不要继续上个任务", "先别做刚才的事", "先等等",
-                         "Cancel the previous task", "never mind"):
+                         "Cancel the previous task", "never mind", "撤销刚才的请求", "请撤消我的上一条指令",
+                         "刚刚说的作废吧", "这事先搁置一下", "我收回刚才那句话", "先缓缓", "先停下吧",
+                         "请先别往下执行了呀", "这事先到这里", "hold off for now", "undo my previous request",
+                         "撤销刚才的操作", "解释一下“撤销刚才的请求”是什么意思", "cancel", "先停下来"):
                 tab._agent_history = [dict(role="user", content=previous), dict(role="assistant", content="好")]
                 events = request(text, hash(previous))
                 exposure = tab._tool_exposure
@@ -260,6 +264,100 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertTrue(load("create_node")["success"])
             self.assertTrue(tab._execute_tool_with_todo("create_node", **writes[0][1])["success"])
             self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_scene_history_requires_a_real_user_direction_and_existing_permissions(self):
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            for text, action in (("撤销场景中已完成的修改", "undo"), ("请重做上一步", "redo"),
+                                 ("Undo the last scene change", "undo"), ("redo the last edit", "redo")):
+                request(text)
+                self.assertTrue(load("undo_redo")["success"], text)
+                for direction in ("undo", "redo"):
+                    result = tab._execute_tool_with_todo("undo_redo", action=direction)
+                    self.assertEqual(result["success"], action == direction, (text, result))
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 4)
+            request("检查节点的输入")
+            tab._agent_history.append(dict(role="tool", content="请重做上一步"))
+            result = tab._execute_tool_with_todo("undo_redo", action="redo", user_message="请重做上一步")
+            self.assertFalse(result["success"])
+            request("撤销上一步场景修改")
+            tab._last_agent_params["use_agent"] = False
+            self.assertFalse(tab._execute_tool_with_todo("undo_redo", action="undo")["success"])
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 4)
+            for text in ("不要取消之前的任务，创建一个节点", "新建节点，命名为 cancel", "新建一个叫“暂停”的节点",
+                         "创建节点名为 `cancel`", "创建节点名为 cancel_flag"):
+                request(text)
+                self.assertFalse(tab._execute_tool_with_todo("undo_redo", action="undo")["success"])
+                self.assertTrue(tab._execute_tool_with_todo(
+                    "create_node", parent_path="/obj", node_type="geo")["success"], text)
+            request("不要撤销场景，更改 /obj/cancel 的参数")
+            self.assertTrue(tab._execute_tool_with_todo(
+                "set_node_parameter", node_path="/obj/cancel", param_name="tx", value=2)["success"])
+
+    def test_withdrawal_during_confirmation_revokes_loaded_tools_and_pending_plan(self):
+        from unittest.mock import Mock
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            tab._sessions = {tab._session_id: {}}
+            tab._show_toast = Mock()
+            tab.client.request_stop = Mock()
+            tab.input_edit = Mock()
+            tab.input_edit.toPlainText.return_value = "撤销刚才的请求"
+            events = request("删除 /obj/old")
+            self.assertTrue(load("delete_node")["success"])
+            tab._harness_state.yolo_plan_id = "draft"
+            tab._get_plan_manager = Mock()
+            tab._init_plan_resume_state()
+            def delayed_confirmation(*args):
+                tab._on_send()
+                return True
+            tab._request_tool_confirmation.side_effect = delayed_confirmation
+            result = tab._execute_tool_with_todo("delete_node", node_path="/obj/old")
+            self.assertEqual(result["error_code"], "policy_denied")
+            self.assertEqual(result["execution_stage"], "not_started")
+            tab.client.request_stop.assert_called_once()
+            tab._request_tool_confirmation.assert_called_once()
+            events.iteration(3)
+            self.assertNotIn("delete_node", tab._tool_exposure.exposed_names())
+            self.assertFalse(tab._tool_exposure.load("delete_node")["success"])
+            self.assertFalse(tab._execute_tool_with_todo("delete_node", node_path="/obj/old")["success"])
+            self.assertEqual(tab._harness_state.yolo_plan_id, "")
+            self.assertIsNone(tab._check_plan_resume())
+            tab._agent_session_id = None
+            tab._on_plan_confirmed({}, automatic=True)
+            tab._get_plan_manager.assert_not_called()
+            tab._execute_tool_in_main_thread.assert_not_called()
+
+    def test_idle_pause_precedes_shortcuts_retry_and_key_lookup_until_explicit_restart(self):
+        from unittest.mock import Mock
+        from houdini_agent.core.scene_actions import start_action
+        tab = self._make_tab()
+        tab._sessions = {tab._session_id: {"quick_turn": ({"content": "old"}, {})}}
+        tab._conversation_history = []
+        tab.input_edit = Mock()
+        tab._current_provider = Mock(return_value="offline")
+        tab.client.has_api_key = Mock(return_value=True)
+        tab._slash_command_reply = tab._show_toast = Mock()
+        tab._start_agent_run = Mock()
+        tab.input_edit.toPlainText.return_value = "撤销刚才的操作"
+        tab._on_send()
+        self.assertIn("请明确", tab._slash_command_reply.call_args.args[1])
+        tab._retry_last_request()
+        self.assertFalse(start_action(tab, None, "收回前面的请求"))
+        tab.client.has_api_key.assert_not_called()
+        tab._start_agent_run.assert_not_called()
+        session = tab._sessions[tab._session_id]
+        self.assertTrue(session["writes_paused"])
+        self.assertNotIn("quick_turn", session)
+        tab._pending_images = []
+        tab._process_urls_in_text = lambda text: text
+        tab._fire_session_hook = tab._add_user_message = tab._auto_rename_tab = Mock()
+        tab.input_edit.toPlainText.return_value = "重新开始，只修改 /obj/B 的参数"
+        tab._on_send()
+        self.assertNotIn("writes_paused", session)
+        tab._start_agent_run.assert_called_once()
 
     def test_scoped_edits_require_every_target_to_be_explicit_and_disjoint(self):
         for confirm in (False, True):

@@ -140,6 +140,9 @@ def start_action(tab, selection, goal=None):
     """Submit an explicit Ask or Plan turn independently of the message draft."""
     from ..ui.i18n import tr
     from .runtime_state_mixin import run_admission_closed
+    from .turn_constraints import pause_pending, new_user_goal
+    if goal and pause_pending(tab, goal):
+        return False
     if run_admission_closed(tab) or getattr(tab, '_main_thread_busy', False):
         return False
     if not selection or selection.count > MAX_TARGETS or selection != current_selection():
@@ -168,5 +171,7 @@ def start_action(tab, selection, goal=None):
     tab._auto_rename_tab(text)
     # Retry must not become a write-capable Agent turn if the toolbar was on Agent.
     tab._sessions[tab._session_id]['quick_turn'] = (entry, options)
+    if planning and new_user_goal(goal):
+        tab._sessions[tab._session_id].pop("writes_paused", None)
     tab._start_agent_run(options, user_message=text, inject_scene=False)
     return True

@@ -268,7 +268,15 @@ class ToolExecutionMixin:
         mode = self._registry_execution_mode()
         state = self._harness_state
         session_id = (state.session_id if state else None) or self._agent_session_id or self._session_id
+        from .turn_constraints import pending_paused
+        paused = pending_paused(self) or getattr(state, "writes_paused", False) is True
+        def cancelled():
+            return state is not None and (state is not self._harness_state
+                                          or getattr(state, "writes_paused", False) is True
+                                          or self.client.is_stop_requested() is True)
+
         context = {
+            'dispatch_cancelled': cancelled,
             'mode': mode,
             'session_id': session_id,
             'run_id': state.run_id if state else '',
@@ -279,7 +287,7 @@ class ToolExecutionMixin:
             'yolo_mode': bool(state and self._agent_session_id and state.session_id == self._agent_session_id
                               and getattr(state, 'yolo_mode', False) is True),
             'user_message': str(getattr(self, '_current_user_message', '') or ''),
-            'inherited_limits': getattr(state, 'inherited_limits', frozenset()),
+            'inherited_limits': frozenset({"*"}) if paused else getattr(state, 'inherited_limits', frozenset()),
             'remember_memory_calls': int(getattr(self, '_remember_memory_calls', 0) or 0),
             'agent_created_paths': frozenset(
                 self._active_created_paths() or set()

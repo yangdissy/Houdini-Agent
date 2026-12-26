@@ -11,7 +11,9 @@ from typing import List
 from houdini_agent.qt_compat import QtWidgets, is_qobject_alive
 from houdini_agent.core.agent_execution import ExecutionEvents, execute_agent_request
 from houdini_agent.core.runtime_state_mixin import run_admission_closed
-from houdini_agent.core.turn_constraints import conflicts, restrictions, scoped_candidate, withdraws_task
+from houdini_agent.core.turn_constraints import (
+    conflicts, new_user_goal, pause_pending, pending_paused, restrictions, scoped_candidate, withdraws_task,
+)
 from houdini_agent.core.visual_acceptance import capture_permission_for_request
 from houdini_agent.ui.i18n import tr
 from houdini_agent.utils.ai_client import (
@@ -53,7 +55,6 @@ _CLAUSE = re.compile(r'[，,。；;！!\n]|不过|只是|但是?|而是|然后|(
 _NEGATIVE = re.compile(
     r'(?<![分特识区])别|(?<!要)不要|不用|不想|不许|禁止|先不|暂不|无需|(?<!能)不能|不需要|勿|不(?=删|改|做|连|接|保存|执行|创建)|'
     r"不是|取消|暂停|停止|\b(?:do not|don['’]t|never|without|avoid)\b", re.I)
-_STOP = re.compile(r'取消|停止|暂停|算了|不用了|(?:别|不要|不用|不再)(?:继续|做|执行了)')
 _READ_ONLY = re.compile(r'只读|改看|(?:只|仅)(?:检查|查|看|读|预览|分析|诊断)|\bread.only\b', re.I)
 _INSPECTION = re.compile(r'^(?:先|请|帮我|再)*(?:检查|查[看询]|看看|诊断|排查)')
 _REVISION = re.compile(
@@ -157,7 +158,7 @@ def _selection_limits(text, prior_task):
 
 
 def _is_followup(text):
-    if _STOP.search(text) or withdraws_task(text):
+    if withdraws_task(text):
         return False
     if _CONTINUE.fullmatch(text) or _target_change(text):
         return True
@@ -280,7 +281,7 @@ def _previous_task(history, anchor=None, current='', inherited=None):
                                  if not _RISK.search(part))
             positive = '\n'.join(_clauses(previous)[0])
             proposed.clear()
-        if (not positive or _STOP.search(previous) or withdraws_task(previous)
+        if (not positive or withdraws_task(previous)
                 or _UNRESOLVED.search(positive) or 'python' in positive.lower()):
             break
         if any(_RISK.search(name) for name in proposed):
@@ -405,6 +406,9 @@ class SendOrchestratorMixin:
     
     def _on_send(self, *, text_only=False):
         text = self.input_edit.toPlainText().strip()
+        if text and pause_pending(self, text):
+            self.input_edit.clear()
+            return
         # 任意 session 有 agent 在跑就阻止发送（AIClient 是共享的，不支持并行）
         if not text or run_admission_closed(self):
             return
@@ -445,7 +449,10 @@ class SendOrchestratorMixin:
                 self._show_toast(tr('image.failed') + ' · ' + str(exc))
                 return
 
-        getattr(self, '_sessions', {}).get(self._session_id, {}).pop('quick_turn', None)
+        session = getattr(self, '_sessions', {}).get(self._session_id, {})
+        session.pop('quick_turn', None)
+        if session.get('writes_paused') and new_user_goal(text):
+            session.pop('writes_paused', None)
         self._fire_session_hook('on_session_start', self._session_id)
         self._add_user_message(text, images=pending_imgs)
         self._conversation_history.append({'role': 'user', 'content': msg_content})
@@ -485,6 +492,9 @@ class SendOrchestratorMixin:
         if state.get('recovery'):
             from .run_recovery import review
             return review(self)
+        if pending_paused(self):
+            self._show_toast("待办已暂停，请重新说明需要执行的操作。")
+            return
         quick = state.get('quick_turn')
         options = None
         if quick and quick[0].get('content') == user_message:
@@ -687,6 +697,13 @@ class SendOrchestratorMixin:
             )
             auto_visual_review = agent_params.get('auto_visual_review') is True
             user_last_msg = str(agent_params.get('user_message') or '')
+            paused = pending_paused(self) or withdraws_task(user_last_msg) or getattr(run, "writes_paused", False) is True
+            if paused:
+                # Discovery, dispatch and automatic resume must see the same mode.
+                self._last_agent_params = dict(agent_params, use_agent=False, plan_mode=False, execution_context={})
+                execution_mode = 'ask'
+                confirmed_plan_execution = plan_mode = auto_visual_review = False
+                sys_prompt += '\n待办已暂停。仅回答当前只读问题。不得继续旧任务或回滚场景，歧义时先澄清。'
             capture_permission = capture_permission_for_request(auto_visual_review, user_last_msg, execution_mode)
             if not capture_permission.allowed_tools:
                 capture_rule = 'Do not capture any images this turn, including via other tools.'
@@ -703,7 +720,7 @@ class SendOrchestratorMixin:
             sys_prompt += (f'\n\n[Run settings] Mode: {execution_mode}. Personal automatic visual review setting: {setting}. '
                            f'Automatic visual review this turn: {gate}. {capture_rule}')
             prior_task = ''
-            inherited = set()
+            inherited = {"*"} if paused else set()
             continuation = not confirmed_plan_execution and _is_followup(user_last_msg.strip())
             change = _target_change(user_last_msg)
             prefix = _RETARGET.match(user_last_msg.strip()) if not change and '/' in user_last_msg else None
@@ -823,7 +840,7 @@ class SendOrchestratorMixin:
             
             # 6. 上下文提醒（放在最后，不破坏 cache 前缀）
             # ⚠️ Cache 优化：动态内容放在末尾，保持前缀稳定
-            context_reminder = self._get_context_reminder()
+            context_reminder = '' if paused else self._get_context_reminder()
             if context_reminder:
                 dynamic_sections.append(DynamicContextSection(
                     'context_reminder',
@@ -870,6 +887,8 @@ class SendOrchestratorMixin:
             )
             self._tool_exposure.fx_message = fx_message
             self._tool_exposure.fx_reference = brief.get("reference")
+            if getattr(run, "writes_paused", False) is True:
+                self._tool_exposure.pause_writes()
             tools = self._tool_exposure.snapshot()
             is_reasoning_model = AIClient.is_reasoning_model(model)
 

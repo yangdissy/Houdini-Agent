@@ -15,6 +15,7 @@ Agent Runner — Agent 循环辅助：标题生成、确认模式、工具调度
 
 import threading
 import queue
+import time
 from houdini_agent.qt_compat import QtWidgets, QtCore
 from ..ui.i18n import tr, get_language
 from ..ui.cursor_chat_widgets import VEXPreviewInline
@@ -195,9 +196,14 @@ class AgentRunnerMixin:
             result_queue,
         ))
         self._confirmToolRequest.emit()
-        try:
-            return result_queue.get(timeout=120.0)
-        except queue.Empty:
-            # 超时通常意味着主线程槽函数未执行（事件循环阻塞或信号未分发）
-            print(f"[ConfirmMode] ✗ 确认超时(120s): {tool_name}")
-            return False
+        deadline = time.monotonic() + 120
+        while not self.client.is_stop_requested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"[ConfirmMode] ✗ 确认超时(120s): {tool_name}")
+                break
+            try:
+                return result_queue.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                continue
+        return False
