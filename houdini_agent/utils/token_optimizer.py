@@ -769,43 +769,11 @@ class TokenOptimizer:
         protect_recent_rounds: int = 2,
         strategy: Optional[CompressionStrategy] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        """按 user round 压缩旧上下文，保留最近 N 个 round。"""
+        """Legacy API returns the system summary inline and only the original stats."""
         if not messages:
             return [], CompressionStats().to_dict()
-
-        strategy = strategy or self.budget.strategy
-        plan = plan_context_rounds(messages, protect_recent_rounds=protect_recent_rounds)
-
-        if not plan.old_messages:
-            current_tokens = self.calculate_message_tokens(messages)
-            stats = CompressionStats.from_counts(
-                compressed=0,
-                kept=len(plan.protected_messages),
-                original_tokens=current_tokens,
-                compressed_tokens=current_tokens,
-                strategy=strategy.value,
-            )
-            return messages, stats.to_dict()
-
-        original_tokens = self.calculate_message_tokens(messages)
-        compressed_messages: List[Dict[str, Any]] = []
-        summary = self._generate_summary_for_strategy(plan.old_messages, strategy)
-        if summary:
-            compressed_messages.append({
-                'role': 'system',
-                'content': summary
-            })
-        compressed_messages.extend(plan.protected_messages)
-
-        compressed_tokens = self.calculate_message_tokens(compressed_messages)
-        stats = CompressionStats.from_counts(
-            compressed=len(plan.old_messages),
-            kept=len(plan.protected_messages),
-            original_tokens=original_tokens,
-            compressed_tokens=compressed_tokens,
-            strategy=strategy.value,
-        )
-        return compressed_messages, stats.to_dict()
+        result = self._compress_rounds(messages, protect_recent_rounds, strategy, '', inline=True)
+        return result.messages, result.stats
 
     def compress_context(
         self,
@@ -815,36 +783,41 @@ class TokenOptimizer:
         existing_summary: str = '',
     ) -> ContextCompressionResult:
         """压缩旧轮次，返回独立摘要和未注入摘要的近期历史。"""
+        return self._compress_rounds(messages, protect_recent_rounds, strategy, existing_summary, inline=False)
+
+    def _compress_rounds(self, messages, protect_recent_rounds, strategy, existing_summary, *, inline):
         strategy = strategy or self.budget.strategy
         plan = plan_context_rounds(messages, protect_recent_rounds=protect_recent_rounds)
+        old, protected = plan.old_messages, plan.protected_messages
         original_tokens = self.calculate_message_tokens(messages)
-        generated_summary = self._generate_summary_for_strategy(plan.old_messages, strategy) if plan.old_messages else ''
-        summary_parts = [part for part in (existing_summary.strip(), generated_summary.strip()) if part]
-        summary = '\n\n'.join(summary_parts)
-        compressed_tokens = self.calculate_message_tokens(plan.protected_messages)
-        if summary:
-            compressed_tokens += self.calculate_message_tokens([
-                {'role': 'system', 'content': summary}
-            ])
+        summary = self._generate_summary_for_strategy(old, strategy) if old else ''
+        if inline:
+            output = protected if old else messages
+            if summary:
+                output = [{'role': 'system', 'content': summary}] + protected
+            compressed_tokens = self.calculate_message_tokens(output) if old else original_tokens
+        else:
+            summary = '\n\n'.join(part for part in (existing_summary.strip(), summary.strip()) if part)
+            compressed_tokens = self.calculate_message_tokens(protected)
+            if summary:
+                compressed_tokens += self.calculate_message_tokens([{'role': 'system', 'content': summary}])
         stats = CompressionStats.from_counts(
-            compressed=len(plan.old_messages),
-            kept=len(plan.protected_messages),
+            compressed=len(old),
+            kept=len(protected),
             original_tokens=original_tokens,
             compressed_tokens=compressed_tokens,
             strategy=strategy.value,
         ).to_dict()
+        if inline:
+            return ContextCompressionResult(messages=output, summary=summary, stats=stats)
         stats.update({
             'removed_rounds': plan.old_round_count,
-            'removed_messages': len(plan.old_messages),
+            'removed_messages': len(old),
             'protected_rounds': plan.protected_round_count,
-            'protected_messages': len(plan.protected_messages),
+            'protected_messages': len(protected),
         })
-        return ContextCompressionResult(
-            messages=plan.protected_messages,
-            summary=summary,
-            stats=stats,
-        )
-    
+        return ContextCompressionResult(messages=protected, summary=summary, stats=stats)
+
     def compress_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -873,57 +846,55 @@ class TokenOptimizer:
         )
     
     def _generate_balanced_summary(self, messages: List[Dict[str, Any]]) -> str:
-        """生成平衡摘要（默认策略）"""
-        parts = ["[历史对话摘要 - 已压缩以节省 token]"]
-        
-        user_requests = []
-        ai_responses = []
-        tool_calls = []
-        
+        return self._dialogue_summary(messages, conservative=False)
+
+    def _generate_conservative_summary(self, messages: List[Dict[str, Any]]) -> str:
+        return self._dialogue_summary(messages, conservative=True)
+
+    @staticmethod
+    def _dialogue_summary(messages, conservative):
+        if conservative:
+            parts = ["[历史对话摘要 - 保守压缩]"]
+            width, limit = 250, 12
+        else:
+            parts = ["[历史对话摘要 - 已压缩以节省 token]"]
+            width, limit = 150, 8
+        requests, answers = [], []
+        tools = 0
         for msg in messages:
-            role = msg.get('role', '')
-            content = message_content_text(msg.get('content', ''))
-            
+            role = msg.get('role')
+            text = message_content_text(msg.get('content'))
             if role == 'user':
-                req = content[:150].replace('\n', ' ').strip()
-                if len(content) > 150:
-                    req += "..."
-                if req:
-                    user_requests.append(req)
-            
+                request = text[:width].replace('\n', ' ').strip()
+                if len(text) > width:
+                    request += "..."
+                if request:
+                    requests.append(request)
             elif role == 'assistant':
-                lines = [l.strip() for l in content.split('\n') if l.strip()]
-                if lines:
-                    res = lines[-1][:100].replace('\n', ' ').strip()
-                    if len(lines[-1]) > 100:
-                        res += "..."
-                    if res:
-                        ai_responses.append(res)
-            
-            elif role == 'tool':
-                tool_call_id = msg.get('tool_call_id', '')
-                if tool_call_id:
-                    tool_calls.append(f"工具调用: {tool_call_id[:50]}")
-        
-        if user_requests:
-            parts.append(f"\n用户请求 ({len(user_requests)} 条):")
-            for i, req in enumerate(user_requests[:8], 1):
-                parts.append(f"  {i}. {req}")
-            if len(user_requests) > 8:
-                parts.append(f"  ... 还有 {len(user_requests) - 8} 条请求")
-        
-        if ai_responses:
-            parts.append(f"\nAI 完成 ({len(ai_responses)} 条):")
-            for i, res in enumerate(ai_responses[:8], 1):
-                parts.append(f"  {i}. {res}")
-            if len(ai_responses) > 8:
-                parts.append(f"  ... 还有 {len(ai_responses) - 8} 条结果")
-        
-        if tool_calls:
-            parts.append(f"\n工具调用: {len(tool_calls)} 次")
-        
+                lines = [line.strip() for line in text.split('\n') if line.strip()]
+                if not lines:
+                    continue
+                if conservative:
+                    answer = " | ".join(lines[:3])[:200]
+                    truncated = len(lines) > 3
+                else:
+                    answer = lines[-1][:100].strip()
+                    truncated = len(lines[-1]) > 100
+                answers.append(answer + ("..." if truncated else ""))
+            elif role == 'tool' and msg.get('tool_call_id'):
+                tools += 1
+
+        for entries, label, suffix in ((requests, "用户请求", "请求"), (answers, "AI 完成", "结果")):
+            if entries:
+                parts.append(f"\n{label} ({len(entries)} 条):")
+                parts.extend(f"  {i}. {entry}" for i, entry in enumerate(entries[:limit], 1))
+                if len(entries) > limit:
+                    unit = "条" if conservative else "条" + suffix
+                    parts.append(f"  ... 还有 {len(entries) - limit} {unit}")
+        if tools and not conservative:
+            parts.append(f"\n工具调用: {tools} 次")
         return "\n".join(parts)
-    
+
     def _generate_aggressive_summary(self, messages: List[Dict[str, Any]]) -> str:
         """生成激进摘要（最大节省）"""
         parts = ["[历史对话摘要 - 激进压缩]"]
@@ -942,49 +913,6 @@ class TokenOptimizer:
             if last_user:
                 content = message_content_text(last_user.get('content', ''))[:100]
                 parts.append(f"\n最后请求: {content.replace(chr(10), ' ')}")
-        
-        return "\n".join(parts)
-    
-    def _generate_conservative_summary(self, messages: List[Dict[str, Any]]) -> str:
-        """生成保守摘要（保留更多细节）"""
-        parts = ["[历史对话摘要 - 保守压缩]"]
-        
-        user_requests = []
-        ai_responses = []
-        
-        for msg in messages:
-            role = msg.get('role', '')
-            content = message_content_text(msg.get('content', ''))
-            
-            if role == 'user':
-                req = content[:250].replace('\n', ' ').strip()
-                if len(content) > 250:
-                    req += "..."
-                if req:
-                    user_requests.append(req)
-            
-            elif role == 'assistant':
-                lines = [l.strip() for l in content.split('\n') if l.strip()]
-                if lines:
-                    res = " | ".join(lines[:3])[:200]
-                    if len(lines) > 3:
-                        res += "..."
-                    if res:
-                        ai_responses.append(res)
-        
-        if user_requests:
-            parts.append(f"\n用户请求 ({len(user_requests)} 条):")
-            for i, req in enumerate(user_requests[:12], 1):
-                parts.append(f"  {i}. {req}")
-            if len(user_requests) > 12:
-                parts.append(f"  ... 还有 {len(user_requests) - 12} 条")
-        
-        if ai_responses:
-            parts.append(f"\nAI 完成 ({len(ai_responses)} 条):")
-            for i, res in enumerate(ai_responses[:12], 1):
-                parts.append(f"  {i}. {res}")
-            if len(ai_responses) > 12:
-                parts.append(f"  ... 还有 {len(ai_responses) - 12} 条")
         
         return "\n".join(parts)
     

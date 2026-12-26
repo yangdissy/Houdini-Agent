@@ -23,6 +23,7 @@ from ..core.streaming_tool_executor import StreamingToolExecutor
 from ..utils.token_optimizer import (
     TokenOptimizer,
     build_context_assembly,
+    plan_context_rounds,
     prune_context_assembly_to_token_target,
 )
 from houdini_agent.utils.provider_adapters import AnthropicRequestAdapter, AnthropicStreamEventParser
@@ -3040,56 +3041,26 @@ class AIClient:
 
     @staticmethod
     def _strip_image_content(messages: list, keep_recent_user: int = 0) -> int:
-        """就地剥离消息中的 image_url 内容，将多模态 content 转为纯文本
-
-        Args:
-            messages: 消息列表（就地修改）
-            keep_recent_user: 保留最近 N 条 user 消息的图片（0 = 全部剥离）
-
-        Returns:
-            剥离的图片数量
-        """
+        """Strip image blocks in place, preserving the most recent N user messages."""
         stripped = 0
-
-        # 找出最近 N 条 user 消息的索引（从后往前）
-        protected_indices: set = set()
-        if keep_recent_user > 0:
-            count = 0
-            for i in range(len(messages) - 1, -1, -1):
-                if messages[i].get('role') == 'user':
-                    protected_indices.add(i)
-                    count += 1
-                    if count >= keep_recent_user:
-                        break
-
-        for idx, msg in enumerate(messages):
-            content = msg.get('content')
-            if not isinstance(content, list):
+        for message in reversed(messages):
+            if message.get('role') == 'user' and keep_recent_user > 0:
+                keep_recent_user -= 1
                 continue
-            if idx in protected_indices:
+            parts = message.get('content')
+            if not isinstance(parts, list):
                 continue
-
-            # 多模态 content: [{"type":"text","text":"..."},{"type":"image_url",...}]
-            text_parts = []
-            has_image = False
-            for part in content:
-                if isinstance(part, dict):
-                    if part.get('type') == 'text':
-                        text_parts.append(part.get('text', ''))
-                    elif part.get('type') == 'image_url':
-                        has_image = True
-                        stripped += 1
-                elif isinstance(part, str):
-                    text_parts.append(part)
-
-            if has_image:
-                combined = '\n'.join(t for t in text_parts if t)
-                if combined:
-                    combined += '\n[图片已移除以节省上下文空间]'
-                else:
-                    combined = '[图片已移除]'
-                msg['content'] = combined
-
+            images = sum(1 for p in parts if isinstance(p, dict) and p.get('type') == 'image_url')
+            if images:
+                stripped += images
+                texts = []
+                for part in parts:
+                    if isinstance(part, str):
+                        texts.append(part)
+                    elif isinstance(part, dict) and part.get('type') == 'text':
+                        texts.append(part.get('text', ''))
+                text = '\n'.join(t for t in texts if t)
+                message['content'] = text + '\n[图片已移除以节省上下文空间]' if text else '[图片已移除]'
         return stripped
 
     _MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
@@ -3182,71 +3153,33 @@ class AIClient:
             )
     
     def _sanitize_working_messages(self, messages: list) -> list:
-        """在发送给 API 之前清洗消息列表，修复常见格式问题
-        
-        修复项：
-        1. assistant 消息中 tool_calls 的 id 为空
-        2. role:tool 消息的 tool_call_id 与 assistant 中的 id 不匹配
-        3. 移除无效的 tool 消息（没有对应 assistant tool_call）
-        4. ★ 修复未配对的 assistant tool_calls：若 assistant 的 tool_calls 缺少
-           对应的 tool 响应消息，补发占位 tool 消息（避免 API 400 错误：
-           "An assistant message with 'tool_calls' must be followed by tool
-           messages responding to each 'tool_call_id'"）
-        """
-        # 第一遍：收集所有有效的 tool_call_id，并确保 id 完整
-        valid_tc_ids = set()
+        """Drop orphan results and fill missing results before the next non-tool turn."""
+        valid_ids = set()
         for msg in messages:
             if msg.get('role') == 'assistant' and 'tool_calls' in msg:
                 self._ensure_tool_call_ids(msg['tool_calls'])
-                for tc in msg['tool_calls']:
-                    if tc.get('id'):
-                        valid_tc_ids.add(tc['id'])
-        
-        # 第二遍：收集已存在的 tool 响应消息的 tool_call_id
-        answered_tc_ids = set()
-        for msg in messages:
-            if msg.get('role') == 'tool':
-                tc_id = msg.get('tool_call_id', '')
-                if tc_id:
-                    answered_tc_ids.add(tc_id)
-        
-        # 第三遍：构建清洗后的消息列表
-        sanitized = []
-        for msg in messages:
-            if msg.get('role') == 'tool':
-                tc_id = msg.get('tool_call_id', '')
-                if not tc_id or tc_id not in valid_tc_ids:
-                    # 跳过孤儿 tool 消息（没有对应的 assistant tool_call）
-                    continue
-            sanitized.append(msg)
-        
-        # ★ 第四遍：为未配对的 assistant tool_calls 补发占位 tool 消息
-        # 场景：循环熔断/错误中断时，assistant 已发出 N 个 tool_calls，
-        # 但只执行了部分，剩余的 tool_call_id 缺少响应 → API 400
+                valid_ids.update(call['id'] for call in msg['tool_calls'] if call.get('id'))
+
         result = []
-        for idx, msg in enumerate(sanitized):
+        for index, msg in enumerate(messages):
+            role = msg.get('role')
+            if role == 'tool' and msg.get('tool_call_id') not in valid_ids:
+                continue
             result.append(msg)
-            if msg.get('role') == 'assistant' and 'tool_calls' in msg:
-                # 收集该 assistant 消息中所有 tool_call_id
-                tc_ids_in_msg = [tc.get('id') for tc in msg['tool_calls'] if tc.get('id')]
-                # 查找紧随其后的 tool 响应（直到下一个 assistant/user/system 消息）
-                following_tool_ids = set()
-                for j in range(idx + 1, len(sanitized)):
-                    nxt = sanitized[j]
-                    if nxt.get('role') != 'tool':
-                        break
-                    following_tool_ids.add(nxt.get('tool_call_id', ''))
-                # 为缺失响应的 tool_call_id 补发占位消息
-                missing_ids = [tid for tid in tc_ids_in_msg if tid not in following_tool_ids]
-                if missing_ids:
-                    print(f"[AI Client] 📝 消息清洗：为 {len(missing_ids)} 个未配对的 tool_call 补发占位响应")
-                    for tid in missing_ids:
-                        result.append({
-                            'role': 'tool',
-                            'tool_call_id': tid,
-                            'content': '[工具执行被中断，无结果返回]',
-                        })
-        
+            if role != 'assistant' or not msg.get('tool_calls'):
+                continue
+            answered = set()
+            for j in range(index + 1, len(messages)):
+                if messages[j].get('role') != 'tool':
+                    break
+                answered.add(messages[j].get('tool_call_id'))
+            for call in msg['tool_calls']:
+                if call.get('id') and call['id'] not in answered:
+                    result.append({
+                        'role': 'tool',
+                        'tool_call_id': call['id'],
+                        'content': '[工具执行被中断，无结果返回]',
+                    })
         return result
 
     # 已自带分页的工具，不再二次截断
@@ -3667,20 +3600,12 @@ class AIClient:
         rounds = assembly.history_rounds
         n_rounds = len(rounds)
 
+        # Rounds reference the same copied messages. Only the last user turn can keep images.
+        self._strip_image_content(body, keep_recent_user=1 if supports_vision else 0)
         if n_rounds <= 2:
-            # 轮次太少时仅剥离旧图避免溢出
-            self._strip_image_content(body, keep_recent_user=1 if supports_vision else 0)
             return leading_sys + body
-
         keep_recent = 2 if n_rounds >= 4 else 1
         to_compact = rounds[:-keep_recent]
-        kept_tail_rounds = rounds[-keep_recent:]
-
-        # 对待压缩历史与保留尾部先剥离过期图片
-        for rnd in to_compact:
-            self._strip_image_content(rnd, keep_recent_user=0)
-        kept_tail_flat = [m for rnd in kept_tail_rounds for m in rnd]
-        self._strip_image_content(kept_tail_flat, keep_recent_user=1 if supports_vision else 0)
 
         state_suffix = ""
         if state_context and state_context.strip():
@@ -3710,93 +3635,65 @@ class AIClient:
         except Exception as e:
             print(f"[AI Client] LLM 压缩摘要失败，回退干净裁剪: {e}")
 
+        handover = ""
         if summary_text:
+            history = [m for rnd in rounds[-keep_recent:] for m in rnd]
             handover = (
                 "[Compacted Context Summary]\n"
                 "The earlier conversation history was compacted into the following checkpoint. "
                 "Continue seamlessly from this state without mentioning the compaction:\n\n"
-                + summary_text
-                + state_suffix
+                + summary_text + state_suffix
             )
-            # 构造全协议兼容的交接消息（绝不插入 mid-conversation role='system'）
-            next_role = kept_tail_flat[0].get('role') if kept_tail_flat else None
-            summary_msgs: List[Dict[str, Any]] = [{'role': 'user', 'content': handover}]
-            if next_role == 'user':
-                summary_msgs.append({
-                    'role': 'assistant',
-                    'content': '已掌握上述压缩交接上下文与当前进度，我将据此无缝继续。',
-                })
-            compacted = self._sanitize_working_messages(leading_sys + summary_msgs + kept_tail_flat)
-            after_tokens = self._estimate_messages_tokens(compacted, tools)
-            if isinstance(meta_out, dict):
-                meta_out.update({
-                    'before_tokens': before_tokens,
-                    'after_tokens': after_tokens,
-                    'before_count': len(working_messages),
-                    'after_count': len(compacted),
-                    'used_llm': True,
-                    'usage': summary_usage,
-                    'model': summary_model,
-                    'provider': summary_provider,
-                })
-            print(f"[AI Client] 🗜️ LLM 结构化压缩: {n_rounds} 轮 → 摘要 + {keep_recent} 轮, "
-                  f"~{before_tokens} → ~{after_tokens} tokens")
-            return compacted
-
-        # 2. LLM 摘要不可用/失败时：干净按整轮丢弃至目标容量（不做破坏语义的碎片改写）
-        prune_context_assembly_to_token_target(
-            assembly, target, self._estimate_messages_tokens,
-            tools=tools, min_rounds=2,
-            summarize_fn=self._summarize_tool_content,
-            keep_current_image=supports_vision,
-            count_round_tokens=self._estimate_messages_tokens,
-        )
-        pruned_body = [m for rnd in assembly.history_rounds for m in rnd]
-        n_dropped = n_rounds - len(assembly.history_rounds)
-        if n_dropped > 0:
-            history_lines = []
-            if tool_calls_history:
-                history_query_tools = self._history_query_tools()
-                op_history = [h for h in tool_calls_history
-                              if h['tool_name'] not in history_query_tools]
-                for h in op_history[-6:]:
-                    r = h.get('result', {})
-                    status = 'ok' if (isinstance(r, dict) and r.get('success')) else 'err'
-                    r_str = str(r.get('result', '') if isinstance(r, dict) else r)[:50]
-                    history_lines.append(f"  [{status}] {h['tool_name']}: {r_str}")
-
-            hint = (
-                f"[Compacted Context Summary]\n"
-                f"已自动压缩 {n_dropped} 个早期对话轮次以保持上下文窗口。"
-            )
-            if history_lines:
-                hint += '\n已完成的操作:\n' + '\n'.join(history_lines)
-            if state_suffix:
-                hint += state_suffix
-            hint += '\n请继续当前任务，不要提及此压缩。'
-            next_role = pruned_body[0].get('role') if pruned_body else None
-            note_msgs: List[Dict[str, Any]] = [{'role': 'user', 'content': hint}]
-            if next_role == 'user':
-                note_msgs.append({'role': 'assistant', 'content': '好的，继续执行当前任务。'})
-            result = self._sanitize_working_messages(leading_sys + note_msgs + pruned_body)
+            acknowledgement = '已掌握上述压缩交接上下文与当前进度，我将据此无缝继续。'
         else:
-            result = self._sanitize_working_messages(leading_sys + pruned_body)
+            prune_context_assembly_to_token_target(
+                assembly, target, self._estimate_messages_tokens,
+                tools=tools, min_rounds=2,
+                summarize_fn=self._summarize_tool_content,
+                keep_current_image=supports_vision,
+                count_round_tokens=self._estimate_messages_tokens,
+            )
+            history = [m for rnd in assembly.history_rounds for m in rnd]
+            dropped = n_rounds - len(assembly.history_rounds)
+            if dropped:
+                handover = (
+                    "[Compacted Context Summary]\n"
+                    f"已自动压缩 {dropped} 个早期对话轮次以保持上下文窗口。"
+                )
+                if tool_calls_history:
+                    queries = self._history_query_tools()
+                    edits = [h for h in tool_calls_history if h['tool_name'] not in queries]
+                    if edits:
+                        handover += '\n已完成的操作:'
+                    for edit in edits[-6:]:
+                        result = edit.get('result', {})
+                        status = 'ok' if isinstance(result, dict) and result.get('success') else 'err'
+                        value = result.get('result', '') if isinstance(result, dict) else result
+                        handover += f"\n  [{status}] {edit['tool_name']}: {str(value)[:50]}"
+                handover += state_suffix + '\n请继续当前任务，不要提及此压缩。'
+            acknowledgement = '好的，继续执行当前任务。'
 
-        after_tokens = self._estimate_messages_tokens(result, tools)
+        # A handover is conversation data. Never promote it to system instructions.
+        if handover:
+            leading_sys.append({'role': 'user', 'content': handover})
+            if history and history[0].get('role') == 'user':
+                leading_sys.append({'role': 'assistant', 'content': acknowledgement})
+        compacted = self._sanitize_working_messages(leading_sys + history)
+        after_tokens = self._estimate_messages_tokens(compacted, tools)
         if isinstance(meta_out, dict):
             meta_out.update({
                 'before_tokens': before_tokens,
                 'after_tokens': after_tokens,
                 'before_count': len(working_messages),
-                'after_count': len(result),
-                'used_llm': False,
+                'after_count': len(compacted),
+                'used_llm': bool(summary_text),
                 'usage': summary_usage,
                 'model': summary_model,
                 'provider': summary_provider,
             })
-        print(f"[AI Client] 🗜️ 干净整轮压缩: {n_rounds} 轮 → {len(assembly.history_rounds)} 轮, "
-              f"~{before_tokens} → ~{after_tokens} tokens (目标 {target})")
-        return result
+        method = 'LLM 结构化压缩' if summary_text else '干净整轮压缩'
+        print(f"[AI Client] {method}: ~{before_tokens} → ~{after_tokens} tokens (目标 {target})")
+        return compacted
 
     def _llm_summarize_history(self, working_messages: list,
                                 tool_calls_history: list,
@@ -3819,17 +3716,7 @@ class AIClient:
             sys_msg = working_messages[0] if working_messages[0].get('role') == 'system' else None
             body = working_messages[1:] if sys_msg else working_messages[:]
 
-            # 划分轮次
-            rounds = []
-            cur = []
-            for m in body:
-                if m.get('role') == 'user' and cur:
-                    rounds.append(cur)
-                    cur = []
-                cur.append(m)
-            if cur:
-                rounds.append(cur)
-
+            rounds = plan_context_rounds(body, 0).rounds
             n_rounds = len(rounds)
             if n_rounds < 4:
                 return working_messages  # 太少，不值得摘要
@@ -4466,99 +4353,30 @@ class AIClient:
         )
         headers = adapter.build_headers(api_key=api_key, provider=provider, stream=True)
         
-        print(f"[AI Client] Anthropic protocol: {api_url} model={model}")
-        
-        for attempt in range(self._max_retries):
-            if attempt:
-                yield {'type': 'attempt_reset'}
-            try:
-                with self._http_session.post(
-                    api_url,
-                    json=payload,
-                    headers=headers,
-                    stream=True,
-                    timeout=(10, self._chunk_timeout),
-                    proxies={'http': None, 'https': None}
-                ) as response:
-                    response.encoding = 'utf-8'
-                    print(f"[AI Client] Anthropic response status: {response.status_code}")
-                    
-                    if response.status_code != 200:
-                        error_chunk = self._stream_http_error(response, attempt)
-                        print(f"[AI Client] Anthropic error: {error_chunk['error']}")
-                        
-                        if response.status_code >= 500 and attempt < self._max_retries - 1:
-                            wait = self._retry_delay * (attempt + 1)
-                            print(f"[AI Client] Anthropic server error {response.status_code}, retrying in {wait}s...")
-                            time.sleep(wait)
-                            continue
-                        
-                        yield error_chunk
+        yield from self._stream_request(api_url, payload, headers, enable_thinking, anthropic=True)
+
+    def _read_anthropic_stream(self, response, enable_thinking):
+        parser = AnthropicStreamEventParser(self._parse_usage, enable_thinking)
+        calls = []
+        event_type = ''
+        for line in self._stream_lines(response):
+            if line.startswith('event:'):
+                event_type = line[6:].strip()
+            elif line.startswith('data:'):
+                for event in parser.process_event(event_type, line[5:].lstrip()):
+                    if event['type'] == 'tool_call':
+                        calls.append(event['tool_call'])
+                    elif event['type'] == 'done':
+                        if parser.has_open_tool_block:
+                            return {'type': 'error', 'error': 'Anthropic 工具块未完成'}
+                        return calls, event
+                    elif event['type'] == 'error':
+                        yield event
                         return
-                    
-                    # ── 解析 Anthropic SSE 事件流 ──
-                    event_parser = AnthropicStreamEventParser(self._parse_usage, enable_thinking)
-                    
-                    calls = []
-                    done = None
-                    event_type = ''
-                    for line in self._stream_lines(response):
-                        if line.startswith('event:'):
-                            event_type = line[6:].strip()
-                        elif line.startswith('data:'):
-                            for item in event_parser.process_event(event_type, line[5:].lstrip()):
-                                if item['type'] == 'tool_call':
-                                    calls.append(item['tool_call'])
-                                elif item['type'] == 'done':
-                                    done = item
-                                else:
-                                    yield item
-                                    if item['type'] == 'error':
-                                        return
-                            if done:
-                                break
-                            event_type = ''
-                    if self._stop_event.is_set():
-                        yield {'type': 'stopped', 'message': '用户停止了请求'}
-                        return
-                    if not done:
-                        if attempt + 1 < self._max_retries:
-                            time.sleep(self._retry_delay * (attempt + 1))
-                            continue
-                        yield {'type': 'error', 'error': 'Anthropic 流缺少 message_stop'}
-                        return
-                    if event_parser.has_open_tool_block:
-                        yield {'type': 'error', 'error': 'Anthropic 工具块未完成'}
-                        return
-                yield from self._finish_tool_stream(calls, done)
-                return
-                    
-            except requests.exceptions.Timeout:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay * (attempt + 1))
-                    continue
-                yield {"type": "error", "error": f"请求超时（已重试 {self._max_retries} 次）"}
-                return
-            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay * (attempt + 1))
-                    continue
-                yield {"type": "error", "error": f"连接错误: {str(e)}"}
-                return
-            except Exception as e:
-                err_str = str(e)
-                is_transient = any(k in err_str for k in (
-                    'InvalidChunkLength', 'ChunkedEncodingError',
-                    'Connection broken', 'IncompleteRead',
-                    'ConnectionReset', 'RemoteDisconnected',
-                ))
-                if is_transient and attempt < self._max_retries - 1:
-                    wait = self._retry_delay * (attempt + 1)
-                    print(f"[AI Client] Anthropic 连接中断 ({err_str[:80]}), {wait}s 后重试")
-                    time.sleep(wait)
-                    continue
-                yield {"type": "error", "error": f"请求失败: {err_str}"}
-                return
+                    else:
+                        yield event
+                event_type = ''
+        return 'Anthropic 流缺少 message_stop'
 
     def _chat_anthropic(self,
                         messages: List[Dict[str, Any]],
@@ -4581,27 +4399,7 @@ class AIClient:
         )
         headers = adapter.build_headers(api_key=api_key, provider=provider, stream=False)
         
-        for attempt in range(self._max_retries):
-            try:
-                response = self._http_session.post(
-                    api_url, json=payload, headers=headers,
-                    timeout=timeout, proxies={'http': None, 'https': None}
-                )
-                response.raise_for_status()
-                obj = response.json()
-                return adapter.normalize_response(obj, self._parse_usage)
-            except requests.exceptions.Timeout:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay)
-                    continue
-                return {'ok': False, 'error': '请求超时'}
-            except Exception as e:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay)
-                    continue
-                return {'ok': False, 'error': str(e)}
-        
-        return {'ok': False, 'error': '请求失败'}
+        return self._post_chat(api_url, payload, headers, timeout, adapter)
 
     # ============================================================
     # 流式传输 Chat
@@ -4829,259 +4627,173 @@ class AIClient:
             )
             return
         
-        api_url = self._get_api_url(provider, model)
-        
-        openai_messages = [
-            ({k: v for k, v in m.items() if k not in ('thinking_blocks', 'response_items')}
-             if isinstance(m, dict) and ('thinking_blocks' in m or 'response_items' in m) else m)
-            for m in messages
-        ]
+        payload = self._openai_payload(
+            messages, provider, model, temperature, max_tokens, tools, tool_choice, response_format,
+            stream=True, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+        )
+        headers = self._chat_headers(provider, api_key, stream=True)
+        yield from self._stream_request(self._get_api_url(provider, model), payload, headers, enable_thinking)
+
+    @staticmethod
+    def _openai_payload(messages, provider, model, temperature, max_tokens, tools, tool_choice,
+                        response_format, *, stream=False, enable_thinking=True, reasoning_effort=None):
         payload = {
             'model': model,
-            'messages': openai_messages,
-            'stream': True,
-            # 必须加 stream_options 才能在流式响应中获取 usage 统计
-            'stream_options': {'include_usage': True},
+            'messages': [
+                {k: v for k, v in m.items() if k not in ('thinking_blocks', 'response_items')}
+                if isinstance(m, dict) and ('thinking_blocks' in m or 'response_items' in m) else m
+                for m in messages
+            ],
         }
+        if stream:
+            payload.update(stream=True, stream_options={'include_usage': True})
         payload.update(normalize_openai_parameters(
             provider, model, temperature, max_tokens, enable_thinking, bool(tools), reasoning_effort,
         ))
         if response_format:
             payload['response_format'] = response_format
-        
-        # Duojie 中转：思考模式通过系统提示词中的 <think> 标签实现
-        # 经测试 thinking/reasoningEffort 参数对 Duojie API 无效（reasoning_tokens 始终为 0）
-        # 且 thinking 参数偶尔导致 403，因此不发送任何额外参数
-        
-        # DeepSeek / OpenAI prompt caching 自动启用（保持前缀稳定即可命中）
-        
-        # 工具调用（所有支持 function calling 的 provider 通用）
         if tools:
-            payload['tools'] = tools
-            payload['tool_choice'] = tool_choice
-        
-        # 构建请求头
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'text/event-stream',
-        }
-        
-        # Ollama 和无 Key 的 Custom 不需要 Authorization 头
-        if provider != 'ollama' and api_key:
+            payload.update(tools=tools, tool_choice=tool_choice)
+        return payload
+
+    @staticmethod
+    def _chat_headers(provider, api_key, stream=False):
+        headers = {'Content-Type': 'application/json'}
+        if stream:
+            headers['Accept'] = 'text/event-stream'
+        if api_key and (provider != 'ollama' or not stream):
             headers['Authorization'] = f'Bearer {api_key}'
-        
-        # OpenRouter 需要额外的请求头用于标识来源（参见 https://openrouter.ai/docs/quickstart）
         if provider == 'openrouter':
             headers['HTTP-Referer'] = 'https://github.com/Kazama-Suichiku/Houdini-Agent'
             headers['X-OpenRouter-Title'] = 'Houdini Agent'
-        
-        # 重试逻辑
-        print(f"[AI Client] Requesting {api_url} with model {model}")
+        return headers
+
+    @staticmethod
+    def _retry_temperature(payload, error):
+        message = error.lower()
+        if payload.get('temperature') != 1 and ('temperature' in message or 'only 1' in message):
+            payload['temperature'] = 1
+            return True
+        return False
+
+    def _stream_request(self, url, payload, headers, enable_thinking, *, anthropic=False):
+        """Share transport only. Each parser owns one attempt's protocol state."""
+        read = self._read_anthropic_stream if anthropic else self._read_openai_stream
         for attempt in range(self._max_retries):
             if attempt:
                 yield {'type': 'attempt_reset'}
+            retry = attempt + 1 < self._max_retries
             try:
                 with self._http_session.post(
-                    api_url,
-                    json=payload,
-                    headers=headers,
-                    stream=True,
-                    timeout=(10, self._chunk_timeout),  # (连接超时, 读取超时)
-                    proxies={'http': None, 'https': None}
+                    url, json=payload, headers=headers, stream=True,
+                    timeout=(10, self._chunk_timeout), proxies={'http': None, 'https': None},
                 ) as response:
-                    # 强制 UTF-8 编码（requests 对 text/event-stream 默认 ISO-8859-1，会导致中文乱码）
                     response.encoding = 'utf-8'
-                    print(f"[AI Client] Response status: {response.status_code}")
-                    
                     if response.status_code != 200:
-                        error_chunk = self._stream_http_error(response, attempt)
-                        print(f"[AI Client] Error: {error_chunk['error']}")
-                        
-                        # 5xx 服务端错误（502/503/529 等）可重试
-                        if response.status_code >= 500 and attempt < self._max_retries - 1:
-                            wait = self._retry_delay * (attempt + 1)
-                            print(f"[AI Client] Server error {response.status_code}, retrying in {wait}s...")
-                            time.sleep(wait)
-                            continue  # 重试
-                        
-                        # 某些模型（如 o1/o3/o4 等推理模型）只允许 temperature=1
-                        error_lower = error_chunk['error'].lower()
-                        if ('temperature' in error_lower or 'only 1' in error_lower) and payload.get('temperature') != 1:
-                            print(f"[AI Client] Model requires temperature=1, retrying...")
-                            payload['temperature'] = 1
+                        error = self._stream_http_error(response, attempt)
+                        if retry and response.status_code >= 500:
+                            time.sleep(self._retry_delay * (attempt + 1))
                             continue
-                        
-                        yield error_chunk
+                        if not anthropic and self._retry_temperature(payload, error['error']):
+                            continue
+                        yield error
                         return
-                    
-                    # 解析 SSE 流
-                    tool_calls_buffer = {}  # 缓存工具调用片段
-                    pending_usage = {}  # 收集 usage 数据
-                    last_finish_reason = None
-                    _got_reasoning = False  # 诊断：本轮是否收到 reasoning_content
-                    _enable_thinking = enable_thinking  # 闭包变量，供 _process_sse_line 使用
-                    
-                    def _process_sse_line(line):
-                        """处理单行 SSE data，返回要 yield 的 dict 列表"""
-                        nonlocal pending_usage, last_finish_reason, _got_reasoning
-                        results = []
-                        
-                        if not line.startswith('data: '):
-                            return results
-                        
-                        data_str = line[6:]
-                        
-                        if data_str.strip() == '[DONE]':
-                            _reason_tokens = pending_usage.get('reasoning_tokens', 0)
-                            print(f"[AI Client] Received [DONE], reasoning={'YES' if _got_reasoning else 'NO'}(tokens={_reason_tokens}), usage={pending_usage}")
-                            results.append({"type": "done", "finish_reason": last_finish_reason or "stop", "usage": pending_usage})
-                            return results
-                        
-                        try:
-                            data = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            return results
-                        
-                        if data.get('error'):
-                            return [{'type': 'error', 'error': str(data['error'])}]
-                        choices = data.get('choices', [])
-                        usage_data = data.get('usage')
-                        
-                        # usage-only chunk
-                        if usage_data:
-                            pending_usage = self._parse_usage(usage_data)
-                        
-                        if not choices:
-                            return results
-                        
-                        choice = choices[0]
-                        delta = choice.get('delta', {})
-                        finish_reason = choice.get('finish_reason')
-                        
-                        # 思考内容（仅在 enable_thinking=True 时显示）
-                        # 不同代理可能使用不同字段名：reasoning_content / thinking_content / reasoning
-                        # 统一拦截，Think 关闭时全部静默丢弃
-                        _thinking_text = (
-                            delta.get('reasoning_content')
-                            or delta.get('thinking_content')
-                            or delta.get('reasoning')
-                            or ''
-                        )
-                        if _thinking_text:
-                            if not _got_reasoning:
-                                _got_reasoning = True
-                                # 诊断：记录字段名以便排查
-                                _field = ('reasoning_content' if 'reasoning_content' in delta
-                                          else 'thinking_content' if 'thinking_content' in delta
-                                          else 'reasoning')
-                                print(f"[AI Client] 🧠 收到 {_field}（首个 chunk，len={len(_thinking_text)}，enable_thinking={_enable_thinking}）")
-                            if _enable_thinking:
-                                results.append({"type": "thinking", "content": _thinking_text})
-                        
-                        # 普通内容
-                        if 'content' in delta and delta['content']:
-                            results.append({"type": "content", "content": delta['content']})
-                        
-                        # 工具调用
-                        if delta.get('tool_calls'):
-                            for tc in delta['tool_calls']:
-                                idx = tc.get('index', 0)
-                                tc_id = tc.get('id', '')
-                                
-                                if tc_id and idx in tool_calls_buffer:
-                                    existing_id = tool_calls_buffer[idx].get('id', '')
-                                    if existing_id and existing_id != tc_id:
-                                        idx = max(tool_calls_buffer.keys()) + 1
-                                
-                                if idx not in tool_calls_buffer:
-                                    tool_calls_buffer[idx] = {
-                                        'id': tc_id,
-                                        'type': 'function',
-                                        'function': {'name': '', 'arguments': ''}
-                                    }
-                                
-                                if tc_id:
-                                    tool_calls_buffer[idx]['id'] = tc_id
-                                if 'function' in tc:
-                                    fn = tc['function']
-                                    if 'name' in fn and fn['name']:
-                                        tool_calls_buffer[idx]['function']['name'] = fn['name']
-                                    if 'arguments' in fn:
-                                        tool_calls_buffer[idx]['function']['arguments'] += fn['arguments']
-                                        # ★ 广播 tool_call 参数增量 → UI 流式预览
-                                        _tname = tool_calls_buffer[idx]['function'].get('name', '')
-                                        if _tname:
-                                            results.append({
-                                                "type": "tool_args_delta",
-                                                "index": idx,
-                                                "name": _tname,
-                                                "delta": fn['arguments'],
-                                                "accumulated": tool_calls_buffer[idx]['function']['arguments'],
-                                            })
-                        
-                        # finish_reason ends the choice; usage or a transport failure may still follow.
-                        if finish_reason:
-                            last_finish_reason = finish_reason
-                        
-                        return results
-                    
-                    done = None
-                    for line in self._stream_lines(response):
-                        for item in _process_sse_line(line):
-                            if item['type'] == 'done':
-                                done = item
-                            else:
-                                yield item
-                                if item['type'] == 'error':
-                                    return
-                        if done:
-                            break
+
+                    result = yield from read(response, enable_thinking)
+                    if result is None:
+                        return
                     if self._stop_event.is_set():
                         yield {'type': 'stopped', 'message': '用户停止了请求'}
                         return
-                    # Some compatible servers omit [DONE]. Only a clean EOF after
-                    # finish_reason can stand in for it; a read exception cannot.
-                    if not done and not last_finish_reason:
-                        if attempt + 1 < self._max_retries:
+                    if isinstance(result, str):
+                        if retry:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
-                        yield {'type': 'error', 'error': '流在 finish_reason / [DONE] 前中断'}
+                        yield {'type': 'error', 'error': result}
                         return
-                    if tool_calls_buffer and not last_finish_reason:
-                        yield {'type': 'error', 'error': '工具调用缺少 finish_reason'}
+                    if isinstance(result, dict):
+                        yield result
                         return
-                    done = done or {'type': 'done', 'finish_reason': last_finish_reason, 'usage': pending_usage}
-                calls = [tool_calls_buffer[idx] for idx in sorted(tool_calls_buffer)]
-                yield from self._finish_tool_stream(calls, done, split_arguments=True)
+                    calls, done = result
+                # Never publish a call until both the parser and transport have finished.
+                yield from self._finish_tool_stream(calls, done, split_arguments=not anthropic)
                 return
-                    
             except requests.exceptions.Timeout:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay * (attempt + 1))
-                    continue
-                yield {"type": "error", "error": f"请求超时（已重试 {self._max_retries} 次）"}
-                return
-            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay * (attempt + 1))
-                    continue
-                yield {"type": "error", "error": f"连接错误: {str(e)}"}
-                return
-            except Exception as e:
-                err_str = str(e)
-                # InvalidChunkLength / ChunkedEncodingError 等连接中断可重试
-                is_transient = any(k in err_str for k in (
-                    'InvalidChunkLength', 'ChunkedEncodingError',
-                    'Connection broken', 'IncompleteRead',
-                    'ConnectionReset', 'RemoteDisconnected',
+                message = f"请求超时（已重试 {self._max_retries} 次）"
+            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+                message = f"连接错误: {exc}"
+            except Exception as exc:
+                message = f"请求失败: {exc}"
+                retry = retry and any(k in str(exc) for k in (
+                    'InvalidChunkLength', 'ChunkedEncodingError', 'Connection broken',
+                    'IncompleteRead', 'ConnectionReset', 'RemoteDisconnected',
                 ))
-                if is_transient and attempt < self._max_retries - 1:
-                    wait = self._retry_delay * (attempt + 1)
-                    print(f"[AI Client] 连接中断 ({err_str[:80]}), {wait}s 后重试 ({attempt+1}/{self._max_retries})")
-                    time.sleep(wait)
-                    continue
-                yield {"type": "error", "error": f"请求失败: {err_str}"}
+            if not retry:
+                yield {'type': 'error', 'error': message}
                 return
+            time.sleep(self._retry_delay * (attempt + 1))
+
+    def _read_openai_stream(self, response, enable_thinking):
+        calls = {}
+        usage = {}
+        finish = None
+        for line in self._stream_lines(response):
+            if not line.startswith('data: '):
+                continue
+            raw = line[6:]
+            if raw.strip() == '[DONE]':
+                break
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if data.get('error'):
+                yield {'type': 'error', 'error': str(data['error'])}
+                return
+            if data.get('usage'):
+                usage = self._parse_usage(data['usage'])
+            if not data.get('choices'):
+                continue
+            choice = data['choices'][0]
+            delta = choice.get('delta', {})
+            reasoning = delta.get('reasoning_content') or delta.get('thinking_content') or delta.get('reasoning')
+            if enable_thinking and reasoning:
+                yield {'type': 'thinking', 'content': reasoning}
+            if delta.get('content'):
+                yield {'type': 'content', 'content': delta['content']}
+            for chunk in delta.get('tool_calls') or ():
+                index = chunk.get('index', 0)
+                call_id = chunk.get('id', '')
+                previous = calls.get(index, {}).get('id')
+                if call_id and previous and call_id != previous:
+                    index = max(calls) + 1
+                if index not in calls:
+                    calls[index] = {
+                        'id': call_id, 'type': 'function',
+                        'function': {'name': '', 'arguments': ''},
+                    }
+                if call_id:
+                    calls[index]['id'] = call_id
+                fn = calls[index]['function']
+                fragment = chunk.get('function', {})
+                if fragment.get('name'):
+                    fn['name'] = fragment['name']
+                if 'arguments' in fragment:
+                    fn['arguments'] += fragment['arguments']
+                    if fn['name']:
+                        yield {
+                            'type': 'tool_args_delta', 'index': index, 'name': fn['name'],
+                            'delta': fragment['arguments'], 'accumulated': fn['arguments'],
+                        }
+            # Usage can arrive after the choice ends. A read failure is never a clean EOF.
+            finish = choice.get('finish_reason') or finish
+        else:
+            if not finish:
+                return '流在 finish_reason / [DONE] 前中断'
+        if calls and not finish:
+            return {'type': 'error', 'error': '工具调用缺少 finish_reason'}
+        done = {'type': 'done', 'finish_reason': finish or 'stop', 'usage': usage}
+        return [calls[idx] for idx in sorted(calls)], done
 
     # ============================================================
     # 非流式 Chat（保留兼容性）
@@ -5108,41 +4820,6 @@ class AIClient:
         if not api_key and provider not in ('ollama', 'custom'):
             return {'ok': False, 'error': f'缺少 API Key'}
         
-        openai_messages = [
-            ({k: v for k, v in m.items() if k not in ('thinking_blocks', 'response_items')}
-             if isinstance(m, dict) and ('thinking_blocks' in m or 'response_items' in m) else m)
-            for m in messages
-        ]
-        payload = {
-            'model': model,
-            'messages': openai_messages,
-        }
-        payload.update(normalize_openai_parameters(
-            provider, model, temperature, max_tokens, True, bool(tools),
-        ))
-        if response_format:
-            payload['response_format'] = response_format
-        
-        # 注意：非流式 chat() 不包含 enable_thinking 参数，不做 think 模型映射
-        # 思考模式仅在流式 chat_stream() / agent_loop_stream() 中通过 enable_thinking 控制
-        
-        # DeepSeek / OpenAI prompt caching 自动启用
-        
-        if tools:
-            payload['tools'] = tools
-            payload['tool_choice'] = tool_choice
-        
-        headers = {
-            'Content-Type': 'application/json',
-        }
-        if api_key:
-            headers['Authorization'] = f'Bearer {api_key}'
-        
-        # OpenRouter 需要额外的请求头用于标识来源（参见 https://openrouter.ai/docs/quickstart）
-        if provider == 'openrouter':
-            headers['HTTP-Referer'] = 'https://github.com/Kazama-Suichiku/Houdini-Agent'
-            headers['X-OpenRouter-Title'] = 'Houdini Agent'
-        
         # ★ Anthropic 协议分支（非流式）
         if self._is_anthropic_protocol(provider, model):
             return self._chat_anthropic(
@@ -5152,6 +4829,7 @@ class AIClient:
                 timeout=timeout,
             )
 
+        headers = self._chat_headers(provider, api_key)
         if provider == 'of3d':
             payload = self._of3d_response_payload(
                 messages, model, max_tokens, tools, tool_choice, True, response_format)
@@ -5191,29 +4869,28 @@ class AIClient:
             finally:
                 meter.finish()
 
+        payload = self._openai_payload(
+            messages, provider, model, temperature, max_tokens, tools, tool_choice, response_format,
+        )
+        return self._post_chat(self._get_api_url(provider, model), payload, headers, timeout)
+
+    def _post_chat(self, url, payload, headers, timeout, adapter=None):
         for attempt in range(self._max_retries):
             try:
                 response = self._http_session.post(
-                    self._get_api_url(provider, model),
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout,
-                    proxies={'http': None, 'https': None}
+                    url, json=payload, headers=headers, timeout=timeout, proxies={'http': None, 'https': None},
                 )
-                if response.status_code != 200:
+                if not adapter and response.status_code != 200:
                     try:
-                        _err_json = response.json()
-                        _err_msg = _err_json.get('error', {}).get('message', response.text)
+                        error = response.json().get('error', {}).get('message', response.text)
                     except Exception:
-                        _err_msg = response.text
-                    # 某些模型（如 o1/o3/o4 等推理模型）只允许 temperature=1
-                    if ('temperature' in _err_msg.lower() or 'only 1' in _err_msg.lower()) and payload.get('temperature') != 1:
-                        print(f"[AI Client] Model requires temperature=1, retrying...")
-                        payload['temperature'] = 1
+                        error = response.text
+                    if self._retry_temperature(payload, error):
                         continue
                 response.raise_for_status()
                 obj = response.json()
-                
+                if adapter:
+                    return adapter.normalize_response(obj, self._parse_usage)
                 choice = obj.get('choices', [{}])[0]
                 message = choice.get('message', {})
                 

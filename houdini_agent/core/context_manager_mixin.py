@@ -8,6 +8,7 @@ from houdini_agent.ui.i18n import tr
 from houdini_agent.utils.token_optimizer import (
     compress_old_round_tool_results,
     flatten_context_rounds,
+    message_content_text,
     plan_context_rounds,
 )
 
@@ -79,84 +80,31 @@ class ContextManagerMixin:
 
     @staticmethod
     def _fix_message_alternation(messages: list) -> list:
-        """修复消息交替问题：合并连续的相同角色消息
-        
-        Cursor 风格消息格式支持：
-        - user → assistant(tool_calls) → tool → assistant → user（正常格式）
-        - 只合并连续的 user 或连续的 assistant（无 tool_calls 的）
-        - 不合并带 tool_calls 的 assistant 消息（它们需要对应的 tool 结果）
-        - tool 消息不参与合并
-        """
+        """Merge adjacent prose, keeping tool calls, results and system messages separate."""
         if not messages:
             return messages
-        
         fixed = [messages[0]]
         for msg in messages[1:]:
-            role = msg.get('role', '')
-            prev_role = fixed[-1].get('role', '')
-            
-            # tool 消息永不合并（它们通过 tool_call_id 关联到 assistant）
-            if role == 'tool' or prev_role == 'tool':
+            prev = fixed[-1]
+            role = msg.get('role')
+            if (role not in ('user', 'assistant') or role != prev.get('role')
+                    or role == 'assistant' and (prev.get('tool_calls') or msg.get('tool_calls'))):
                 fixed.append(msg)
                 continue
-            
-            # 带 tool_calls 的 assistant 消息不合并（API 格式要求独立）
-            if role == 'assistant' and msg.get('tool_calls'):
-                fixed.append(msg)
-                continue
-            if prev_role == 'assistant' and fixed[-1].get('tool_calls'):
-                fixed.append(msg)
-                continue
-            
-            if role == prev_role and role in ('user', 'assistant'):
-                # 合并连续的相同角色消息
-                prev_content = fixed[-1].get('content')
-                curr_content = msg.get('content')
-                
-                # ★ 多模态消息（content 是 list）不能直接用 + 拼接字符串
-                # 策略：如果任一 content 是 list，提取文字部分再合并
-                prev_text = prev_content
-                curr_text = curr_content
-                if isinstance(prev_content, list):
-                    prev_text = '\n'.join(
-                        p.get('text', '') for p in prev_content
-                        if isinstance(p, dict) and p.get('type') == 'text'
-                    ) or ''
-                if isinstance(curr_content, list):
-                    curr_text = '\n'.join(
-                        p.get('text', '') for p in curr_content
-                        if isinstance(p, dict) and p.get('type') == 'text'
-                    ) or ''
-                
-                prev_text = prev_text or ''
-                curr_text = curr_text or ''
-                
-                fixed[-1] = fixed[-1].copy()
-                
-                # 如果两边都是纯文本，直接拼接
-                # 如果任一方是多模态 list，保留最后一个的图片部分 + 合并文字
-                if isinstance(prev_content, list) or isinstance(curr_content, list):
-                    # 合并为多模态格式：保留所有 text 和 image_url
-                    merged_parts = []
-                    combined_text = (prev_text + '\n\n' + curr_text).strip()
-                    if combined_text:
-                        merged_parts.append({'type': 'text', 'text': combined_text})
-                    # 收集所有图片部分
-                    for src in (prev_content, curr_content):
-                        if isinstance(src, list):
-                            for part in src:
-                                if isinstance(part, dict) and part.get('type') == 'image_url':
-                                    merged_parts.append(part)
-                    fixed[-1]['content'] = merged_parts if merged_parts else combined_text
-                else:
-                    fixed[-1]['content'] = prev_text + '\n\n' + curr_text
-                
-                if 'thinking' in msg and msg['thinking']:
-                    prev_thinking = fixed[-1].get('thinking', '')
-                    fixed[-1]['thinking'] = (prev_thinking + '\n' + msg['thinking']).strip()
-            else:
-                fixed.append(msg)
-        
+
+            contents = (prev.get('content'), msg.get('content'))
+            text = '\n\n'.join(message_content_text(part) for part in contents)
+            merged = dict(prev, content=text)
+            if any(isinstance(part, list) for part in contents):
+                text = text.strip()
+                blocks = [{'type': 'text', 'text': text}] if text else []
+                for parts in contents:
+                    if isinstance(parts, list):
+                        blocks.extend(p for p in parts if isinstance(p, dict) and p.get('type') == 'image_url')
+                merged['content'] = blocks or text
+            if msg.get('thinking'):
+                merged['thinking'] = (prev.get('thinking', '') + '\n' + msg['thinking']).strip()
+            fixed[-1] = merged
         return fixed
 
     @staticmethod
