@@ -69,6 +69,7 @@ _DEPENDENCY = re.compile(
     re.I | re.ASCII)
 _STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
+_GROUP_WIRE = re.compile(r"(?:并且?|然后|再|\b(?:and|then)\b)\s*(?:连接\s*它们|connect\s+them)$", re.I | re.ASCII)
 _NUMBER = r"-?\d+(?:\.\d+)?"
 _ASSIGN = r"(?:\s*(?:为|=|[:：]|is\b)\s*|\s+)"
 _SIZE = re.compile(rf"(?<![a-z_])(?:尺寸|边长|size)(?:{_ASSIGN}|\s+(?:of|to)\s+|改为|改成)"
@@ -186,7 +187,11 @@ def _plan_intent(original, plain):
     body = _NOTE.sub("", TEST_LABEL.sub(" ", text))
     if _EXPLANATION.search(body):
         return "answer"
-    steps = [body] if _NODE_LIST.fullmatch(" ".join(body.split())) else _STEPS.split(body)
+    # Bind a trailing plural reference only to an explicit group in this
+    # command. Keep the complete text for gates, restrictions and dispatch.
+    wire = _GROUP_WIRE.search(body)
+    local_group = bool(wire and _independent_creation(body[:wire.start()], plural=True))
+    steps = [body] if local_group or _NODE_LIST.fullmatch(" ".join(body.split())) else _STEPS.split(body)
     for part in map(str.strip, steps):
         if not part:
             continue
@@ -211,7 +216,7 @@ def _plan_intent(original, plain):
             gated_action |= bool(_action_request(part[:gate.start()].strip(), has_target=verifying))
         elif fact:
             verifying = True
-        elif _action_request(part, has_target=verifying):
+        elif _action_request(part, has_target=verifying, local_group=local_group):
             action = True
         elif _PARAMETER_NOTE.fullmatch(part):
             parameter = True
@@ -429,12 +434,14 @@ _WIRE_TO = r"(?:连接到|[连接]到)"
 _ENDPOINT = r"\s*target(?:[\s的第个号口零一二三四五六七八九十0-9#:]|端口|输[入出]|索引|input|output|port)*"
 
 
-def _action_request(part, *, has_target):
+def _action_request(part, *, has_target, local_group=False):
     if _NEGATION.search(part) or _READ_ONLY.search(part):
         return False
     # Temporal modifiers bind the proposed edit, not a historical reference
     # in a separate clause. An unbound pronoun cannot supply a target.
-    if re.search(r"了$|[之以][前后]", part) or (not has_target and re.search(r"\bit\b|它们?", part, re.I)):
+    if not local_group and re.search(r"\bthem\b|它们", part, re.I) and _ACTIONS["wire"].search(part):
+        return False
+    if re.search(r"了$|[之以][前后]", part) or (not (has_target or local_group) and re.search(r"\bit\b|它们?", part, re.I)):
         return False
     return re.match(
         r"(?:现在|立即|马上|就|则)?(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|立即|马上|先|只|仅|直接|重新)?"
@@ -803,10 +810,12 @@ def _creation_count(command):
         return ("2" if number in ("two", "两", "二") else number), kind
 
 
-def _independent_creation(text):
+def _independent_creation(text, *, plural=False):
     visible = _NAME.sub(r"\1target", _PATH.sub(" target ", text))
     command = " ".join(visible.split()).rstrip(".!。！")
     count = _creation_count(re.sub(r" (?:in|under|at) target$", "", command.lower()))
+    if plural and count and count[0].lstrip("0") in ("", "1"):
+        return False
     return bool(_NODE_LIST.fullmatch(command) or (count and re.fullmatch(_NODE_NOUN, count[1], re.ASCII)))
 
 

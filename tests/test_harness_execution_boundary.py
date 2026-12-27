@@ -980,6 +980,60 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertEqual(self._node_request("A Grid and a Merge", confirm, paused=True,
                 budget=64000, tool="create_nodes_batch"), (False, False, 0))
 
+    def test_wiring_after_pause_needs_a_group_in_the_new_command(self):
+        from houdini_agent.core.turn_constraints import new_user_goal
+
+        stop = "撤销刚才的待办，不要继续操作。"
+        tool = "create_nodes_batch"
+
+        def pair(a, b):
+            return dict(nodes=[dict(type="null", id=k) for k in (a, b)],
+                        connections=[{"from": a, "to": b, "input": 0}])
+
+        for confirm in (False, True):
+            for text in ("请创建两个 Null 节点并连接它们", "Create two Null nodes and connect them"):
+                for budget in (8192, 64000):
+                    tab, request, load = self._idle_input(stop, confirm)
+                    tab._on_send()
+                    state = tab._sessions[tab._session_id]
+                    self.assertTrue(state["writes_paused"])
+                    tab.input_edit.toPlainText.return_value = text
+                    tab._on_send()
+                    self.assertNotIn("writes_paused", state)
+                    tab._agent_session_id = tab._session_id
+                    events = request(text, existing=True, options=dict(context_limit=budget))
+                    found = load(tool)
+                    exposure = tab._tool_exposure
+                    required = exposure.registry._expand_tool_dependencies({tool, "search_tool_contracts"})
+                    cost = exposure._counter([], tools=exposure._schemas(sorted(required)))
+                    self.assertEqual(found["success"], cost <= budget // 3)
+                    if not found["success"]:
+                        self.assertEqual(found["error_code"], "tool_schema_budget")
+                        tab._execute_tool_in_main_thread.assert_not_called()
+                        continue
+                    events.iteration(2)
+                    run = tab._execute_tool_with_todo
+                    self.assertTrue(run(tool, **pair("a", "b"))["success"])
+                    events.iteration(3)
+                    self.assertEqual(run(tool, **pair("left", "right"))["error_code"], "write_replay_blocked")
+                    tab._execute_tool_in_main_thread.assert_called_once_with(tool, pair("a", "b"))
+                    self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+            for text in ("连接它们", "仅连接它们", "Connect them", "先查看参数再连接它们",
+                         "创建一个 Null 并连接它们", "不要创建两个 Null 节点并连接它们",
+                         "Create 1 Null node and connect them", "创建两个 Null 并删除它们",
+                         "请创建两个 Null 节点并连接它们，等我批准", "创建两个 Null 并连接它们？",
+                         "Create two Null nodes and connect them after I approve"):
+                self.assertFalse(new_user_goal(text), text)
+                self.assertEqual(self._node_request(text, confirm, previous=stop, budget=64000,
+                    tool=tool, payload=pair("a", "b"))[1:], (False, 0), text)
+            for text in ("仅连接它们", "Connect them"):
+                self.assertEqual(self._node_request(text, confirm, previous=stop, budget=64000,
+                    tool="connect_nodes", payload=dict(from_path="/obj/a", to_path="/obj/b"))[1:], (False, 0))
+            self.assertEqual(self._node_request("创建两个 Null 节点，不要连接它们", confirm, previous=stop,
+                budget=64000, tool=tool, payload=pair("a", "b"))[-1], 0)
+        self.assertTrue(new_user_goal("新建 2 个 Grid 节点并且连接它们。"))
+        self.assertTrue(new_user_goal("Create a Null and a Grid and connect them"))
+
     def test_sized_box_list_checks_the_entire_batch_before_confirmation(self):
         from houdini_agent.core.turn_constraints import task_intent
         from houdini_agent.utils.ai_client import AIClient
