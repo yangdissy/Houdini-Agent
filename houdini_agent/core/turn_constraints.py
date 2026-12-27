@@ -76,12 +76,15 @@ _TARGET_NOTE = re.compile(
 _ASK_FIRST = re.compile(r"先(?:征得|问|询问)|请问我|\b(?:ask me|get my approval)\b", re.I)
 _GATED_LEAD = re.compile(
     r"^(?:请|先|应等|只在|只有|[等待]|收到|在|(?:only|after|once|wait|you can)\b)", re.I)
+_FIELD = r"(?:[trs][xyz]|scale|size|frame|帧|缩放|尺寸)"
+_NUMBER = r"-?\d+(?:\.\d+)?"
+_PARAMETER_NOTE = re.compile(rf"{_FIELD}(?:\s*(?:为|=|[:：]|is\b)\s*|\s+){_NUMBER}", re.I | re.ASCII)
 # A concrete scene comparison is a predicate for the agent to check, not
 # evidence of user approval. Preserve the full request for the agent.
 _PARAMETER_TEST = re.compile(
     r"^(?:如果|若|当|if |when )\s*(?:(?:当前|节点|参数|the |current |parameter )\s*)*"
-    r"(?:[trs][xyz]|scale|size|frame|帧|缩放|尺寸)\s*(?:is )?"
-    r"(?:[<>!=]=?|大于|小于|等于|为|above |below |greater than |less than )\s*-?\d+(?:\.\d+)?"
+    rf"{_FIELD}\s*(?:is )?"
+    rf"(?:[<>!=]=?|大于|小于|等于|为|above |below |greater than |less than )\s*{_NUMBER}"
     r"(?:时)?(?:[,， ]+|就|则|$)",
     re.I | re.ASCII)
 _DRAFT_REQUEST = re.compile(
@@ -160,6 +163,7 @@ def _plan_intent(original, plain):
     # can precede or follow the edit, but it cannot satisfy an external gate.
     parts = []
     verifying = approval = fulfilled = action = unclear = gated_action = asking = False
+    parameter = False
     # A temporal link is not evidence of completion, even when its left
     # side resembles a completed event after splitting the sentence.
     conditional = re.search(r"(?:之?后|以后|了)\s*再|等.{1,24}后", text)
@@ -192,6 +196,8 @@ def _plan_intent(original, plain):
             verifying = True
         elif _action_request(part, has_target=verifying):
             action = True
+        elif _PARAMETER_NOTE.fullmatch(part):
+            parameter = True
         elif not _TARGET_NOTE.fullmatch(part):
             # A denial of a specific other action is enforced by restrictions.
             # An unscoped "no" cannot be discarded as an incidental clause.
@@ -213,6 +219,8 @@ def _plan_intent(original, plain):
             return "confirm_plan"
         if action:
             return "edit"
+        if parameter:
+            return "query"  # Values alone cannot resume or retarget an earlier edit.
         if verifying or fulfilled:
             return "inspect"  # Still a valid task for a subsequent target correction.
         return ""
@@ -400,6 +408,10 @@ def new_user_goal(text, *, intent=None):
     return bool(other.strip(", ") and task_intent(other) == "edit")
 
 
+_WIRE_TO = r"(?:连接到|[连接]到)"
+_ENDPOINT = r"\s*target(?:[\s的第个号口零一二三四五六七八九十0-9#:]|端口|输[入出]|索引|input|output|port)*"
+
+
 def _action_request(part, *, has_target):
     if _NEGATION.search(part) or _READ_ONLY.search(part):
         return False
@@ -410,7 +422,9 @@ def _action_request(part, *, has_target):
     return re.match(
         r"(?:现在|立即|马上|就|则)?(?:(?:请|麻烦)你?)?(?:帮我|替我)?(?:现在|立即|马上|先|只|仅|直接|重新)?"
         r"(?:(?:使用|调用|用)\s*[a-z]+(?:_[a-z]+)+\s*)?(?:"
-        r"(?:重启|创建|新建|建(?=一|个)|添加|连[线接]|接[线到]|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
+        # 接到 also means receiving a future instruction. Bind it to node targets.
+        rf"(?:把|将)?{_ENDPOINT}{_WIRE_TO}{_ENDPOINT}\Z|"
+        r"(?:重启|创建|新建|建(?=一|个)|添加|连[线接]|接线|接到(?=\s*target)|删除?|保存|执行|设置|[修更]?改|调[整节]|移动|整理|搭建|"
         r"生成|构建|制作|编辑|修复|重?命名|复制|运行|记住)(?=\s*\S)|"
         r"(?:把|将|在|对|给).+?(?:改|设|调|移动|创建|新建|添加|删除|连接|连线))|"
         r"(?:now )?(?:please )?(?:now |immediately )?(?:restart|create|add|connect|delete|save|set|move|change|"
@@ -433,7 +447,7 @@ _READ_ONLY = re.compile(
 _VERBS = {
     "create": r"创建|新建|新增|生成|搭(?:建|网|图)|建(?:立|个|一|新|节点|网|图|$)|加(?:个|一|新|节点)|添加|复制|"
               r"create|creati|add|build|make|new nodes?|duplicate|copy",
-    "wire": r"接线|连线|连接|连到|接到|连上|接上|接起来|连起来|断开|断线|改线|布线|"
+    "wire": rf"接线|连线|{_WIRE_TO}|连接|连上|接上|接起来|连起来|断开|断线|改线|布线|"
             r"[连拉牵接](?:一?[根条])?线|[连接](?:这|那|一下|节点)|(?:重|改|动|更改)(?:现有)?(?:线路|输入|输出)|"
             r"[连接](?:$|在一起)|接入|串联|connect|wir(?:e|ing)|link|hook up|setinput",
     "delete": r"删除|删掉|移除|清空|销毁|删|delete|remove|destroy",

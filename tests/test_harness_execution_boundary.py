@@ -442,7 +442,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 "create_node", parent_path="/obj", node_type="geo")["success"], text)
         self.assertEqual(tab._execute_tool_in_main_thread.call_count, 8)
 
-    def _node_request(self, text, confirm, *, paused=False, stop=False, budget=8192, kind="box"):
+    def _node_request(self, text, confirm, *, paused=False, stop=False, budget=8192, kind="box",
+                      tool="create_node", payload=None, previous=None):
         """Use actual exposure, streaming reload and dispatch. Only the host is simulated."""
         from unittest.mock import Mock
         from houdini_agent.utils.ai_client import AIClient
@@ -450,6 +451,15 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab, request, _ = self._idle_input(text, confirm)
         state = tab._sessions[tab._session_id]
         state["writes_paused"] = paused
+        if previous:
+            tab.input_edit.toPlainText.return_value = previous
+            tab._on_send()
+            if tab._start_agent_run.called:
+                tab._agent_session_id = tab._session_id
+                request(previous, existing=True)
+                tab._agent_session_id = None
+                tab._start_agent_run.reset_mock()
+            tab.input_edit.toPlainText.return_value = text
         tab._on_send()
         tab._agent_session_id = tab._session_id
         events = request(text, options={"context_limit": budget}, existing=True)
@@ -462,20 +472,22 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             return stream.execute_round([("call_write_" + name, name, args, {})],
                 tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"][0]
 
-        initial = "create_node" in exposure.exposed_names()
-        loaded = call("search_tool_contracts", query="create_node", load=True, limit=1)
+        initial = tool in exposure.exposed_names()
+        loaded = call("search_tool_contracts", query=tool, load=True, limit=1)
         events.iteration(2)
-        available = "create_node" in exposure.exposed_names()
+        available = tool in exposure.exposed_names()
         self.assertEqual(loaded["success"], available, text)
         if stop:
             tab.client.request_stop = Mock()
             tab.input_edit.toPlainText.return_value = "取消这个任务"
             tab._on_send()
             tab.client.request_stop.assert_called_once()
-        result = call("create_node", parent_path="/obj/gui_fixture", node_type=kind, node_name="write")
+        args = payload or dict(parent_path="/obj/gui_fixture", node_type=kind, node_name="write")
+        result = call(tool, **args)
         count = tab._execute_tool_in_main_thread.call_count
         self.assertEqual(count, int(result["success"]), text)
         if count:
+            tab._execute_tool_in_main_thread.assert_called_once_with(tool, args)
             tab._agent_session_id = None
             tab._retry_last_request()
             tab._start_agent_run.assert_called_once()
@@ -791,6 +803,40 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 for suffix in ("，" + condition, "（" + condition + "）", " (" + condition + ")"):
                     text = goal + suffix
                     self.assertEqual(self._node_request(text, confirm), (False, False, 0), text)
+
+    def test_bound_wire_and_numeric_notes_resume_only_explicit_edits(self):
+        from houdini_agent.core.turn_constraints import new_user_goal, withdraws_task
+        wire = "请把 /obj/src 的输出端口 1 接到 /obj/dst 的输入端口 2"
+        ports = dict(tool="connect_nodes", payload=dict(from_path="/obj/src", to_path="/obj/dst",
+                                                       output_index=1, input_index=2))
+        box = dict(payload=dict(node_type="box", parameters={"size": 2}))
+        for confirm in (False, True):
+            for previous in ("暂停", "不要创建节点，也不要连线"):
+                for text, options in (
+                    (wire, ports), (wire.replace("接到", "连接到"), ports),
+                    ("/obj/src 输出1连到 /obj/dst 输入2", ports),
+                    ("创建一个盒子，尺寸为 2", box), ("Create a box, size 2", box),
+                    ("创建一个尺寸为 2 的盒子", box), ("Create a size 2 box", box),
+                    ("Create a sphere, scale = 1.25", dict(payload=dict(node_type="sphere", parameters={"scale": 1.25}))),
+                ):
+                    self.assertTrue(new_user_goal(text), text)
+                    self.assertEqual(self._node_request(text, confirm, previous=previous, **options)[1:],
+                                     (True, 1), text)
+            for text in ("尺寸为 2", "size 2", "tx=-3.5，继续"):
+                self.assertTrue(withdraws_task(text), text)
+                self.assertEqual(self._node_request(text, confirm, previous="创建盒子", **box),
+                                 (False, False, 0), text)
+            for text, options in (
+                (wire + "，等我同意", ports), ("不要" + wire[1:], ports), (wire + "吗？", ports),
+                ("“" + wire + "”", ports), ("接到通知后再" + wire, ports),
+                ("创建盒子，尺寸为 2，等通知", box), ("接到通知后再创建盒子，尺寸为 2", box),
+                ("Create a box, size 2 if approved", box), ("创建盒子，尺寸为 2 会怎样？", box),
+                ("‘创建盒子，尺寸为 2’", box), ("不要创建盒子，尺寸为 2", box),
+            ):
+                self.assertFalse(new_user_goal(text), text)
+                for paused in (False, True):
+                    self.assertEqual(self._node_request(text, confirm, paused=paused, **options)[2], 0, text)
+            self.assertEqual(self._node_request(wire, confirm, stop=True, **ports)[2], 0)
 
     def test_annotations_do_not_grant_consent_or_hide_a_clear_edit(self):
         edits = (
