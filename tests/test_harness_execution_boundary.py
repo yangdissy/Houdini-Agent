@@ -1524,6 +1524,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertFalse(preflight_proposals(batch, dict(user_message="Connect them")))
 
     def test_batch_references_stop_before_mode_and_undo_and_allow_correction(self):
+        from itertools import product
         from queue import Queue
         from unittest.mock import MagicMock, Mock
         from houdini_agent.core.houdini_main_thread_executor import HoudiniMainThreadExecutor
@@ -1535,7 +1536,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         bad = dict(parent_path="/obj/lab", nodes=nodes, connections=[{"from": "a", "to": "b"}])
         good = dict(bad, connections=[dict(src="left", dst="right", input=0)])
         self.assertEqual(set(preflight_proposals([(name, good), (name, bad)], None)), {0, 1})
-        for confirm in (False, True):
+        for confirm, guard in product((False, True), repeat=2):
             tab, request, load = self._offline_request()
             tab._confirm_mode = confirm
             request("Create two Null nodes and connect them")
@@ -1553,10 +1554,15 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             parent.createNode.side_effect = [left, right]
             undo, redo = ["old"], ["redo"]
             host.setUpdateMode.side_effect = lambda *_: redo.clear()
-            host.undos.beginGroup.side_effect = undo.append
+
+            def begin_group(label):
+                undo.append(label)
+                redo.clear()
+
+            host.undos.beginGroup.side_effect = begin_group
             executor = HoudiniMainThreadExecutor(Mock(), Mock(), Queue())
             executor._tool_semantics = Mock(return_value=dict(mutating=True, undo=True,
-                                                               cook_triggering=True, cook_before_read=False))
+                                                               cook_triggering=guard, cook_before_read=False))
             mcp = client.HoudiniMCP()
 
             def dispatch(tool, payload):
@@ -1573,12 +1579,26 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 self.assertEqual(direct["error"], error)
                 self.assertEqual(direct["failed_count"], 1)
                 self.assertEqual(dispatch(name, bad)["execution_stage"], "not_started")
+                run = tab._execute_tool_with_todo
+                duplicates = nodes + [dict(type="null", id="left")]
+                for payload, key in (
+                    (dict(nodes=duplicates), "left"),
+                    (dict(good, nodes=duplicates), "left"),
+                    (dict(nodes=nodes + [dict(type="null", name="right")], connections=[]), "right"),
+                    (dict(nodes=[dict(type="null"), dict(type="null", id="node_1")]), "node_1"),
+                ):
+                    ok, error = mcp.create_network(dict(payload, parent_path="/obj/lab"))
+                    self.assertFalse(ok)
+                    direct = mcp.execute_tool(name, payload)
+                    self.assertEqual(direct["error"], error)
+                    self.assertEqual(direct["failed_items"], [dict(node_id=key, reason="id 在 nodes 内重复")])
+                    self.assertEqual(dispatch(name, payload)["execution_stage"], "not_started")
+                    self.assertEqual(run(name, **payload)["error_code"], "policy_denied")
                 host.undos.group.assert_not_called()
                 self.assertTrue(mcp.create_network(dict(good, dry_run=True))[0])
                 implicit = dict(good, nodes=[dict(name="left", type="null"), dict(type="null")],
                                 connections=[dict(src="left", dst="node_2")], dry_run=True)
                 self.assertTrue(mcp.execute_tool(name, implicit)["success"])
-                run = tab._execute_tool_with_todo
                 blocked = tab._execute_tools_batch_in_main_thread([(name, good), (name, bad)])
                 blocked.append(run(name, **bad))
                 self.assertTrue(all(r["execution_stage"] == "not_started" for r in blocked))
@@ -1594,6 +1614,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 right.setInput.assert_called_once_with(0, left)
                 self.assertEqual(parent.createNode.call_count, 2)
                 self.assertEqual(len(undo), 2)
+                self.assertEqual(host.setUpdateMode.called, guard)
                 self.assertEqual(redo, [])
                 renamed = dict(bad, nodes=[dict(type="null", id=k) for k in ("a", "b")])
                 self.assertEqual(run(name, **renamed)["error_code"], "write_replay_blocked")

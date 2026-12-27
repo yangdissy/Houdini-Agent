@@ -21,7 +21,8 @@ from typing import Any, Optional, Dict, List, Tuple
 from pathlib import Path
 from houdini_agent.utils.mcp.capabilities import build_tool_dispatch
 from houdini_agent.utils.batch_connections import (
-    batch_limit_error, batch_node_id, connection_reference_errors, endpoints, preflight_connections, validation_message,
+    batch_limit_error, batch_node_id, connection_reference_errors, endpoints, failed_item,
+    preflight_connections, register_batch_id, validation_message,
 )
 from houdini_agent.utils.undo_guard import (
     capture_parameter, check_references, creation_state, deletion_guard, internal_wires,
@@ -3418,10 +3419,7 @@ class HoudiniMCP:
             validated_types.append(f"{desired_cat.name()}/{resolved}")
 
             # id 重复检查
-            if node_id in valid_ids:
-                validation_errors.append(f"{label} id 在 nodes 内重复")
-            else:
-                valid_ids[node_id] = None
+            register_batch_id(node_id, valid_ids, validation_errors)
 
             # 显式 name 与父网络下已有节点重名 → 报错
             wanted_name = spec.get("name")
@@ -5887,15 +5885,7 @@ class HoudiniMCP:
                     line = line.strip()
                     if not line.startswith("- "):
                         continue
-                    entry = line[2:].strip()
-                    # 尝试提取 [node_id] 前缀
-                    node_id = ""
-                    reason = entry
-                    if entry.startswith("[") and "]" in entry:
-                        end = entry.index("]")
-                        node_id = entry[1:end]
-                        reason = entry[end + 1:].strip()
-                    failed_items.append({"node_id": node_id, "reason": reason})
+                    failed_items.append(failed_item(line[2:].strip()))
             if failed_items:
                 result["failed_items"] = failed_items
                 result["failed_count"] = len(failed_items)
