@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from .plan_runtime import PlanQualityGate, PlanRuntime
+from .tool_schemas import _boolean, _choice, _integer, _string, _string_array, _tool
 from ..core.task_evidence import CHECK_SCHEMA, describe_checks, validate_checks
 
 
@@ -561,336 +562,189 @@ class PlanManager:
 # Plan 工具定义（OpenAI Function Calling 格式）
 # ======================================================================
 
-PLAN_TOOL_CREATE = {
-    "type": "function",
-    "function": {
-        "name": "create_plan",
-        "description": (
-            "Create a structured, engineering-grade execution plan for the user to review. "
-            "The plan is displayed as an interactive card with DAG flow diagram. "
-            "The user must confirm before execution begins.\n"
-            "CRITICAL REQUIREMENTS:\n"
-            "1. Group steps by SUBSYSTEM, not by individual node. One step = one complete logical "
-            "subsystem (e.g. 'scatter system: Grid+Scatter+CopyToPoints+Box'). Prefer batch tools "
-            "when applicable. Analysis, layout and verification steps do not require node creation.\n"
-            "2. Declare actual depends_on; independent root steps may use []. Missing dependencies "
-            "on non-first steps produce a quality warning, not an invented linear dependency.\n"
-            "3. Plans with 3+ steps should use phases for logical grouping; omissions produce quality warnings.\n"
-            "4. Describe concrete targets, relevant paths and applicable parameters or checks.\n"
-            "5. steps.tools must list the exact Houdini tool names. Prefer batch tools "
-            "(create_nodes_batch, batch_set_parameters, layout_nodes) over per-node tools.\n"
-            "6. depends_on drives the execution DAG. Unknown dependencies and cycles are rejected.\n"
-            "For node-building tasks, avoid per-node steps; merge related work into subsystems. "
-            "For non-building tasks architecture is optional. For large networks include only the affected portion."
-        ),
-        "parameters": {
+def _object_array(description, properties, required):
+    return {
+        "type": "array",
+        "description": description,
+        "items": {
             "type": "object",
+            "properties": properties,
+            "required": required,
+        },
+    }
+
+
+PLAN_TOOL_CREATE = _tool(
+    "create_plan",
+    description=(
+        "Create a structured, engineering-grade execution plan for the user to review. "
+        "The plan is displayed as an interactive card with DAG flow diagram. "
+        "The user must confirm before execution begins.\n"
+        "CRITICAL REQUIREMENTS:\n"
+        "1. Group steps by SUBSYSTEM, not by individual node. One step = one complete logical "
+        "subsystem (e.g. 'scatter system: Grid+Scatter+CopyToPoints+Box'). Prefer batch tools "
+        "when applicable. Analysis, layout and verification steps do not require node creation.\n"
+        "2. Declare actual depends_on; independent root steps may use []. Missing dependencies "
+        "on non-first steps produce a quality warning, not an invented linear dependency.\n"
+        "3. Plans with 3+ steps should use phases for logical grouping; omissions produce quality warnings.\n"
+        "4. Describe concrete targets, relevant paths and applicable parameters or checks.\n"
+        "5. steps.tools must list the exact Houdini tool names. Prefer batch tools "
+        "(create_nodes_batch, batch_set_parameters, layout_nodes) over per-node tools.\n"
+        "6. depends_on drives the execution DAG. Unknown dependencies and cycles are rejected.\n"
+        "For node-building tasks, avoid per-node steps; merge related work into subsystems. "
+        "For non-building tasks architecture is optional. For large networks include only the affected portion."
+    ),
+    properties={
+        "title": _string("Plan title (concise, describes the goal)"),
+        "overview": _string("Brief overview of the plan approach"),
+        "acceptance_checks": CHECK_SCHEMA,
+        "complexity": _choice(["low", "medium", "high"], "Overall complexity assessment"),
+        "estimated_total_operations": _integer("Estimated total number of tool operations across all steps"),
+        "phases": _object_array(
+            "Recommended for 3+ steps. Group steps into logical phases and cover all step ids. Missing phases or coverage produce quality warnings.",
+            properties={
+                "name": _string("Phase name, e.g. 'Phase 1: Base Geometry'"),
+                "step_ids": _string_array("List of step IDs belonging to this phase"),
+            },
+            required=["name", "step_ids"],
+        ),
+        "steps": _object_array(
+            "Ordered list of execution steps with detailed breakdown",
+            properties={
+                "id": _string("Unique step ID, e.g. 'step-1'"),
+                "title": _string("Short step title for display"),
+                "description": _string("Detailed description including specific node paths, parameter names and values"),
+                "sub_steps": _string_array("Atomic sub-operations within this step"),
+                "tools": _string_array("Houdini tools to use in this step"),
+                "depends_on": _string_array(
+                    "Ids of actual prerequisite steps. Use [] for independent roots. "
+                    "Unknown ids and cycles are rejected; non-first empty dependencies produce a quality warning."
+                ),
+                "expected_result": _string("Verifiable expected outcome after this step completes"),
+                "risk": _choice(["low", "medium", "high"], "Risk level of this step"),
+                "estimated_operations": _integer("Estimated number of tool operations in this step"),
+                "fallback": _string("Fallback strategy if the primary approach fails"),
+                "notes": _string("Technical notes or important considerations"),
+            },
+            required=["id", "title", "description", "tools", "expected_result"],
+        ),
+        "architecture": {
+            "type": "object",
+            "description": (
+                "Optional for analysis, layout, and other non-building tasks. For node-building tasks, "
+                "describe the affected target network, not every existing node in a large scene. "
+                "This is a design blueprint, not the execution steps. Without it the UI shows the step DAG."
+            ),
             "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Plan title (concise, describes the goal)",
-                },
-                "overview": {
-                    "type": "string",
-                    "description": "Brief overview of the plan approach",
-                },
-                "acceptance_checks": CHECK_SCHEMA,
-                "complexity": {
-                    "type": "string",
-                    "enum": ["low", "medium", "high"],
-                    "description": "Overall complexity assessment",
-                },
-                "estimated_total_operations": {
-                    "type": "integer",
-                    "description": "Estimated total number of tool operations across all steps",
-                },
-                "phases": {
-                    "type": "array",
-                    "description": "Recommended for 3+ steps. Group steps into logical phases and cover all step ids. Missing phases or coverage produce quality warnings.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string",
-                                "description": "Phase name, e.g. 'Phase 1: Base Geometry'",
-                            },
-                            "step_ids": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "List of step IDs belonging to this phase",
-                            },
-                        },
-                        "required": ["name", "step_ids"],
+                "nodes": _object_array(
+                    "Nodes in the affected portion of the target network",
+                    properties={
+                        "id": _string("Unique node identifier (use the actual node name, e.g. 'grid1', 'mountain1')"),
+                        "label": _string("Display label (node type or descriptive name, e.g. 'Grid SOP', 'Mountain', 'Scatter')"),
+                        "type": _choice(
+                            ["sop", "obj", "mat", "vop", "rop", "dop", "lop", "cop", "chop", "out", "subnet", "null", "other"],
+                            "Houdini node category for visual styling",
+                        ),
+                        "group": _string("Logical group name for visual grouping (e.g. 'Terrain', 'Scatter System', 'Materials')"),
+                        "is_new": _boolean("True if this node will be created by the plan; false if it already exists"),
+                        "params": _string("Key parameters to set (brief, e.g. 'Height=2, Noise=Perlin')"),
                     },
-                },
-                "steps": {
-                    "type": "array",
-                    "description": "Ordered list of execution steps with detailed breakdown",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {
-                                "type": "string",
-                                "description": "Unique step ID, e.g. 'step-1'",
-                            },
-                            "title": {
-                                "type": "string",
-                                "description": "Short step title for display",
-                            },
-                            "description": {
-                                "type": "string",
-                                "description": "Detailed description including specific node paths, parameter names and values",
-                            },
-                            "sub_steps": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "Atomic sub-operations within this step",
-                            },
-                            "tools": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "Houdini tools to use in this step",
-                            },
-                            "depends_on": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "Ids of actual prerequisite steps. Use [] for independent roots. Unknown ids and cycles are rejected; non-first empty dependencies produce a quality warning.",
-                            },
-                            "expected_result": {
-                                "type": "string",
-                                "description": "Verifiable expected outcome after this step completes",
-                            },
-                            "risk": {
-                                "type": "string",
-                                "enum": ["low", "medium", "high"],
-                                "description": "Risk level of this step",
-                            },
-                            "estimated_operations": {
-                                "type": "integer",
-                                "description": "Estimated number of tool operations in this step",
-                            },
-                            "fallback": {
-                                "type": "string",
-                                "description": "Fallback strategy if the primary approach fails",
-                            },
-                            "notes": {
-                                "type": "string",
-                                "description": "Technical notes or important considerations",
-                            },
-                        },
-                        "required": ["id", "title", "description", "tools", "expected_result"],
+                    required=["id", "label", "type"],
+                ),
+                "connections": _object_array(
+                    "Connections between nodes (output → input)",
+                    properties={
+                        "from": _string("Source node ID"),
+                        "to": _string("Destination node ID"),
+                        "label": _string("Optional connection label (e.g. input index or semantic label like 'template')"),
                     },
+                    required=["from", "to"],
+                ),
+                "groups": _object_array(
+                    "Visual grouping of nodes into logical sections",
+                    properties={
+                        "name": _string("Group display name (e.g. 'Terrain Generation', 'Scatter System')"),
+                        "node_ids": _string_array("Node IDs belonging to this group"),
+                        "color": _string("Optional hint color for the group (e.g. 'blue', 'green', 'purple')"),
+                    },
+                    required=["name", "node_ids"],
+                ),
+            },
+            "required": ["nodes", "connections"],
+        },
+    },
+    required=["title", "overview", "steps"],
+)
+
+PLAN_TOOL_UPDATE_STEP = _tool(
+    "update_plan_step",
+    description=(
+        "Update the status of a plan step. Call this BEFORE starting a step "
+        "(status='running') and AFTER completing it (status='done', 'error' or 'blocked'). "
+        "Use blocked for missing prerequisites and supply a reason for blocked/error. "
+        "Terminal steps cannot be restarted. Evidence references are checked for provenance, "
+        "not acceptance: success of a tool call does not prove expected_result."
+    ),
+    properties={
+        "step_id": _string("The step ID to update, e.g. 'step-1'"),
+        "status": _choice(["running", "done", "error", "blocked"], "New status for the step"),
+        "result_summary": _string("Brief result summary; a non-empty reason is required for error or blocked."),
+        "evidence_refs": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "Optional current-session references. References are checked, not proof of acceptance. No references leaves acceptance unverified.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["operation_receipt", "result"]},
+                    "ref": _string("request_ref or result_ref returned by a tool"),
                 },
-                "architecture": {
-                    "type": "object",
-                    "description": (
-                        "Optional for analysis, layout, and other non-building tasks. For node-building tasks, "
-                        "describe the affected target network, not every existing node in a large scene. "
-                        "This is a design blueprint, not the execution steps. Without it the UI shows the step DAG."
+                "required": ["kind", "ref"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    required=["step_id", "status"],
+)
+
+
+PLAN_TOOL_ASK_QUESTION = _tool(
+    "ask_question",
+    description=(
+        "Ask the user clarifying questions during planning. "
+        "Use this when information is insufficient, ambiguous, or when multiple "
+        "significantly different implementation approaches exist. "
+        "Not available during plan execution: the plan confirmation already authorizes the work. "
+        "Ask at most 1-2 key questions per call. Do not over-ask."
+    ),
+    properties={
+        "questions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "description": "List of questions to ask (max 2)",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": _string("Unique question ID, e.g. 'q1'"),
+                    "prompt": _string("The question text to display"),
+                    "options": _object_array(
+                        "Selectable options for this question",
+                        properties={
+                            "id": _string("Option ID"),
+                            "label": _string("Option display text"),
+                        },
+                        required=["id", "label"],
                     ),
-                    "properties": {
-                        "nodes": {
-                            "type": "array",
-                            "description": "Nodes in the affected portion of the target network",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": {
-                                        "type": "string",
-                                        "description": "Unique node identifier (use the actual node name, e.g. 'grid1', 'mountain1')",
-                                    },
-                                    "label": {
-                                        "type": "string",
-                                        "description": "Display label (node type or descriptive name, e.g. 'Grid SOP', 'Mountain', 'Scatter')",
-                                    },
-                                    "type": {
-                                        "type": "string",
-                                        "enum": ["sop", "obj", "mat", "vop", "rop", "dop", "lop", "cop", "chop", "out", "subnet", "null", "other"],
-                                        "description": "Houdini node category for visual styling",
-                                    },
-                                    "group": {
-                                        "type": "string",
-                                        "description": "Logical group name for visual grouping (e.g. 'Terrain', 'Scatter System', 'Materials')",
-                                    },
-                                    "is_new": {
-                                        "type": "boolean",
-                                        "description": "True if this node will be created by the plan; false if it already exists",
-                                    },
-                                    "params": {
-                                        "type": "string",
-                                        "description": "Key parameters to set (brief, e.g. 'Height=2, Noise=Perlin')",
-                                    },
-                                },
-                                "required": ["id", "label", "type"],
-                            },
-                        },
-                        "connections": {
-                            "type": "array",
-                            "description": "Connections between nodes (output → input)",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "from": {
-                                        "type": "string",
-                                        "description": "Source node ID",
-                                    },
-                                    "to": {
-                                        "type": "string",
-                                        "description": "Destination node ID",
-                                    },
-                                    "label": {
-                                        "type": "string",
-                                        "description": "Optional connection label (e.g. input index or semantic label like 'template')",
-                                    },
-                                },
-                                "required": ["from", "to"],
-                            },
-                        },
-                        "groups": {
-                            "type": "array",
-                            "description": "Visual grouping of nodes into logical sections",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": {
-                                        "type": "string",
-                                        "description": "Group display name (e.g. 'Terrain Generation', 'Scatter System')",
-                                    },
-                                    "node_ids": {
-                                        "type": "array",
-                                        "items": {"type": "string"},
-                                        "description": "Node IDs belonging to this group",
-                                    },
-                                    "color": {
-                                        "type": "string",
-                                        "description": "Optional hint color for the group (e.g. 'blue', 'green', 'purple')",
-                                    },
-                                },
-                                "required": ["name", "node_ids"],
-                            },
-                        },
-                    },
-                    "required": ["nodes", "connections"],
+                    "allow_multiple": _boolean("If true, user can select multiple options (checkbox). Default false (radio)."),
+                    "allow_free_text": _boolean("If true, show a free text input for custom answer. Default false."),
                 },
+                "required": ["id", "prompt", "options"],
             },
-            "required": ["title", "overview", "steps"],
         },
     },
-}
-
-PLAN_TOOL_UPDATE_STEP = {
-    "type": "function",
-    "function": {
-        "name": "update_plan_step",
-        "description": (
-            "Update the status of a plan step. Call this BEFORE starting a step "
-            "(status='running') and AFTER completing it (status='done', 'error' or 'blocked'). "
-            "Use blocked for missing prerequisites and supply a reason for blocked/error. "
-            "Terminal steps cannot be restarted. Evidence references are checked for provenance, "
-            "not acceptance: success of a tool call does not prove expected_result."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "step_id": {
-                    "type": "string",
-                    "description": "The step ID to update, e.g. 'step-1'",
-                },
-                "status": {
-                    "type": "string",
-                    "enum": ["running", "done", "error", "blocked"],
-                    "description": "New status for the step",
-                },
-                "result_summary": {
-                    "type": "string",
-                    "description": "Brief result summary; a non-empty reason is required for error or blocked.",
-                },
-                "evidence_refs": {
-                    "type": "array",
-                    "maxItems": 20,
-                    "description": "Optional current-session references. References are checked, not proof of acceptance. No references leaves acceptance unverified.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "kind": {"type": "string", "enum": ["operation_receipt", "result"]},
-                            "ref": {"type": "string", "description": "request_ref or result_ref returned by a tool"},
-                        },
-                        "required": ["kind", "ref"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["step_id", "status"],
-        },
-    },
-}
-
-
-PLAN_TOOL_ASK_QUESTION = {
-    "type": "function",
-    "function": {
-        "name": "ask_question",
-        "description": (
-            "Ask the user clarifying questions during planning. "
-            "Use this when information is insufficient, ambiguous, or when multiple "
-            "significantly different implementation approaches exist. "
-            "Not available during plan execution: the plan confirmation already authorizes the work. "
-            "Ask at most 1-2 key questions per call. Do not over-ask."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "questions": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 2,
-                    "description": "List of questions to ask (max 2)",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {
-                                "type": "string",
-                                "description": "Unique question ID, e.g. 'q1'",
-                            },
-                            "prompt": {
-                                "type": "string",
-                                "description": "The question text to display",
-                            },
-                            "options": {
-                                "type": "array",
-                                "description": "Selectable options for this question",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": {
-                                            "type": "string",
-                                            "description": "Option ID",
-                                        },
-                                        "label": {
-                                            "type": "string",
-                                            "description": "Option display text",
-                                        },
-                                    },
-                                    "required": ["id", "label"],
-                                },
-                            },
-                            "allow_multiple": {
-                                "type": "boolean",
-                                "description": "If true, user can select multiple options (checkbox). Default false (radio).",
-                            },
-                            "allow_free_text": {
-                                "type": "boolean",
-                                "description": "If true, show a free text input for custom answer. Default false.",
-                            },
-                        },
-                        "required": ["id", "prompt", "options"],
-                    },
-                },
-            },
-            "required": ["questions"],
-        },
-    },
-}
+    required=["questions"],
+)
 
 
 # ======================================================================

@@ -46,6 +46,28 @@ class CoreToolContractTest(unittest.TestCase):
             params = schema["function"]["parameters"]
             self.assertTrue(set(params["required"]).issubset(params["properties"]))
 
+    def test_shared_schema_builders_preserve_order_and_constraints(self):
+        from houdini_agent.core.task_evidence import CHECK_SCHEMA
+        from houdini_agent.utils.plan_manager import PlanManager
+
+        create, update, ask = [tool["function"]["parameters"] for tool in PlanManager.get_plan_tools()]
+        self.assertEqual(list(create), ["type", "properties", "required"])
+        self.assertIs(create["properties"]["acceptance_checks"], CHECK_SCHEMA)
+        steps = create["properties"]["steps"]
+        self.assertEqual(list(steps), ["type", "description", "items"])
+        self.assertEqual(steps["items"]["required"], ["id", "title", "description", "tools", "expected_result"])
+        self.assertEqual(steps["items"]["properties"]["depends_on"]["items"], {"type": "string"})
+        self.assertEqual(update["properties"]["status"]["enum"], ["running", "done", "error", "blocked"])
+        self.assertIs(update["properties"]["evidence_refs"]["items"]["additionalProperties"], False)
+        options = ask["properties"]["questions"]["items"]["properties"]["options"]
+        self.assertEqual(options["items"]["required"], ["id", "label"])
+
+        fx = self.registry.get_meta("build_fx_study").schema["function"]["parameters"]
+        self.assertEqual(list(fx), ["type", "additionalProperties", "properties", "required"])
+        self.assertIs(fx["additionalProperties"], False)
+        self.assertEqual(fx["required"], [])
+        self.assertEqual(fx["properties"]["versions"]["maxItems"], 3)
+
     def test_tool_schema_names_match_registry_names(self):
         declared = [schema["function"]["name"] for schema in HOUDINI_TOOLS]
         registered = [entry["name"] for entry in self.registry.list_all()]

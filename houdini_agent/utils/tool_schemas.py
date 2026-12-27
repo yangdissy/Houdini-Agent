@@ -12,12 +12,21 @@ def _function(name, description, parameters):
     }
 
 
-def _tool(name, description, properties, required=()):
-    return _function(name, description, {
-        "type": "object",
-        "properties": properties,
-        "required": list(required),
-    })
+def _tool(name, description, properties, required=(), *, additional_properties=None):
+    parameters = {"type": "object"}
+    if additional_properties is not None:
+        parameters["additionalProperties"] = additional_properties
+    parameters["properties"] = properties
+    parameters["required"] = list(required)
+    return _function(name, description, parameters)
+
+
+def _choice(values, description):
+    return {"type": "string", "enum": values, "description": description}
+
+
+def _string_array(description):
+    return {"type": "array", "items": {"type": "string"}, "description": description}
 
 
 def _string(description):
@@ -95,17 +104,15 @@ def core_tool_schemas():
             description="【新建节点时优先使用】创建新的 Wrangle 节点并设置 VEX 代码。这是解决几何处理问题的首选方式。⚠️ 仅用于创建全新节点——若目标节点已存在（如选中的 pointwrangle1），必须改用 set_node_parameter 修改其 snippet 参数，而非创建新节点。",
             properties={
                 "vex_code": _string("VEX 代码内容。常用语法：@P（位置）, @N（法线）, @Cd（颜色）, @pscale（点大小）, addpoint(), addprim(), addvertex() 等"),
-                "wrangle_type": {
-                    "type": "string",
-                    "enum": ["attribwrangle", "pointwrangle", "primitivewrangle", "volumewrangle", "vertexwrangle", "popwrangle", "gaswrangle", "channelwrangle"],
-                    "description": "Wrangle 类型（可选）。留空时工具会根据 parent_path 所在网络自动选择：SOP→attribwrangle，DOP→popwrangle，CHOP→channelwrangle，LOP→attribwrangle。仅在需要覆盖默认时才显式指定（如 SOP 里的 pointwrangle/volumewrangle，DOP 里的 gaswrangle）。"
-                },
+                "wrangle_type": _choice(
+                    ["attribwrangle", "pointwrangle", "primitivewrangle", "volumewrangle", "vertexwrangle", "popwrangle", "gaswrangle", "channelwrangle"],
+                    "Wrangle 类型（可选）。留空时工具会根据 parent_path 所在网络自动选择：SOP→attribwrangle，DOP→popwrangle，CHOP→channelwrangle，LOP→attribwrangle。仅在需要覆盖默认时才显式指定（如 SOP 里的 pointwrangle/volumewrangle，DOP 里的 gaswrangle）。",
+                ),
                 "node_name": _string("节点名称（可选）"),
-                "run_over": {
-                    "type": "string",
-                    "enum": ["Points", "Vertices", "Primitives", "Detail", "Numbers"],
-                    "description": "运行模式（与 Houdini class 一致）：Points=2（点，默认）, Vertices=3, Primitives=1, Detail=0（全局）, Numbers=4（指定迭代次数）"
-                },
+                "run_over": _choice(
+                    ["Points", "Vertices", "Primitives", "Detail", "Numbers"],
+                    "运行模式（与 Houdini class 一致）：Points=2（点，默认）, Vertices=3, Primitives=1, Detail=0（全局）, Numbers=4（指定迭代次数）",
+                ),
                 "parent_path": _string("父网络路径（可选，留空使用当前网络）")
             },
             required=["vex_code"],
@@ -156,13 +163,13 @@ def core_tool_schemas():
                 "node_path": _string("目标节点的完整 Houdini 路径"),
                 "name": _string("内部参数名，只允许字母、数字和下划线且不能以数字开头"),
                 "label": _string("界面显示标签"),
-                "parameter_type": {"type": "string", "enum": ["float", "int", "toggle", "string", "menu", "vector2", "vector3", "vector4", "color"], "description": "参数类型"},
+                "parameter_type": _choice(["float", "int", "toggle", "string", "menu", "vector2", "vector3", "vector4", "color"], "参数类型"),
                 "default": {"description": "默认值；数值/布尔/字符串按类型传入，vector 和 color 使用数字数组"},
                 "minimum": {"type": "number", "description": "可选最小值"},
                 "maximum": {"type": "number", "description": "可选最大值"},
                 "size": {"type": "integer", "enum": [3, 4], "description": "color 分量数量，默认 3"},
-                "menu_items": {"type": "array", "items": {"type": "string"}, "description": "menu token 列表"},
-                "menu_labels": {"type": "array", "items": {"type": "string"}, "description": "menu 显示标签；省略时使用 token"},
+                "menu_items": _string_array("menu token 列表"),
+                "menu_labels": _string_array("menu 显示标签；省略时使用 token"),
                 "replace": _boolean("同名参数存在时是否替换，默认 false")
             },
             required=["node_path", "name", "label", "parameter_type"],
@@ -247,11 +254,7 @@ def core_tool_schemas():
                 "node_path": _string("节点完整路径，如 '/obj/geo1/copy1'"),
                 "param_name": _string("标量参数名。tuple 参数请用分量名（如 tx 而非 t）"),
                 "expression": _string("表达式字符串，如 'ch(\"../box1/sizex\")'、'$F'、'fit01(@P.x, 0, 1)'"),
-                "language": {
-                    "type": "string",
-                    "enum": ["hscript", "python"],
-                    "description": "表达式语言，默认 hscript。ch()/$F 等用 hscript；写 Python 表达式时用 python"
-                }
+                "language": _choice(["hscript", "python"], "表达式语言，默认 hscript。ch()/$F 等用 hscript；写 Python 表达式时用 python")
             },
             required=["node_path", "param_name", "expression"],
         ),
@@ -395,7 +398,7 @@ def core_tool_schemas():
             description="验证节点网络常见问题：节点 errors/warnings、必需输入缺失、孤立节点、display/render 节点列表。用于建网或改线后的收尾检查；可指定 node_paths 或 root_path。",
             properties={
                 "root_path": _string("验证根路径，默认 '/obj'"),
-                "node_paths": {"type": "array", "items": {"type": "string"}, "description": "可选，只验证指定节点列表"},
+                "node_paths": _string_array("可选，只验证指定节点列表"),
                 "expected_connections": {"type": "array", "minItems": 1, "maxItems": 50,
                     "description": "Read back these final wires without cooking. Use actual absolute node paths; omitted ports default to 0.",
                     "items": {"type": "object", "properties": {
@@ -454,7 +457,7 @@ def core_tool_schemas():
             description="按关键词搜索 Houdini 可用节点类型，返回类型名 + 描述。\n\n何时用：你已经有一个关键词（如 'scatter'、'rbd'、'copy'），想列出所有名字含该词的节点。\n何时不用：不知道节点叫什么 → 用 semantic_search_nodes；知道节点名想看详细信息 → run_skill('get_node_card', ...)。",
             properties={
                 "keyword": _string("搜索关键词，如 'scatter', 'copy'"),
-                "category": {"type": "string", "enum": ["sop", "obj", "dop", "vop", "cop", "all"], "description": "节点类别，默认 'all'"},
+                "category": _choice(["sop", "obj", "dop", "vop", "cop", "all"], "节点类别，默认 'all'"),
                 "limit": _integer("最大结果数，默认 10")
             },
             required=["keyword"],
@@ -464,7 +467,7 @@ def core_tool_schemas():
             description="用自然语言描述想做的操作，反查对应节点类型。\n\n何时用：你不知道节点叫什么、只能描述意图，如 '在表面分布点'、'复制物体到点上'、'按距离衰减选择'。\n何时不用：已经有关键词 → 用 search_node_types。",
             properties={
                 "description": _string("用自然语言描述你想要的功能，如 '在表面分布点'、'复制物体到点上'、'创建噪波变形'"),
-                "category": {"type": "string", "enum": ["sop", "obj", "dop", "vop", "all"], "description": "节点类别，默认 'sop'"}
+                "category": _choice(["sop", "obj", "dop", "vop", "all"], "节点类别，默认 'sop'")
             },
             required=["description"],
         ),
@@ -497,11 +500,7 @@ def core_tool_schemas():
                 "max_sample_points": _integer("点/primitive 抽样数量，默认 50，最大 500；设为 0 可只取统计信息"),
                 "include_attributes": _boolean("是否返回 point/primitive/vertex/detail 属性 schema，默认 true"),
                 "include_groups": _boolean("是否返回 point/primitive group 名称，默认 true"),
-                "sample_attributes": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要抽样读取的属性名，如 ['P', 'Cd', 'N']；留空默认读取 P"
-                },
+                "sample_attributes": _string_array("要抽样读取的属性名，如 ['P', 'Cd', 'N']；留空默认读取 P"),
                 "sample_primitives": _boolean("是否同时抽样 primitive 类型和属性，默认 false")
             },
             required=["node_path"],
@@ -511,7 +510,7 @@ def core_tool_schemas():
             description="分页读取 SOP 输出中的 point number 和指定属性。结果有硬上限并返回 truncated/next_start；用于精确抽样，概览应使用 get_geometry_summary。",
             properties={
                 "node_path": _string("SOP 节点或几何容器路径"),
-                "attributes": {"type": "array", "items": {"type": "string"}, "description": "要读取的 point 属性名，如 ['P', 'Cd']"},
+                "attributes": _string_array("要读取的 point 属性名，如 ['P', 'Cd']"),
                 "start": _integer("起始偏移，默认 0"),
                 "count": _integer("本页数量，默认 100，最大 500"),
                 "group": _string("可选 point group 名"),
@@ -524,7 +523,7 @@ def core_tool_schemas():
             description="分页读取 SOP 输出中的 primitive number、类型和指定属性。结果有硬上限并返回 truncated/next_start；用于精确抽样，概览应使用 get_geometry_summary。",
             properties={
                 "node_path": _string("SOP 节点或几何容器路径"),
-                "attributes": {"type": "array", "items": {"type": "string"}, "description": "要读取的 primitive 属性名，如 ['name', 'material']"},
+                "attributes": _string_array("要读取的 primitive 属性名，如 ['name', 'material']"),
                 "start": _integer("起始偏移，默认 0"),
                 "count": _integer("本页数量，默认 100，最大 500"),
                 "group": _string("可选 primitive group 名"),
@@ -547,7 +546,7 @@ def core_tool_schemas():
             "set_update_mode",
             description="agent 工具，不是 Houdini 原生 API：持久设置当前 hip 的 Houdini Update Mode。仅当用户明确要求持续 Auto/Manual 时使用；批次验证必须改用 temporary_auto_validate_geometry 或带 node_path 的 check_errors。Confirm Mode 下此持久状态变更需要确认。",
             properties={
-                "mode": {"type": "string", "enum": ["auto", "manual"], "description": "目标更新模式：auto=Auto/AlwaysUpdate，manual=Manual"}
+                "mode": _choice(["auto", "manual"], "目标更新模式：auto=Auto/AlwaysUpdate，manual=Manual")
             },
             required=["mode"],
         ),
@@ -567,7 +566,7 @@ def core_tool_schemas():
             properties={
                 "node_path": _string("提供 stage 的 LOP 节点路径，如 '/stage/OUT'"),
                 "prim_path": _string("USD prim path，如 '/World/geo'"),
-                "attribute_names": {"type": "array", "items": {"type": "string"}, "description": "可选属性过滤；留空读取有界属性列表"},
+                "attribute_names": _string_array("可选属性过滤；留空读取有界属性列表"),
                 "max_attributes": _integer("最大属性数，默认 100，最大 500"),
                 "max_metadata": _integer("最大 metadata 数，默认 100，最大 500"),
                 "max_prim_stack": _integer("最大 prim stack 项数，默认 100，最大 500"),
@@ -629,11 +628,11 @@ def core_tool_schemas():
             "build_pdg_expression",
             description="生成受白名单约束的 PDG 表达式文本，不读取或修改 PDG graph，不触发 cook。表达式需要在有效 work item 上下文中使用。",
             properties={
-                "kind": {"type": "string", "enum": ["attribute"], "description": "表达式种类；首版支持 attribute"},
+                "kind": _choice(["attribute"], "表达式种类；首版支持 attribute"),
                 "name": _string("PDG 属性名，仅允许标识符字符"),
-                "value_type": {"type": "string", "enum": ["int", "float", "string"], "description": "属性值类型，默认 string"},
+                "value_type": _choice(["int", "float", "string"], "属性值类型，默认 string"),
                 "index": _integer("保留的非负文件索引，attribute 类型忽略，默认 0"),
-                "syntax": {"type": "string", "enum": ["hscript"], "description": "表达式语法，首版仅支持 hscript"}
+                "syntax": _choice(["hscript"], "表达式语法，首版仅支持 hscript")
             },
             required=["kind", "name"],
         ),
@@ -651,11 +650,7 @@ def core_tool_schemas():
             "batch_set_parameters",
             description="批量修改多个节点的参数。类似 search_replace，可以在多个节点中同时修改某个参数。",
             properties={
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "节点路径列表"
-                },
+                "node_paths": _string_array("节点路径列表"),
                 "param_name": _string("参数名"),
                 "value": {
                     "type": ["string", "number", "boolean", "array"],
@@ -679,7 +674,7 @@ def core_tool_schemas():
             "undo_redo",
             description="执行撤销或重做操作。",
             properties={
-                "action": {"type": "string", "enum": ["undo", "redo"], "description": "操作类型"}
+                "action": _choice(["undo", "redo"], "操作类型")
             },
             required=["action"],
         ),
@@ -715,11 +710,7 @@ def core_tool_schemas():
             description="拉取节点的完整长文档（支持分页）。\n\n⚠️ 谨慎使用：此工具可能耗时较久（需加载/解析完整帮助文档、可能触发在线降级请求），仅在确有必要时调用。优先用更快的 run_skill('get_node_card', ...)。\n\n何时用：run_skill('get_node_card', ...) 的参数列表不够、需要看 examples / parameter group / 完整说明文本。\n何时不用：只想知道连接和参数 → run_skill('get_node_card', ...)（一次返回，更快）。\n\n降级路径：本地帮助 → SideFX 在线 → 节点类型摘要 → search_houdini_help 全文兜底。",
             properties={
                 "node_type": _string("节点类型名称"),
-                "category": {
-                    "type": "string",
-                    "enum": ["sop", "obj", "dop", "vop", "cop", "rop"],
-                    "description": "节点类别，默认 'sop'"
-                },
+                "category": _choice(["sop", "obj", "dop", "vop", "cop", "rop"], "节点类别，默认 'sop'"),
                 "page": _integer("页码（从1开始）。首次查询不传或传1，如果返回结果提示有更多页，传入对应页码查看后续内容")
             },
             required=["node_type"],
@@ -793,11 +784,7 @@ def core_tool_schemas():
             properties={
                 "todo_id": _string("任务唯一 ID，如 'step1', 'task_create_box'"),
                 "text": _string("任务描述"),
-                "status": {
-                    "type": "string",
-                    "enum": ["pending", "in_progress", "done", "error"],
-                    "description": "任务状态，默认 pending"
-                }
+                "status": _choice(["pending", "in_progress", "done", "error"], "任务状态，默认 pending")
             },
             required=["todo_id", "text"],
         ),
@@ -806,11 +793,7 @@ def core_tool_schemas():
             description="更新 Todo 任务状态。每完成一个步骤必须立即调用此工具标记为 done，不要等到最后统一标记。",
             properties={
                 "todo_id": _string("要更新的任务 ID"),
-                "status": {
-                    "type": "string",
-                    "enum": ["pending", "in_progress", "done", "error"],
-                    "description": "新状态"
-                }
+                "status": _choice(["pending", "in_progress", "done", "error"], "新状态")
             },
             required=["todo_id", "status"],
         ),
@@ -847,16 +830,11 @@ def core_tool_schemas():
             description="自动布局节点位置。仅在以下两种情况下调用：1) 用户明确要求整理/排列节点；2) 即将调用 create_network_box 之前（NetworkBox.fitAroundContents() 依赖节点位置）。注意：必须通过 node_paths 指定要布局的节点，不要省略 node_paths——省略会触发 layoutChildren() 重排整个网络中所有节点，破坏用户已有的手动布局。支持布局策略：auto（智能选择）、tidy（推荐，美观拓扑布局：主链垂直、分支左右展开、多输入节点形成清晰汇合）、native（Houdini 原生布局）、columns（tidy 的兼容别名）。",
             properties={
                 "network_path": _string("父网络路径（如 /obj/geo1）。留空则使用当前活跃网络。"),
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要布局的节点完整路径列表。强烈建议传入新建节点的路径，避免影响已有节点的手动布局。仅在用户明确要求整理整个网络时才省略此参数。"
-                },
-                "method": {
-                    "type": "string",
-                    "enum": ["auto", "tidy", "native", "columns"],
-                    "description": "布局方法。tidy=推荐的美观拓扑布局（自定义 DAG 分层+碰撞检测），native=Houdini 原生 layoutChildren/moveToGoodPosition（对新建节点最自然），auto=智能选择，columns=tidy 的兼容别名。默认 auto。"
-                },
+                "node_paths": _string_array("要布局的节点完整路径列表。强烈建议传入新建节点的路径，避免影响已有节点的手动布局。仅在用户明确要求整理整个网络时才省略此参数。"),
+                "method": _choice(
+                    ["auto", "tidy", "native", "columns"],
+                    "布局方法。tidy=推荐的美观拓扑布局（自定义 DAG 分层+碰撞检测），native=Houdini 原生 layoutChildren/moveToGoodPosition（对新建节点最自然），auto=智能选择，columns=tidy 的兼容别名。默认 auto。",
+                ),
                 "spacing": {
                     "type": "number",
                     "description": "节点间距倍率，默认 1.0。增大则节点间距更宽松。"
@@ -868,16 +846,8 @@ def core_tool_schemas():
             description="Dry-run 预览 layout_nodes 会把节点移到哪里，不实际移动。返回每个节点的旧坐标、新坐标和是否检测到重叠，供 AI 确认后再调用 layout_nodes 执行。",
             properties={
                 "network_path": _string("父网络路径（如 /obj/geo1）。留空则使用当前活跃网络。"),
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要预览布局的节点完整路径列表。"
-                },
-                "method": {
-                    "type": "string",
-                    "enum": ["auto", "tidy", "native", "columns"],
-                    "description": "要预览的布局方法，与 layout_nodes 参数相同。默认 tidy。"
-                },
+                "node_paths": _string_array("要预览布局的节点完整路径列表。"),
+                "method": _choice(["auto", "tidy", "native", "columns"], "要预览的布局方法，与 layout_nodes 参数相同。默认 tidy。"),
                 "spacing": {
                     "type": "number",
                     "description": "节点间距倍率，默认 1.0。"
@@ -891,16 +861,11 @@ def core_tool_schemas():
                 "parent_path": _string("父网络路径（如 /obj/geo1）。留空则使用当前活跃网络。"),
                 "name": _string("NetworkBox 名称（如 input_stage, deform_stage）。留空则自动生成。"),
                 "comment": _string("注释文字，显示在 NetworkBox 标题栏上，描述这组节点的功能（如 '数据输入与基础几何', '噪波变形处理'）。"),
-                "color_preset": {
-                    "type": "string",
-                    "enum": ["input", "processing", "deform", "output", "simulation", "utility"],
-                    "description": "颜色预设: input(蓝/输入), processing(绿/处理), deform(橙/变形), output(红/输出), simulation(紫/模拟), utility(灰/辅助)。"
-                },
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要加入 box 的节点完整路径列表。创建后会自动调整 box 大小以包围这些节点。"
-                }
+                "color_preset": _choice(
+                    ["input", "processing", "deform", "output", "simulation", "utility"],
+                    "颜色预设: input(蓝/输入), processing(绿/处理), deform(橙/变形), output(红/输出), simulation(紫/模拟), utility(灰/辅助)。",
+                ),
+                "node_paths": _string_array("要加入 box 的节点完整路径列表。创建后会自动调整 box 大小以包围这些节点。")
             },
         ),
         _tool(
@@ -909,11 +874,7 @@ def core_tool_schemas():
             properties={
                 "parent_path": _string("父网络路径（如 /obj/geo1）。留空则使用当前活跃网络。"),
                 "box_name": _string("目标 NetworkBox 的名称。"),
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要添加的节点完整路径列表。"
-                },
+                "node_paths": _string_array("要添加的节点完整路径列表。"),
                 "auto_fit": _boolean("是否自动调整 box 大小以包围所有节点。默认 true。")
             },
             required=["box_name", "node_paths"],
@@ -950,11 +911,10 @@ def core_tool_schemas():
             description="搜索长期记忆库。当你需要回忆过去的经验、用户偏好、踩坑记录、调试思路、常用命令时调用此工具。可按用途分类过滤。返回的记忆含置信度，仅供参考。",
             properties={
                 "query": _string("搜索关键词或问题描述"),
-                "category": {
-                    "type": "string",
-                    "enum": ["preference", "command", "debug", "pitfall", "workflow", "knowledge", "user_profile", "general"],
-                    "description": "按用途分类过滤（可选）"
-                },
+                "category": _choice(
+                    ["preference", "command", "debug", "pitfall", "workflow", "knowledge", "user_profile", "general"],
+                    "按用途分类过滤（可选）",
+                ),
                 "top_k": _integer("返回条数，默认5，最大10")
             },
             required=["query"],
@@ -983,161 +943,139 @@ def core_tool_schemas():
                 "node_path": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}
             }, "required": ["node_path", "x", "y"], "additionalProperties": False},
         ),
-        _function(
+        _tool(
             "build_fx_study",
+            additional_properties=False,
             description="创建独立可编辑的动画 SOP 初版。爆炸、烟、扬尘生成体积，水花和火星生成粒子。无动态解算，保留原网络。",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "reference_timing": {
+            properties={
+                "reference_timing": {
+                    "type": "object",
+                    "description": "从有时间标注的参考视频读出的有效片段时长和可选火焰持续秒数，按当前 HIP FPS 自动换算。不可从单张静帧推断。",
+                    "properties": {"duration_seconds": {"type": "number"}, "flame_seconds": {"type": "number"}},
+                    "required": ["duration_seconds"],
+                },
+                "effect": {"type": "string", "enum": ["explosion", "smoke", "dust", "spray", "sparks"]},
+                "controls": _fx_controls(),
+                "base_path": _string("用已生成的 /obj 对象当前静态控制制作新版本，保留原版，新版本隐藏。与 effect 二选一。"),
+                "versions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "按顺序生成 1–3 个不同版本，可分别传 controls 覆盖风格默认值。",
+                    "items": {
                         "type": "object",
-                        "description": "从有时间标注的参考视频读出的有效片段时长和可选火焰持续秒数，按当前 HIP FPS 自动换算。不可从单张静帧推断。",
-                        "properties": {"duration_seconds": {"type": "number"}, "flame_seconds": {"type": "number"}},
-                        "required": ["duration_seconds"],
-                    },
-                    "effect": {"type": "string", "enum": ["explosion", "smoke", "dust", "spray", "sparks"]},
-                    "controls": _fx_controls(),
-                    "base_path": _string("用已生成的 /obj 对象当前静态控制制作新版本，保留原版，新版本隐藏。与 effect 二选一。"),
-                    "versions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 3,
-                        "description": "按顺序生成 1–3 个不同版本，可分别传 controls 覆盖风格默认值。",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "style": {"type": "string", "enum": ["base", "impact", "heavy", "rolling"]},
-                                "controls": _fx_controls(),
-                            },
+                        "properties": {
+                            "style": {"type": "string", "enum": ["base", "impact", "heavy", "rolling"]},
+                            "controls": _fx_controls(),
                         },
                     },
                 },
-                "required": [],
             },
         ),
-        _function(
+        _tool(
             "preview_fx_versions",
+            additional_properties=False,
             description="比较 build_fx_study 生成的 1–3 个对象。最多 12 个帧，固定局部 XY 投影，弹出可播放的点代理预览，向模型发送最多四帧的对比图。不能验证遮挡或渲染质量。",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "node_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
-                    "frames": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 12},
-                },
-                "required": ["node_paths"],
+            properties={
+                "node_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
+                "frames": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 12},
             },
+            required=["node_paths"],
         ),
-        _function(
+        _tool(
             "revise_fx_layer",
+            additional_properties=False,
             description="导演反馈局部试改。生成的 FX 对象创建隐藏新版本。其他已计算纯点 SOP 仅支持指定点组的位置独立分支。保留原输出。局部 X 左右、Y 地面，boundary 分界，softness 羽化。offset_x/y 位移，spread 原点水平缩放，gain 层强度，blend_frames 两端缓入缓出。",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "node_path": {"type": "string"},
-                    "feedback": _string("完整原始意见和保留项"),
-                    "point_group": _string("已有纯点 SOP 必填，先核实组和元素对应关系"),
-                    "edits": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 4,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "layer": {"type": "string", "enum": ["smoke", "flame", "sparks", "spray"]},
-                                "region": {"type": "string", "enum": ["all", "right", "left", "ground"]},
-                                "from_frame": {"type": "number"},
-                                "to_frame": {"type": "number"},
-                                "blend_frames": {"type": "number"},
-                                "offset_x": {"type": "number"},
-                                "offset_y": {"type": "number"},
-                                "spread": {"type": "number"},
-                                "gain": {"type": "number"},
-                                "boundary": {"type": "number"},
-                                "softness": {"type": "number"},
-                            },
-                            "required": ["layer", "from_frame", "to_frame"],
+            properties={
+                "node_path": {"type": "string"},
+                "feedback": _string("完整原始意见和保留项"),
+                "point_group": _string("已有纯点 SOP 必填，先核实组和元素对应关系"),
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "layer": {"type": "string", "enum": ["smoke", "flame", "sparks", "spray"]},
+                            "region": {"type": "string", "enum": ["all", "right", "left", "ground"]},
+                            "from_frame": {"type": "number"},
+                            "to_frame": {"type": "number"},
+                            "blend_frames": {"type": "number"},
+                            "offset_x": {"type": "number"},
+                            "offset_y": {"type": "number"},
+                            "spread": {"type": "number"},
+                            "gain": {"type": "number"},
+                            "boundary": {"type": "number"},
+                            "softness": {"type": "number"},
                         },
+                        "required": ["layer", "from_frame", "to_frame"],
                     },
                 },
-                "required": ["node_path", "feedback", "edits"],
             },
+            required=["node_path", "feedback", "edits"],
         ),
-        _function(
+        _tool(
             "preview_fx_motion",
+            additional_properties=False,
             description="Compare 2-3 keyframes or set playblast=true for 2-12 frames (4 per line, short ranges consecutive, play=true opens a flipbook) from preflight-safe SOPs or isolated bgeo File SOPs. Up to three rows total. No solver recook. Supply the active range or explicit frames. temporary_auto requires explicit consent and may trigger other pending cooks. Prefer isolated File SOPs.",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "node_paths": {"type": "array", "items": {"type": "string"}},
-                    "frames": {"type": "array", "items": {"type": "integer"}},
-                    "frame_range": {"type": "array", "items": {"type": "integer"}},
-                    "views": {"type": "array", "items": {"type": "string", "enum": ["front", "side", "perspective"]}},
-                    "play": {"type": "boolean"},
-                    "playblast": {"type": "boolean"},
-                    "temporary_auto": {"type": "boolean"},
-                },
-                "required": ["node_paths"],
+            properties={
+                "node_paths": {"type": "array", "items": {"type": "string"}},
+                "frames": {"type": "array", "items": {"type": "integer"}},
+                "frame_range": {"type": "array", "items": {"type": "integer"}},
+                "views": {"type": "array", "items": {"type": "string", "enum": ["front", "side", "perspective"]}},
+                "play": {"type": "boolean"},
+                "playblast": {"type": "boolean"},
+                "temporary_auto": {"type": "boolean"},
             },
+            required=["node_paths"],
         ),
-        _function(
+        _tool(
             "fx_versions",
+            additional_properties=False,
             description="Manage artist-approved SOP output and wired inputs. Approve or release only on explicit artist instructions. Fork adds a downstream Null. Restore switches display only. Use original node_path even for release after renaming.",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "action": {"type": "string", "enum": ["status", "approve", "fork", "restore", "release"]},
-                    "node_path": {"type": "string"},
-                },
-                "required": ["action"],
+            properties={
+                "action": {"type": "string", "enum": ["status", "approve", "fork", "restore", "release"]},
+                "node_path": {"type": "string"},
             },
+            required=["action"],
         ),
-        _function(
+        _tool(
             "build_fx_branch",
+            additional_properties=False,
             description="Build 1–32 SOP steps in one HOM pass downstream of node_path. Retry with verified prefix unchanged. Numeric scalar parms and simple $F/$T arithmetic only. Does not cook or switch display.",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "node_path": {"type": "string"},
-                    "steps": {
-                        "type": "array",
-                        "maxItems": 32,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string"},
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["null", "xform", "trail", "resample", "smooth", "fuse", "polywire", "attribblur", "attribpromote", "normal", "subdivide", "convert", "color", "sort", "facet", "reverse"],
-                                },
-                                "parms": {"type": "object", "additionalProperties": {"type": "number"}},
-                                "expressions": {"type": "object", "additionalProperties": {"type": "string"}},
+            properties={
+                "node_path": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "type": {
+                                "type": "string",
+                                "enum": ["null", "xform", "trail", "resample", "smooth", "fuse", "polywire", "attribblur", "attribpromote", "normal", "subdivide", "convert", "color", "sort", "facet", "reverse"],
                             },
-                            "required": ["name", "type"],
+                            "parms": {"type": "object", "additionalProperties": {"type": "number"}},
+                            "expressions": {"type": "object", "additionalProperties": {"type": "string"}},
                         },
+                        "required": ["name", "type"],
                     },
                 },
-                "required": ["node_path", "steps"],
             },
+            required=["node_path", "steps"],
         ),
-        _function(
+        _tool(
             "inspect_fx_controls",
+            additional_properties=False,
             description="只读分析已有特效。传入完整美术反馈，拆分目标与保留项，从 SOP 或几何对象输出追踪分支、缓存和候选控制。不求值动态表达式，不模拟，不改场景。节点名与参数匹配只是线索，不能证明画面效果。",
-            parameters={
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "feedback": _string("用户原话，含幅度、时间和不能改变的内容"),
-                    "node_path": _string("实际输出 SOP 或 OBJ 几何对象绝对路径。省略时使用唯一选中节点"),
-                    "output_kind": {"type": "string", "enum": ["display", "render"], "description": "几何对象使用的输出，默认 display"},
-                },
-                "required": ["feedback"],
+            properties={
+                "feedback": _string("用户原话，含幅度、时间和不能改变的内容"),
+                "node_path": _string("实际输出 SOP 或 OBJ 几何对象绝对路径。省略时使用唯一选中节点"),
+                "output_kind": _choice(["display", "render"], "几何对象使用的输出，默认 display"),
             },
+            required=["feedback"],
         ),
         _function(
             "visual_trial",
@@ -1170,20 +1108,15 @@ def core_tool_schemas():
             "visual_review",
             description="截取当前 Houdini 视口并按明确的视觉目标进行审查。仅用于建模、材质、灯光、相机、构图或 USD lookdev 等视觉任务；它不替代 verify_network、几何 freshness 或材质绑定等技术验证。target/all framing 会临时调整自由视口并在截图后恢复；不会修改场景或相机节点。",
             properties={
-                "review_type": {
-                    "type": "string",
-                    "enum": ["general", "geometry", "composition", "material", "lighting", "usd"],
-                    "description": "审查类型"
-                },
+                "review_type": _choice(["general", "geometry", "composition", "material", "lighting", "usd"], "审查类型"),
                 "target_path": _string("可选：当前视觉审查对应的 Houdini 节点或网络路径"),
                 "visual_goal": _string("可选：用户明确的风格、构图、材质或灯光目标。缺省时只能检查通用可读性和明显技术视觉问题。"),
                 "width": _integer("截图宽度(像素)，默认960，范围160-1920"),
                 "height": _integer("截图高度(像素)，默认540，范围120-1080"),
-                "framing": {
-                    "type": "string",
-                    "enum": ["current", "target", "all"],
-                    "description": "视口取景策略。current 保持当前构图；target 按 target_path 的几何包围盒临时居中；all 临时框选全部可见内容。geometry 审查且提供 target_path 时默认 target，其余默认 current。"
-                }
+                "framing": _choice(
+                    ["current", "target", "all"],
+                    "视口取景策略。current 保持当前构图；target 按 target_path 的几何包围盒临时居中；all 临时框选全部可见内容。geometry 审查且提供 target_path 时默认 target，其余默认 current。",
+                )
             },
             required=["review_type"],
         ),
@@ -1196,11 +1129,7 @@ def core_tool_schemas():
                     "type": "string", "enum": ["current", "fit"],
                     "description": "current 直接观察可见网络编辑器，不改变视图，不可与目标路径一起使用。fit 为默认，临时框选目标后恢复。"
                 },
-                "node_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "要框选的节点完整路径列表，必须在同一个网络内。节点多时名称会看不清，建议只传关心的节点；省略则框选整个网络。"
-                },
+                "node_paths": _string_array("要框选的节点完整路径列表，必须在同一个网络内。节点多时名称会看不清，建议只传关心的节点；省略则框选整个网络。"),
                 "output_path": _string("可选：把截图（PNG）另存到该文件路径（如 $HIP/network.png）。")
             },
         ),
@@ -1234,7 +1163,7 @@ def core_tool_schemas():
                 "query": _string("名称、描述或标签关键词"),
                 "load": _boolean("加载匹配工具供下一轮调用，默认false仅查询合同"),
                 "mode": _string("可选模式过滤"),
-                "tags": {"type": "array", "items": {"type": "string"}, "description": "必须全部满足的标签"},
+                "tags": _string_array("必须全部满足的标签"),
                 "limit": _integer("最多返回数量，默认20，范围1-100")
             },
         ),
