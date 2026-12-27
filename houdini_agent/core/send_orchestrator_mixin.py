@@ -1102,11 +1102,8 @@ class SendOrchestratorMixin:
                     ),
                 )
             
-            if self.client.is_stop_requested() or result.get('stopped'):
-                run_outcome = 'stopped'
-                return
-            
-            if result.get('ok'):
+            stopped = self.client.is_stop_requested() or result.get('stopped')
+            if result.get('ok') and not stopped:
                 if delivery is not None:
                     result['fx_delivery'] = delivery.finish()
                 if confirmed_plan_execution or (execution_mode == 'agent' and (evidence.writes or evidence.uncertain)):
@@ -1115,8 +1112,17 @@ class SendOrchestratorMixin:
                 run_outcome = 'completed'
                 payload = result
             else:
-                error_msg = result.get('error', 'Unknown error')
-                payload = f"API Error: {error_msg}"
+                if stopped:
+                    run_outcome = 'stopped'
+                    # Stop can race the final successful stream return.
+                    if result.get("tool_calls_history") and "write_status" not in result:
+                        result = self.client._interrupted_run(
+                            "用户停止了请求", result["tool_calls_history"], result.get("call_records", []),
+                            result.get("iterations", 0), result.get("usage", {}), "", result.get("new_messages"),
+                            stopped=True)
+                    payload = result.get("error") if result.get("write_status") in ("executed", "unknown") else None
+                else:
+                    payload = f"API Error: {result.get('error', 'Unknown error')}"
                 if result.get("new_messages") or result.get("write_status") in ("executed", "unknown"):
                     payload = dict(error=payload, new_messages=result.get("new_messages", []),
                                    write_status=result.get("write_status"))

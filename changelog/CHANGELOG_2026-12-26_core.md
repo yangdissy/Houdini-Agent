@@ -433,3 +433,15 @@ python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py
 复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_ai_client_thinking.py tests/test_cache_mixin_runtime.py -k "grid_emitter_followup or interrupted_receipts or restore_interrupted or summary_cancellation"`。涵盖写后 HTTP 503、流异常、缺少结束事件、状态未知、摘要取消和隔离工作区恢复。6 个产品文件物理行 8,426 → 8,505，去空行及整行注释 7,058 → 7,121。3 个测试文件净增 169 行。
 
 按第十二轮命令，最终估算和实际分词各通过 2,077 项，各排除 21 项宿主测试。初次专项测试发现摘要流无结束事件时误报用户取消为断流，修正后原取消测试通过。仅验证离线传输、模拟适配器和合成会话，未启动 Houdini、GUI、真实模型或生产镜头。
+
+## 第二十轮 · 主动停止、再次中断与重开预算
+
+在 `12c68ac` 沿用第十九轮烟雾网格请求，第三包返回 `stopped`。两种计量与逐步确认开关交叉的 4 组均模拟写入一次，界面消费后均无配对回执。另将有成功回执但未核验的检查点恢复，开始只读核对时原检查点即被清除，再次中断保存后重开丢失写入状态和暂停标记。
+
+原生流与 JSON 的停止、错误共用中断结果和界面收尾。依据工具实际回执区分尚未写入、已有成功回执及结果未知，后两者保持暂停并提示核验未完成。手动重试只发起只读核对。运行中的自动保存与中断保存均优先保留所属会话的未核验检查点。合成双会话测试分别从已写、未知开始，切换会话后保存，重开核对先遇错误、再遇停止，原配对和检查点保持不变，另一会话无暂停。
+
+将写入回执的 `audit_status` 设为 `degraded`，`result` 为重复 4,600 次的 `x1.`。原轮仍拒发超窗核验包。重开后发送 `Create a box`，使用产品核心提示词、8,192 窗口。修复前关闭逐步确认的本地组包估算 10,264，实际分词 14,532。修复后仅在超窗时额外摘要历史轮超过 1,024 字符的工具结果，保留当前轮、配对 ID、审计状态和必要定义。持久记录仍为 13,955 字符，发送副本为 155 字符。逐步确认关、开时分别估算 6,602、6,464，实际分词 5,277、5,081。四组新任务各派发一次，旧写入未重放。没有结果引用时不虚构可取回的引用，若必要内容仍超窗则继续拒发。
+
+专项复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_ai_client_thinking.py tests/test_runtime_session_ownership.py tests/test_cache_mixin_runtime.py -k "grid_emitter_followup or interrupted_receipts or repeated_review or restore_interrupted"`。6 个产品文件物理行 9,188 → 9,160，排除空行及整行注释 7,629 → 7,599。3 个测试文件物理行 5,758 → 5,865。
+
+在双会话测试上另做 24 组离线组合，覆盖两种原写入状态、只读调用与结果计数 (0,0)、(1,0)、(1,1)、两种停止与报错顺序、结构化与旧式终止事件。24 组均保留原配对、暂停及检查点。按第十二轮离线命令，两种计量各通过 2,078 项，各排除 21 项宿主测试。未启动 Houdini、GUI、真实模型或生产镜头。恢复依赖工作区成功保存，不能由已收回执推断仍在宿主内的操作已经完成。

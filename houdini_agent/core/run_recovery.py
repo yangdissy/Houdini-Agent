@@ -22,6 +22,10 @@ class RunProgress:
     restored: bool = False
     write_status: str = ""
 
+    @property
+    def unverified_write(self):
+        return self.write_status in ("executed", "unknown")
+
     def checkpoint(self):
         def paths(values):
             return [p for p in values if isinstance(p, str) and len(p) <= 160
@@ -46,7 +50,7 @@ class RunProgress:
                 or counts['succeeded'] + counts['partial'] > counts['results']):
             return None
         obj = cls(False, restored=True, **counts)
-        if data.get("write_status") in ("executed", "unknown"):
+        if data.get("write_status") in ("executed", "unknown", "not_started"):
             obj.write_status = data["write_status"]
         for key in ('applied', 'failed', 'last_target', 'previous_targets'):
             values = data.get(key, [])
@@ -109,11 +113,20 @@ class RunProgress:
         return report
 
 
+def pending_write(state):
+    """A read-only follow-up cannot resolve an earlier interruption."""
+    previous = state.get("recovery")
+    if state.get("writes_paused") and isinstance(previous, RunProgress) and previous.unverified_write:
+        return previous
+    return None
+
+
 def remember(tab):
     state = getattr(tab, '_sessions', {}).get(tab._agent_session_id)
     progress = getattr(tab, '_run_progress', None)
     if state is not None and isinstance(progress, RunProgress):
-        state['recovery'] = progress
+        if progress.unverified_write or not pending_write(state):
+            state['recovery'] = progress
 
 
 def review(tab):

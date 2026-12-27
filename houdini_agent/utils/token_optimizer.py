@@ -479,6 +479,14 @@ def prune_context_assembly_to_token_target(
     if total <= target_tokens:
         return ContextPruneResult(0, total, target_tokens)
 
+    # Protect the live round. A large receipt from a previous user turn can
+    # otherwise consume the window even when both turns must stay paired.
+    if compress_old_round_tool_results(assembly.history_rounds, 1, max_content_length=1024,
+                                       summarize_fn=summarize_fn):
+        total = count()
+        if total <= target_tokens:
+            return ContextPruneResult(0, total, target_tokens)
+
     protect_n = max(min_rounds, int(len(assembly.history_rounds) * 0.6))
     compress_old_round_tool_results(
         assembly.history_rounds,
@@ -640,16 +648,17 @@ def compress_old_round_tool_results(
     old_round_count = max(0, len(rounds) - max(0, protect_recent_rounds))
     compressed_count = 0
     for round_messages in rounds[:old_round_count]:
-        for msg in round_messages:
+        for index, msg in enumerate(round_messages):
             if msg.get('role') != 'tool':
                 continue
             content = msg.get('content') or ''
             if len(content) <= max_content_length:
                 continue
-            if summarize_fn:
-                msg['content'] = summarize_fn(content, max_content_length)
-            else:
+            summary = summarize_fn(content, max_content_length) if summarize_fn else None
+            if not summary or len(summary) >= len(content):
                 continue
+            # Round lists can share their dictionaries with durable history.
+            round_messages[index] = dict(msg, content=summary)
             compressed_count += 1
     return compressed_count
 

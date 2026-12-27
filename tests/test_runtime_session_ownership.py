@@ -590,6 +590,56 @@ class RuntimeSessionOwnershipTest(unittest.TestCase):
                     record = runtime._append_session_diagnostics_records.call_args.args[0][0]
                     self.assertEqual(record['strategy'], case)
 
+    def test_repeated_review_interruption_preserves_original_write_across_tabs_and_saves(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from houdini_agent.core.cache_mixin import CacheMixin, _restore_interruption
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.core.workspace_persistence import load_restore_plan
+
+        pair = [dict(role="assistant", content=None, tool_calls=[dict(id="w", type="function",
+                     function=dict(name="create_node", arguments="{}"))]),
+                dict(role="tool", tool_call_id="w", content="original receipt")]
+        for status in ("executed", "unknown"):
+            checkpoint = None
+            for review, stopped in ((False, True), (True, False), (True, True)):
+                tab = _Runtime()
+                origin = tab._sessions["A"]
+                if review:
+                    tab._conversation_history[:] = history + [dict(role="user", content="read-only review")]
+                    _restore_interruption(origin, checkpoint)
+                    self.assertTrue(origin["writes_paused"])
+                with tempfile.TemporaryDirectory() as tmp, patch(
+                        "houdini_agent.core.runtime_state_mixin.QtCore.QTimer", _Timer):
+                    tab._cache_dir = Path(tmp)
+                    tab._replace_file = CacheMixin._replace_file
+                    tab._save_current_session_state = lambda: None
+                    tab._auto_save_cache = True
+                    tab._save_session_workspace = lambda **kw: CacheMixin._save_session_workspace(
+                        tab, use_backup=True, **kw)
+                    self._start_on_a_then_switch_to_b(tab)
+                    tab._run_progress = RunProgress(review, calls=1, results=1,
+                                                    succeeded=int(not review and status == "executed"))
+                    if review:
+                        self.assertTrue(tab._save_session_workspace())
+                        records = {sid: r for sid, _, r in load_restore_plan(Path(tmp)).sessions}
+                        self.assertEqual(records["A"].interruption, checkpoint)
+                    payload = dict(error="核验未完成", new_messages=[] if review else pair,
+                                   write_status="not_started" if review else status)
+                    (tab._on_agent_stopped if stopped else tab._on_agent_error)(payload)
+                    records = {sid: r for sid, _, r in load_restore_plan(Path(tmp)).sessions}
+                self.assertFalse(records["B"].interruption)
+                self.assertNotIn("writes_paused", tab._sessions["B"])
+                self.assertEqual(records["B"].conversation_history, [dict(role="user", content="from B")])
+                history = records["A"].conversation_history
+                self.assertEqual(history[1:3], pair)
+                if review:
+                    self.assertEqual(records["A"].interruption, checkpoint)
+                checkpoint = records["A"].interruption
+                self.assertEqual(checkpoint["write_status"], status)
+                self.assertEqual(origin["recovery"].checkpoint(), checkpoint)
+
     def test_agent_error_after_switch_updates_origin_session_only(self):
         runtime = _Runtime()
         history_a = runtime._sessions["A"]["conversation_history"]

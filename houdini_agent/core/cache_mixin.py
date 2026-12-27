@@ -36,7 +36,7 @@ def _restore_interruption(session, checkpoint):
     progress = RunProgress.from_checkpoint(checkpoint)
     if progress is not None:
         session["recovery"] = progress
-        if progress.write_status:
+        if progress.unverified_write:
             session["writes_paused"] = True
 
 
@@ -214,7 +214,7 @@ class CacheMixin:
             ]
             if not tabs_info and use_backup:
                 tabs_info = [(sid, "Chat") for sid in self._sessions]
-            from .run_recovery import RunProgress
+            from .run_recovery import RunProgress, pending_write
             states = {}
             for sid, sdata in self._sessions.items():
                 state = SessionState.from_legacy_dict(sid, sdata)
@@ -223,10 +223,11 @@ class CacheMixin:
                     state.todo_data = todo.get_todos_data() if todo else []
                 except (RuntimeError, AttributeError):
                     pass
-                progress = (getattr(self, '_run_progress', None) if sid == agent_sid
-                            else sdata.get('recovery'))
+                progress = sdata.get('recovery')
+                if sid == agent_sid:
+                    progress = pending_write(sdata) or getattr(self, '_run_progress', None)
                 if (isinstance(progress, RunProgress) and not sdata.get('dismissed_recovery')
-                        and (progress.calls or progress.results or progress.evidence.writes)):
+                        and (progress.unverified_write or progress.calls or progress.results or progress.evidence.writes)):
                     state.interruption = progress.checkpoint()
                 states[sid] = state
             conflicts = []

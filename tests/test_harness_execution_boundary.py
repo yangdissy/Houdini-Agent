@@ -577,7 +577,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             return dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn))
 
         for confirm in (False, True):
-            for case in ("fits", "overflow", "stream", "unknown", "before"):
+            for case in ("fits", "overflow", "stream", "unknown", "before",
+                         "stopped", "stop_unknown", "stop_before", "large"):
+                before = case in ("before", "stop_before")
                 tab, request, _ = self._idle_input(text, confirm)
                 tab._on_send()
                 tab._agent_session_id = tab._session_id
@@ -587,7 +589,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 receipt = dict(success=True, result=dict(path="/obj/gui_fixture/write", detail="x" * 288))
                 if case == "overflow":
                     receipt.update(audit_status="degraded", result="ok " * 2100)
-                if case == "unknown":
+                if case == "large":
+                    receipt.update(audit_status="degraded", result="x1." * 4600)
+                if case in ("unknown", "stop_unknown"):
                     receipt = dict(success=False, scene_consistency="unknown", error="no final receipt")
                 tab._execute_tool_in_main_thread.return_value = receipt
                 done = dict(type="done", usage={})
@@ -604,7 +608,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 client._stop_event = threading.Event()
                 client._tool_executor = tab._execute_tool_with_todo
                 client._smart_compress_in_loop = lambda messages, *a, **kw: messages
-                client.chat_stream = Mock(side_effect=[iter(discovery), iter([write, done]), iter(finish)])
+                if case.startswith("stop"):
+                    finish = [dict(type="stopped")]
+                streams = [discovery, finish] if case == "stop_before" else [discovery, [write, done], finish]
+                client.chat_stream = Mock(side_effect=map(iter, streams))
                 results = []
 
                 def run(_, payload, *, tool_exposure, events, **kwargs):
@@ -619,16 +626,17 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                         existing=True, runner=run)
                 result = results[0]
                 self.assertEqual(result["ok"], case == "fits", (case, result.get("error")))
-                expected = ["find1", "find2"] + ([] if case == "before" else ["call_create_node"])
+                expected = ["find1", "find2"] + ([] if before else ["call_create_node"])
                 self.assertEqual([m["tool_call_id"] for m in result["new_messages"] if m["role"] == "tool"], expected)
-                self.assertEqual(client.chat_stream.call_count, {"before": 1, "overflow": 2}.get(case, 3))
-                self.assertEqual(tab._execute_tool_in_main_thread.call_count, int(case != "before"))
+                packets = {"before": 1, "overflow": 2, "large": 2, "stop_before": 2}
+                self.assertEqual(client.chat_stream.call_count, packets.get(case, 3))
+                self.assertEqual(tab._execute_tool_in_main_thread.call_count, int(not before))
                 if case == "fits":
                     names = {s["function"]["name"] for s in client.chat_stream.call_args.kwargs["tools"]}
                     self.assertTrue({"build_fx_branch", "create_node", "get_network_structure",
                                      "search_node_types", "search_tool_contracts"} <= names)
                     continue
-                status = {"before": "not_started", "unknown": "unknown"}.get(case, "executed")
+                status = "not_started" if before else "unknown" if case.endswith("unknown") else "executed"
                 self.assertEqual(result["write_status"], status)
                 self.assertFalse(result["verification_complete"])
                 tab._finish_run_output = Mock(return_value=True)
@@ -638,7 +646,13 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 history = tab._conversation_history
                 self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], expected)
                 self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], expected)
-                if case != "before":
+                state = tab._sessions[tab._session_id]
+                self.assertEqual(state["recovery"].write_status, status)
+                self.assertEqual(bool(state.get("writes_paused")), not before)
+                self.assertEqual(history[-1]["content"].startswith("[Stopped by user]"), case.startswith("stop"))
+                if case == "large":
+                    self._check_new_task_after_restore(state["recovery"], history, confirm)
+                if not before:
                     self.assertIn("核验未完成", history[-1]["content"])
                     self.assertFalse(result["replay_safe"])
                     self.assertTrue(tab._sessions[tab._session_id]["writes_paused"])
@@ -648,6 +662,44 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     tab._on_send()
                     self.assertNotIn("writes_paused", tab._sessions[tab._session_id])
                     self.assertEqual(tab._execute_tool_in_main_thread.call_count, 1)
+
+    def _check_new_task_after_restore(self, progress, history, confirm):
+        import tempfile
+        from pathlib import Path
+        from houdini_agent.core.cache_mixin import _restore_interruption
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.session_state import SessionState
+        from houdini_agent.core.workspace_persistence import save_workspace, load_restore_plan
+        from houdini_agent.utils.ai_client import AIClient
+
+        text = "Create a box"
+        tab, request, load = self._idle_input(text, confirm)
+        sid = tab._session_id
+        state = SessionState(sid, "now", history, interruption=progress.checkpoint())
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(save_workspace(Path(tmp), {sid: state}, [(sid, "A")], sid))
+            record = load_restore_plan(Path(tmp)).sessions[0][2]
+        tab._agent_history.extend(record.conversation_history)
+        _restore_interruption(tab._sessions[sid], record.interruption)
+        self.assertTrue(tab._sessions[sid]["writes_paused"])
+        tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
+        tab.client._summarize_tool_content = AIClient._summarize_tool_content
+        tab._on_send()
+        tab._agent_session_id = sid
+        events = request(text, options=dict(context_limit=8192), existing=True)
+        packet = tab._offline_payload
+        self.assertLessEqual(packet.budget_result.final_tokens, 8192)
+        self.assertIn(text, packet.messages[-1]["content"])
+        old = next(m for m in packet.messages if m.get("tool_call_id") == "call_create_node")
+        self.assertIn("degraded", old["content"])
+        self.assertNotIn("x1." * 10, old["content"])
+        self.assertEqual(tab._agent_history[:len(history)], history)
+        self.assertIn("x1." * 4600, history[-2]["content"])
+        self.assertTrue(load("create_node")["success"])
+        events.iteration(2)
+        self.assertTrue(tab._execute_tool_with_todo("create_node", parent_path="/obj/gui_fixture",
+                                                   node_type="box")["success"])
+        tab._execute_tool_in_main_thread.assert_called_once()
 
     def test_gui_turns_allow_both_preselection_and_budgeted_reload(self):
         for confirm in (False, True):

@@ -62,7 +62,9 @@ class RuntimeStateMixin:
             self._agent_session_id = self._session_id
             self._run_progress = None
             state = getattr(self, '_sessions', {}).get(self._session_id, {})
-            state.pop('recovery', None)
+            from .run_recovery import pending_write
+            if not pending_write(state):
+                state.pop('recovery', None)
             state.pop('dismissed_recovery', None)
             self._agent_created_paths = getattr(self, '_session_agent_created_paths', None)
             self._agent_node_map = getattr(self, '_session_node_map', None)
@@ -404,7 +406,7 @@ class RuntimeStateMixin:
             if outcome == 'completed':
                 self._on_agent_done(payload)
             elif outcome == 'stopped':
-                self._on_agent_stopped()
+                self._on_agent_stopped(payload)
             else:
                 self._on_agent_error(payload)
         except Exception:
@@ -737,22 +739,36 @@ class RuntimeStateMixin:
             self._continue_yolo_plan(agent_sid, result)
 
     def _on_agent_error(self, error):
+        RuntimeStateMixin._finish_interruption(self, error, stopped=False)
+
+    def _on_agent_stopped(self, payload=None):
+        RuntimeStateMixin._finish_interruption(self, payload, stopped=True)
+
+    def _finish_interruption(self, error, *, stopped):
         if not self._finish_run_output():
             return
+        selection_stop = stopped and getattr(self, '_selection_stop_triggered', False)
+        warning = ("⚠ 检测到你手动操作了 Houdini（选择了节点）。"
+                   "为防止与 Agent 操作冲突导致崩溃，已自动停止本次任务。") if selection_stop else ""
+        marker = "[因用户手动操作 Houdini 自动停止]" if selection_stop else "[Stopped by user]"
         if isinstance(error, dict):
             # Keep only actual call/result messages, never a retry prompt,
             # an image injected as user text or an uncommitted final answer.
             history = self._agent_history if self._agent_history is not None else self._conversation_history
             history.extend(_history_message(m) for m in error.get("new_messages", [])
                            if m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")))
-            if error.get("write_status") in ("executed", "unknown"):
+            status = error.get("write_status")
+            progress = getattr(self, "_run_progress", None)
+            if progress is not None and status in ("executed", "unknown", "not_started"):
+                progress.write_status = status
+            if status in ("executed", "unknown"):
                 state = self._sessions.get(self._agent_session_id, {})
                 state.pop("retry_turn", None)
                 state["writes_paused"] = True
-                progress = getattr(self, "_run_progress", None)
-                if progress is not None:
-                    progress.write_status = error["write_status"]
-            error = error["error"]
+            error = error.get("error", "")
+        if error:
+            warning = (warning + "\n" + error).strip()
+            marker = (marker if stopped else "[Error]") + " " + error
         if getattr(self, '_pending_memory_reinforcement', None):
             self._record_unknown_memory_recall()
 
@@ -760,12 +776,13 @@ class RuntimeStateMixin:
         try:
             if response:
                 response.finalize()
-                response.add_status(tr('status.error'))
-                response.show_warning(error)
+                response.add_status("Stopped" if stopped else tr('status.error'))
+                if warning and hasattr(response, "show_warning"):
+                    response.show_warning(warning)
         except RuntimeError:
             pass
 
-        self._ensure_history_ends_with_assistant(f"[Error] {error}")
+        self._ensure_history_ends_with_assistant(marker)
         from .run_recovery import remember
         remember(self)
         if getattr(self, '_auto_save_cache', False) is True:
@@ -773,42 +790,7 @@ class RuntimeStateMixin:
         self._set_running(False)
         self._hideToolStatus.emit()
 
-    def _on_agent_stopped(self):
-        if not self._finish_run_output():
-            return
-        if getattr(self, '_pending_memory_reinforcement', None):
-            self._record_unknown_memory_recall()
-
-        # ★ 若因用户手动操作 Houdini 而自动停止，用独立警示横幅显示原因，
-        #   与 status_label("Stopped")/正文完全解耦，避免 finalize 时被
-        #   "执行完成/no_reply" 覆盖吞掉（见 crash 分析 2026-07）。
-        stopped_by_selection = getattr(self, '_selection_stop_triggered', False)
-
-        response = self._agent_response or self._current_response
-        try:
-            if response:
-                response.finalize()
-                response.add_status("Stopped")
-                if stopped_by_selection and hasattr(response, 'show_warning'):
-                    response.show_warning(
-                        "⚠ 检测到你手动操作了 Houdini（选择了节点）。"
-                        "为防止与 Agent 操作冲突导致崩溃，已自动停止本次任务。"
-                    )
-        except RuntimeError:
-            pass
-
-        self._ensure_history_ends_with_assistant(
-            "[因用户手动操作 Houdini 自动停止]" if stopped_by_selection
-            else "[Stopped by user]"
-        )
-        from .run_recovery import remember
-        remember(self)
-        if getattr(self, '_auto_save_cache', False) is True:
-            self._save_session_workspace(quiet=True)
-        self._set_running(False)
-        self._hideToolStatus.emit()
-
-        if self._pending_user_switch:
+        if stopped and getattr(self, "_pending_user_switch", None):
             target_user = self._pending_user_switch
             self._pending_user_switch = None
             self._perform_user_switch(target_user)

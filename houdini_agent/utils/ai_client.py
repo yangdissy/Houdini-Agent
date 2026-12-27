@@ -1178,6 +1178,7 @@ class AIClient:
                 payload = None
             if isinstance(payload, dict) and (
                 payload.get('error_code') == 'tool_not_exposed' or
+                payload.get('audit_status') == 'degraded' or
                 payload.get('result_ref') and (
                     payload.get('stored') is True or 'content' in payload
                     or payload.get('content_omitted') is True
@@ -1188,10 +1189,18 @@ class AIClient:
                         'success', 'stored', 'result_ref', 'size', 'sha256',
                         'pointer', 'offset', 'next_offset', 'total_chars',
                         'replay_safe', 'partial', 'scene_consistency', 'thread_still_running',
-                        'request_ref', 'operation_id', 'audit_status', 'error_code', 'execution_stage', 'recovery_hint',
+                        'request_ref', 'operation_id', 'audit_status', 'error_code', 'execution_stage',
+                        'execution_status', 'write_status', 'recovery_hint',
                     ) if key in payload
                 }
-                if 'content' in payload or payload.get('content_omitted') is True:
+                if payload.get("audit_status") == "degraded" and not payload.get("result_ref"):
+                    summary["content_omitted"] = True
+                    receipt = payload.get("operation_receipt")
+                    ref = receipt.get("request_ref") if isinstance(receipt, dict) else None
+                    if isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{32}', ref):
+                        summary["request_ref"] = ref
+                    summary["recovery_hint"] = "Historical receipt only. Check read-only evidence. Never replay."
+                elif 'content' in payload or payload.get('content_omitted') is True:
                     summary['content_omitted'] = True
                     summary['result'] = (
                         'Use read_tool_result with result_ref, pointer and offset '
@@ -3129,7 +3138,8 @@ class AIClient:
             status = "executed"
         return status
 
-    def _interrupted_run(self, error, history, records, iteration, usage, content, messages=None, **extra):
+    def _interrupted_run(self, error, history, records, iteration, usage, content, messages=None, *,
+                         tail="", final_content=None, **extra):
         status = self._write_status(history)
         if messages is None:
             # JSON mode carries tool results as prompts. Persist paired receipts
@@ -3148,7 +3158,8 @@ class AIClient:
             notice = "已有写入成功回执" if status == "executed" else "写入状态不确定，可能已部分执行"
             error = f"{notice}，核验未完成。请先只读核对现场，勿重放。{error}"
             extra["replay_safe"] = False
-        return dict(ok=False, error=str(error), content=content, final_content="", new_messages=messages,
+        return dict(ok=False, error=str(error), content=content + tail,
+                    final_content=tail if final_content is None else final_content, new_messages=messages,
                     tool_calls_history=history, call_records=records, iterations=iteration, usage=usage,
                     write_status=status, verification_complete=False, **extra)
 
@@ -3286,18 +3297,7 @@ class AIClient:
             # 检查停止请求
             if self._stop_event.is_set():
                 notice = _visual_final_text(visual_gate, tool_calls_history, '', on_content)
-                return {
-                    'ok': False,
-                    'error': '用户停止了请求',
-                    'content': full_content + notice,
-                    'final_content': notice,
-                    'new_messages': run_messages,
-                    'tool_calls_history': tool_calls_history,
-                    'call_records': call_records,
-                    'iterations': iteration,
-                    'stopped': True,
-                    'usage': total_usage
-                }
+                return failed('用户停止了请求', stopped=True, tail=notice)
             
             iteration += 1
             if tool_exposure is not None:
@@ -3390,18 +3390,7 @@ class AIClient:
                 if self._stop_event.is_set() or chunk_type == 'stopped':
                     if visual_gate is not None:
                         round_content = _visual_final_text(visual_gate, tool_calls_history, '', on_content)
-                    return {
-                        'ok': False,
-                        'error': '用户停止了请求',
-                        'content': full_content + round_content,
-                        'final_content': round_content,
-                        'new_messages': run_messages,
-                        'tool_calls_history': tool_calls_history,
-                        'call_records': call_records,
-                        'iterations': iteration,
-                        'stopped': True,
-                        'usage': total_usage
-                    }
+                    return failed('用户停止了请求', stopped=True, tail=round_content)
                 
                 if chunk_type == 'attempt_reset':
                     if on_attempt_reset:
@@ -3577,18 +3566,7 @@ class AIClient:
                             if self._stop_event.wait(wait_seconds):
                                 if visual_gate is not None:
                                     round_content = _visual_final_text(visual_gate, tool_calls_history, '', on_content)
-                                return {
-                                    'ok': False,
-                                    'error': '用户停止了请求',
-                                    'content': full_content + round_content,
-                                    'final_content': round_content,
-                                    'new_messages': run_messages,
-                                    'tool_calls_history': tool_calls_history,
-                                    'call_records': call_records,
-                                    'iterations': iteration,
-                                    'stopped': True,
-                                    'usage': total_usage,
-                                }
+                                return failed('用户停止了请求', stopped=True, tail=round_content)
                             
                             # 只在第2次及以后重试时才裁剪（第1次纯等待重试，给服务器恢复机会）
                             if server_error_retries >= 2:
@@ -4141,18 +4119,7 @@ class AIClient:
             full_content = summary_content if summary_content else full_content
         
         if _summary_stopped or self._stop_event.is_set():
-            return {
-                'ok': False,
-                'error': '用户停止了请求',
-                'content': full_content,
-                'final_content': summary_content,
-                'new_messages': run_messages,
-                'tool_calls_history': tool_calls_history,
-                'call_records': call_records,
-                'iterations': iteration,
-                'stopped': True,
-                'usage': total_usage,
-            }
+            return failed('用户停止了请求', stopped=True, final_content=summary_content)
 
         if loop_stop_reason == 'no_progress':
             print(f"[AI Client] Stopped after {consecutive_fully_cached_rounds} fully cached rounds")
@@ -4402,8 +4369,9 @@ class AIClient:
         iteration = 0
         self._json_thinking_buffer = ""  # 初始化思考缓冲区
 
-        def failed(error):
-            return self._interrupted_run(error, tool_calls_history, call_records, iteration, total_usage, full_content)
+        def failed(error, **extra):
+            return self._interrupted_run(error, tool_calls_history, call_records, iteration, total_usage,
+                                         full_content, **extra)
 
         def update_prompt(tools):
             nonlocal json_system_prompt
@@ -4443,12 +4411,7 @@ class AIClient:
         while iteration < max_iterations:
             if self._stop_event.is_set():
                 notice = _visual_final_text(visual_gate, tool_calls_history, '', on_content)
-                return {
-                    'ok': False, 'error': '用户停止了请求',
-                    'content': full_content + notice, 'tool_calls_history': tool_calls_history,
-                    'call_records': call_records,
-                    'iterations': iteration, 'stopped': True, 'usage': total_usage
-                }
+                return failed('用户停止了请求', stopped=True, tail=notice)
             
             iteration += 1
             if tool_exposure is not None:
@@ -4488,13 +4451,7 @@ class AIClient:
                 if self._stop_event.is_set() or chunk.get('type') == 'stopped':
                     if visual_gate is not None:
                         round_content = _visual_final_text(visual_gate, tool_calls_history, '', on_content)
-                    return {
-                        'ok': False, 'error': '用户停止了请求',
-                        'content': full_content + round_content,
-                        'tool_calls_history': tool_calls_history,
-                        'call_records': call_records,
-                        'iterations': iteration, 'stopped': True, 'usage': total_usage
-                    }
+                    return failed('用户停止了请求', stopped=True, tail=round_content)
                 
                 chunk_type = chunk.get('type')
                 
@@ -4977,6 +4934,8 @@ class AIClient:
                 tools=None,
                 tool_choice=None, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
             ):
+                if self._stop_event.is_set() or chunk.get('type') == 'stopped':
+                    return failed('用户停止了请求', stopped=True, tail=summary_content)
                 if chunk.get('type') == 'error':
                     return failed(chunk.get('error', 'Summary interrupted'))
                 if chunk.get('type') == 'content':
@@ -4988,6 +4947,8 @@ class AIClient:
                     break
             
             else:
+                if self._stop_event.is_set():
+                    return failed('用户停止了请求', stopped=True, tail=summary_content)
                 return failed('流缺少完成事件')
             full_content = summary_content if summary_content else full_content
         

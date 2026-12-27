@@ -781,6 +781,7 @@ class AIClientThinkingHintTest(unittest.TestCase):
                                  ['value-list_skills', 'tool_not_exposed', 'value-inspect_node'])
 
     def test_interrupted_receipts_do_not_retry_or_become_user_messages(self):
+        import threading
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
 
         def disconnected():
@@ -789,7 +790,7 @@ class AIClientThinkingHintTest(unittest.TestCase):
 
         tools = [dict(type="function", function=dict(name="create_node", description="Create", parameters={}))]
         for native in (False, True):
-            cases = ["disconnect", "missing_done", "unknown", "before"]
+            cases = ["disconnect", "missing_done", "unknown", "before", "stopped", "active_stop"]
             if native:
                 cases.append("summary")  # JSON keeps the tool block as content at the limit.
             for case in cases:
@@ -800,10 +801,13 @@ class AIClientThinkingHintTest(unittest.TestCase):
                     receipt.update(success=False, execution_stage="not_started")
                 call = self._tool_call_chunk("create", "create_node") if native else {
                     "type": "content", "content": '```json\n{"tool":"create_node","args":{}}\n```'}
-                last = {"missing_done": [], "disconnect": disconnected()}.get(
+                last = {"missing_done": [], "disconnect": disconnected(), "stopped": [{"type": "stopped"}]}.get(
                     case, [{"type": "error", "error": "HTTP 503" if case != "before" else "failed"}])
                 client = self._loop_client([[call, dict(type="done", usage={})], last])
                 handler = mock.Mock(return_value=receipt)
+                if case == "active_stop":
+                    client._stop_event = threading.Event()
+                    handler.side_effect = lambda *a, **kw: client.request_stop() or receipt
                 client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
                 resume = mock.Mock(return_value="continue")
                 run = client.agent_loop_stream if native else client.agent_loop_json_mode
@@ -811,9 +815,10 @@ class AIClientThinkingHintTest(unittest.TestCase):
                              model="offline", provider="offline", on_plan_incomplete=resume,
                              max_iterations=1 if case == "summary" else 4)
                 self.assertFalse(result["ok"], (case, native))
+                self.assertEqual(bool(result.get("stopped")), case in ("stopped", "active_stop"))
                 expected = {"unknown": "unknown", "before": "not_started"}.get(case, "executed")
                 self.assertEqual(result["write_status"], expected)
-                self.assertEqual(client.chat_stream.call_count, 2)
+                self.assertEqual(client.chat_stream.call_count, 1 if case == "active_stop" else 2)
                 handler.assert_called_once()
                 resume.assert_not_called()
                 pair = result["new_messages"][:2]
