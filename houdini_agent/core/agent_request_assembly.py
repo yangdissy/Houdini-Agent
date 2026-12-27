@@ -76,32 +76,15 @@ class ToolExposureState:
         required = registry._expand_tool_dependencies(set(required_tools))
         if required.difference(self._names):
             raise ValueError("Required tools or dependencies are unavailable for this request")
+        required.add("search_tool_contracts")
+        if mode == "plan_planning":
+            required.update(("create_plan", "ask_question"))
+        elif mode == "plan_executing":
+            required.add("update_plan_step")
+        self._pinned = registry._expand_tool_dependencies(required)
         initial_tokens = self._counter([], tools=self.snapshot())
         if initial_tokens > self.max_schema_tokens:
-            minimum = required | {"search_tool_contracts"}
-            if mode == "plan_planning":
-                minimum.update(("create_plan", "ask_question"))
-            elif mode == "plan_executing":
-                minimum.add("update_plan_step")
-            minimum = registry._expand_tool_dependencies(minimum)
-            available = self._names
-            self._names = [name for name in available if name in minimum and self._allowed(name)]
-            if self._preferred in available:
-                # Retain the requested route only if it fits with discovery and dependencies.
-                keep = registry._expand_tool_dependencies(minimum | {self._preferred})
-                candidate = [n for n in available if n in keep and self._allowed(n)]
-                if self._counter([], tools=self._schemas(candidate)) <= self.max_schema_tokens:
-                    self._names = candidate
-            if self._preferred == "inspect_fx_controls":
-                for name in ("inspect_frame_range_risk", "cook_sample_frames", "capture_viewport",
-                             "fx_versions", "build_fx_branch", "build_fx_study", "revise_fx_layer", "preview_fx_motion", "preview_fx_versions", "execute_python"):
-                    if name in available and name not in self._names and self._allowed(name):
-                        needed = registry._expand_tool_dependencies({name})
-                        candidate = self._names + [n for n in available if n in needed and n not in self._names
-                                                   and self._allowed(n)]
-                        if self._counter([], tools=self._schemas(candidate)) <= self.max_schema_tokens:
-                            self._names = candidate
-            tokens = self._counter([], tools=self.snapshot())
+            self._names, tokens = self._fit(self._names, self._pinned, initial=True)
             self._record({"event_type": "tool_exposure", "action": "initial_budget_fallback",
                           "initial_schema_tokens": initial_tokens, "max_schema_tokens": self.max_schema_tokens,
                           "schema_tokens": tokens, "retained_tools": list(self._names)})
@@ -109,6 +92,28 @@ class ToolExposureState:
                 raise ValueError("Initial tool schemas exceed the request tool budget and tool discovery is unavailable")
             if tokens > self.max_schema_tokens:
                 raise ValueError(f"The minimum tool schemas exceed the request tool budget ({tokens} > {self.max_schema_tokens})")
+
+    def _fit(self, available, required, *, initial=False):
+        """Keep explicit loads intact. Refill only with permitted route groups that fit."""
+        names = [name for name in available if name in required]
+        tokens = self._counter([], tools=self._schemas(names))
+        optional = [self._preferred]
+        # After discovery the next request must also carry the search call
+        # and its result. Don't refill that space with speculative FX tools.
+        if initial and self._preferred == "inspect_fx_controls":
+            optional.extend(("inspect_frame_range_risk", "cook_sample_frames", "capture_viewport",
+                             "fx_versions", "build_fx_branch", "build_fx_study", "revise_fx_layer",
+                             "preview_fx_motion", "preview_fx_versions", "execute_python"))
+        for name in optional:
+            if name not in available or name in names or tokens >= self.max_schema_tokens:
+                continue
+            group = self.registry._expand_tool_dependencies({name})
+            if group.issubset(available):
+                candidate = names + [n for n in available if n in group and n not in names]
+                cost = self._counter([], tools=self._schemas(candidate))
+                if cost <= self.max_schema_tokens:
+                    names, tokens = candidate, cost
+        return names, tokens
 
     def _allowed(self, name: str) -> bool:
         if name == "undo_redo" and not self._allow_history:
@@ -172,18 +177,27 @@ class ToolExposureState:
             requested = self.registry._expand_tool_dependencies({contract["name"] for contract in matches})
             added = [meta["name"] for meta in self.registry.list_all()
                      if meta["name"] in requested and meta["name"] not in self._names and self._allowed(meta["name"])]
-            candidate = self._names + added
-            schemas = self._schemas(candidate)
-            tokens = self._counter([], tools=schemas)
+            candidate = [name for name in self._names if self._allowed(name)] + added
+            if not requested.issubset(candidate) and any(match["mutating"] for match in matches):
+                return {"success": False, "error": "Required tool dependencies are unavailable for this turn"}
+            tokens = self._counter([], tools=self._schemas(candidate))
             if tokens > self.max_schema_tokens:
-                return {"success": False, "error": "Tool schema budget exceeded; narrow the query", "error_code": "tool_schema_budget"}
+                candidate, tokens = self._fit(candidate, self._pinned | requested)
+                if tokens > self.max_schema_tokens:
+                    return {"success": False, "error": "Tool schema budget exceeded; narrow the query",
+                            "error_code": "tool_schema_budget", "required_schema_tokens": tokens,
+                            "max_schema_tokens": self.max_schema_tokens}
+            removed = [name for name in self._names if name not in candidate]
+            self._pinned.update(requested)
             self._names = candidate
-        self._record({"event_type": "tool_exposure", "action": "load", "loaded_tools": added,
-                      "schema_count": len(schemas), "schema_tokens": tokens})
+        changes = {"loaded_tools": added, "schema_count": len(candidate), "schema_tokens": tokens}
+        if removed:
+            changes["evicted_tools"] = removed
+        self._record({"event_type": "tool_exposure", "action": "load", **changes})
         return {"success": True, "result": {
             "matches": [{"name": contract["name"], "description": contract["schema"]["function"].get("description", "")[:200]}
                         for contract in matches],
-            "loaded_tools": added, "schema_count": len(schemas), "schema_tokens": tokens,
+            **changes,
             "available": "Loaded tools are callable in the next model request, not in this response.",
         }}
 

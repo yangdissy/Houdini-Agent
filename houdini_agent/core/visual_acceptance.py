@@ -106,7 +106,9 @@ class VisualAcceptance:
         self.vision = supports_vision
         self.allowed_tools = frozenset(_CAPTURE if allowed_tools is None else allowed_tools)
         from houdini_agent.utils.artist_intent import is_artist_request
-        self.visual_goal = bool(_VISUAL_GOAL.search(user_message or '')) or is_artist_request(user_message or '')
+        from houdini_agent.utils.request_labels import TEST_LABEL
+        goal = TEST_LABEL.sub(" ", user_message or "")
+        self.visual_goal = bool(_VISUAL_GOAL.search(goal)) or is_artist_request(goal)
         self.attempted = set()
         self.unavailable = {}
         self._last_key = None

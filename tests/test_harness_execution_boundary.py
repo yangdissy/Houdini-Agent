@@ -181,6 +181,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 params.update(options or {})
                 tab._run_agent(params)
             send.assert_called_once()
+            tab._offline_payload = send.call_args.args[1]
             return send.call_args.kwargs["events"]
 
         def load(name):
@@ -479,6 +480,84 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             tab._retry_last_request()
             tab._start_agent_run.assert_called_once()
         return initial, available, count
+
+    def test_small_window_distinguishes_test_labels_from_smoke_emission(self):
+        import json
+        import threading
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.visual_acceptance import VisualAcceptance
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.fx_direction import production_brief
+
+        def call(identifier, name, **args):
+            return dict(type="tool_call", tool_call=dict(id=identifier, type="function",
+                        function=dict(name=name, arguments=json.dumps(args))))
+
+        def reply(*chunks):
+            return iter([*chunks, dict(type="done", usage={})])
+
+        budget = 8192
+        for confirm in (False, True):
+            for text, fx in (
+                ("Offline test #12: please add a grid", False),
+                ("Smoke test #12: please add a grid", False),
+                ("Smoke test A17: please add a grid", False),
+                ("A17: please add a grid", False),
+                ("Please add a grid for smoke emission", True),
+                ("Smoke test #12: add a grid for smoke emission", True),
+                ("A17，创建烟雾发射网格", True),
+            ):
+                tab, request, _ = self._idle_input(text, confirm)
+                tab._sessions[tab._session_id]["writes_paused"] = True
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                tab._cached_prompt_no_think = build_budgeted_system_prompt(False, True).prompt
+                brief, message = production_brief({}, text)
+                self.assertEqual("pyro" in brief.get("tags", ()), fx, text)
+                self.assertEqual(VisualAcceptance(True, text).visual_goal, fx, text)
+                request(text, options=dict(context_limit=budget, fx_message=message, fx_brief=brief), existing=True)
+                payload = tab._offline_payload
+                responses = iter([
+                    reply(call("find", "search_tool_contracts", query="create_node", load=True, limit=1),
+                          call("early", "create_node", node_type="grid")),
+                    reply(call("write", "create_node", parent_path="/obj/gui_fixture", node_type="grid")),
+                    reply(dict(type="content", content="Complete.")),
+                ])
+                packets = []
+
+                def transport(messages, *, tools, **kwargs):
+                    count = tab.token_optimizer.calculate_message_tokens
+                    self.assertLessEqual(count(messages, tools=tools), budget)
+                    self.assertLessEqual(count([], tools=tools), budget // 3)
+                    packets.append({t["function"]["name"] for t in tools})
+                    ids = [c["id"] for m in messages for c in m.get("tool_calls", [])]
+                    self.assertEqual(ids, [m["tool_call_id"] for m in messages if m["role"] == "tool"])
+                    return next(responses)
+
+                client = object.__new__(AIClient)
+                client._stop_event = threading.Event()
+                client._tool_executor = tab._execute_tool_with_todo
+                client.chat_stream = transport
+                client._smart_compress_in_loop = lambda messages, *a, **kw: messages
+                result = client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                    tool_exposure=tab._tool_exposure, model="offline", provider="offline", context_limit=budget,
+                    max_iterations=3)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(len(packets), 3)
+                self.assertNotIn("create_node", packets[0])
+                for names in packets:
+                    self.assertEqual("inspect_fx_controls" in names, fx)
+                self.assertTrue({"create_node", "get_network_structure", "search_node_types",
+                                 "search_tool_contracts"} <= packets[1])
+                early = next(m for m in result["new_messages"] if m.get("tool_call_id") == "early")
+                self.assertIn("tool_not_exposed", early["content"])
+                tab._execute_tool_in_main_thread.assert_called_once()
+            for text in ("Smoke test A17: add a grid after my approval", "A17，别创建网格",
+                         "Smoke test #12: how do I add a grid?", "Add a grid, once test A17 passes"):
+                outcome = self._node_request(text, confirm, kind="grid")
+                self.assertEqual(outcome, (False, False, 0), text)
+            self.assertEqual(self._node_request("Add a grid for smoke emission", confirm,
+                             stop=True, kind="grid"), (False, True, 0))
 
     def test_gui_turns_allow_both_preselection_and_budgeted_reload(self):
         for confirm in (False, True):

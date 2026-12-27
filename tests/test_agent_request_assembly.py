@@ -181,6 +181,51 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minimum.*budget"):
             ToolExposureState(registry, schemas, max_schema_tokens=1)
 
+    def test_reclaim_only_optional_schemas_and_keep_successful_loads_atomic(self):
+        from unittest.mock import Mock
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+        from houdini_agent.utils.token_optimizer import TokenOptimizer
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        base = ["search_tool_contracts", "update_plan_step", "inspect_node"]
+        group = sorted(registry._expand_tool_dependencies({"create_node"}))
+        required = base + ["get_node_connections"] + group
+        optional = "get_usd_prim_info"
+        schemas = [dict(type="function", function=dict(name=name, parameters={}, description="word"))
+                   for name in required + [optional, "save_hip", "get_scene_snapshot"]]
+        registry.register_core_tools(schemas)
+        count = TokenOptimizer().calculate_message_tokens
+        cap = count([], tools=schemas[:len(required)])
+        events = []
+        initial = registry.get_tool_schemas(base + [optional])
+        exposure = ToolExposureState(registry, initial, mode="plan_executing",
+                                     required_tools=["inspect_node"], max_schema_tokens=cap,
+                                     record_event=events.append)
+        self.assertTrue(exposure.load("get_node_connections", limit=1)["success"])
+        result = exposure.load("create_node", limit=1)["result"]
+        self.assertEqual(result["evicted_tools"], [optional])
+        self.assertEqual(events[-1]["evicted_tools"], result["evicted_tools"])
+        self.assertEqual(exposure.exposed_names(), set(required))
+        self.assertEqual(result["schema_tokens"], count([], tools=exposure.snapshot()))
+        before = exposure.snapshot()
+        denied = exposure.load("save_hip", limit=1)
+        self.assertEqual(denied["error_code"], "tool_schema_budget")
+        self.assertGreater(denied["required_schema_tokens"], cap)
+        self.assertEqual(exposure.snapshot(), before)
+        dispatch = Mock()
+        rejected = StreamingToolExecutor(dispatch, None, None).execute_round(
+            [("over", "save_hip", {}, {})], tool_exposure=exposure, exposed_names=exposure.exposed_names())
+        self.assertEqual(rejected["results_ordered"][0]["error_code"], "tool_not_exposed")
+        dispatch.assert_not_called()
+        registry.set_enabled("get_scene_snapshot", False)
+        self.assertFalse(exposure.load("save_hip", limit=1)["success"])
+        self.assertEqual(exposure.snapshot(), before)
+        exposure.pause_writes()
+        self.assertFalse(exposure.load("create_node", limit=1)["success"])
+        self.assertNotIn("create_node", exposure.exposed_names())
+
     def test_initial_tool_budget_preserves_mode_and_discovery_permissions(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.utils.tool_registry import ToolRegistry

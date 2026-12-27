@@ -1,6 +1,8 @@
 """Choose a production approach from the current request. No scene access or writes."""
 import re
 
+from .request_labels import TEST_LABEL
+
 _PARTICLES = re.compile(r"护盾|粒子|流体|拉丝|能量丝|水花|飞沫|白水|火花|火星|"
                         r"(?<![a-z])(?:pop|flip|particles?|spray|sparks?|shield|fluid|whitewater)(?![a-z])", re.I)
 _VOLUME = re.compile(r"爆炸|烟雾|烟尘|扬尘|火焰|烟气|\b(?:pyro|smoke|explosion|flames?)\b", re.I)
@@ -17,7 +19,7 @@ def _requested(text, word):
 
 
 def direction(text):
-    text = (text or "")[:6000]
+    text = TEST_LABEL.sub(" ", (text or "")[:6000])
     particles = _PARTICLES.search(text)
     volume = _VOLUME.search(text)
     liquid = _LIQUID.search(text)

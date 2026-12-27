@@ -73,7 +73,8 @@ _ART_CUE = re.compile(
 
 def is_artist_request(text):
     from .fx_direction import direction
-    return bool(_CUE.search(text) or _ART_CUE.search(text) or direction(text))
+    from .request_labels import TEST_LABEL
+    return bool(_CUE.search(TEST_LABEL.sub(" ", text)) or _ART_CUE.search(text) or direction(text))
 
 
 _DIRECTION = {

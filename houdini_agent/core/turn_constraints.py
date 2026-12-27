@@ -2,6 +2,8 @@
 import re
 from typing import NamedTuple
 
+from houdini_agent.utils.request_labels import TEST_LABEL
+
 
 # A request can be retracted without ever having touched the scene. Treat a
 # history operation as a separate intent, never as the default way to cancel.
@@ -65,13 +67,8 @@ _DEPENDENCY = re.compile(
     re.I | re.ASCII)
 _STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
-# Only standalone labels are incidental. Never strip a fragment of a
-# prerequisite such as "after test 2" or "测试通过后再…".
 _NOTE = re.compile(
     r"(?:^|(?<=[,，;；。\n]))\s*(?:"
-    r"(?:(?:用于|供)?(?:离线|本地|回归|冒烟|功能|单元|自动化)?(?:测试|调试)用?|用于演示|演示用|"
-    r"(?:for\s+)?(?:(?:local|offline|smoke|regression|unit)\s+)?(?:tests?|testing|debugging|demo|case))"
-    r"(?:\s*(?:编号|#|no\.?)?\s*\d+)?|(?:编号|#|v)\s*\d+|第\s*\d+\s*[次轮版]|"
     r"谢谢|thanks|thank you|换个任务|另一个任务|重新开始|现在|now"
     r")\s*(?:[:：]|(?=$|[,，;；。\n]))", re.I)
 _TARGET_NOTE = re.compile(
@@ -166,7 +163,7 @@ def _plan_intent(original, plain):
     # A temporal link is not evidence of completion, even when its left
     # side resembles a completed event after splitting the sentence.
     conditional = re.search(r"(?:之?后|以后|了)\s*再|等.{1,24}后", text)
-    body = _NOTE.sub("", text)
+    body = _NOTE.sub("", TEST_LABEL.sub(" ", text))
     if _EXPLANATION.search(body):
         return "answer"
     for part in map(str.strip, _STEPS.split(body)):
