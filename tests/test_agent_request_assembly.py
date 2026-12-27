@@ -299,6 +299,60 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         self.assertEqual(result["error_code"], "tool_schema_budget")
         self.assertEqual(exposure.snapshot(), before)
 
+    def test_repeated_description_is_only_omitted_from_a_tight_current_packet(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        name = "get_usd_prim_info"
+        schemas = [dict(type="function", function=dict(name=n, description="read details", parameters={}))
+                   for n in ("search_tool_contracts", name)]
+        registry.register_core_tools(schemas)
+        exposure = ToolExposureState(registry, schemas[:1], mode="ask")
+        receipt = exposure.load(name, limit=1)["result"]
+        content = json.dumps(receipt, ensure_ascii=False) + "\n\nCheck the result."
+        message = dict(role="tool", tool_call_id="discovery", content=content)
+        fn = dict(name="search_tool_contracts", arguments=json.dumps(dict(query=name, load=True)))
+        messages = [dict(role="user", content="inspect only"),
+                    dict(role="assistant", tool_calls=[dict(id="discovery", type="function", function=fn)]),
+                    message]
+        originals = copy.deepcopy(messages)
+        trusted = {"discovery": message}
+        tools = exposure.snapshot()
+        client = object.__new__(AIClient)
+        count = client._estimate_messages_tokens
+        compact = exposure.compact_discoveries(messages, tools, trusted)
+        required = count(compact, tools)
+        full = count(messages, tools)
+        self.assertLess(required, full)
+        self.assertNotIn("description", compact[-1]["content"])
+        self.assertTrue(compact[-1]["content"].endswith("Check the result."))
+
+        def fit(limit):
+            return client._fit_followup(messages, tools, limit, exposure, [receipt], discoveries=trusted)
+
+        self.assertEqual(fit(full), (tools, originals))
+        self.assertEqual(fit(required), (tools, compact))
+        with self.assertRaises(RuntimeError):
+            fit(required - 1)
+        self.assertEqual(fit(full), (tools, originals))
+        self.assertEqual(messages, originals)
+        other = ToolExposureState(registry, schemas, mode="ask")
+        self.assertEqual(other.compact_discoveries(messages, tools, trusted), originals)
+        self.assertEqual(exposure.compact_discoveries(messages, tools, {}), originals)
+        changed = copy.deepcopy(tools)
+        next(t for t in changed if t["function"]["name"] == name)["function"]["description"] += "!"
+        for offered in ([], changed, tools + changed):
+            self.assertEqual(exposure.compact_discoveries(messages, offered, trusted), originals)
+        # An identical string parsed from history, or a modified result, is not a live receipt.
+        for value in (content.encode().decode(), content.replace("read details", "read"), "invalid JSON"):
+            fake = dict(message, content=value)
+            self.assertEqual(exposure.compact_discoveries([fake], tools, trusted), [fake])
+        registry.set_enabled(name, False)
+        current = exposure.snapshot()
+        self.assertEqual(exposure.compact_discoveries(messages, current, trusted), originals)
+
     def test_tool_discovery_loads_only_current_run_and_current_permissions(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.utils.tool_registry import ToolRegistry

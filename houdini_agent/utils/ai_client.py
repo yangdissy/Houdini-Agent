@@ -3198,8 +3198,8 @@ class AIClient:
                     tool_calls_history=history, call_records=records, iterations=iteration, usage=usage,
                     write_status=status, verification_complete=False, **extra)
 
-    def _fit_followup(self, messages, tools, limit, exposure, history, update_prompt=None):
-        """Never trim a receipt to make room for optional definitions."""
+    def _fit_followup(self, messages, tools, limit, exposure, history, update_prompt=None, discoveries=None):
+        """Drop optional definitions before considering any repeated discovery text."""
         try:
             self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
         except RuntimeError:
@@ -3208,8 +3208,14 @@ class AIClient:
             tools = exposure.drop_optional()
             if update_prompt:
                 update_prompt(tools)
-            self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
-        return tools
+            try:
+                self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
+            except RuntimeError:
+                if not discoveries or not hasattr(type(exposure), "compact_discoveries"):
+                    raise
+                messages = exposure.compact_discoveries(messages, tools, discoveries)
+                self._ensure_context_within_budget(messages, tools, limit)
+        return tools, messages
 
     def _agent_chunks(self, **options):
         try:
@@ -3271,6 +3277,7 @@ class AIClient:
         model = self._normalize_model_id(model)
         working_messages = list(messages)
         run_messages = []
+        discoveries = {}
 
         def _append_working_message(message):
             working_messages.append(message)
@@ -3388,8 +3395,8 @@ class AIClient:
                 on_iteration_start(iteration)
 
             try:
-                effective_tools = self._fit_followup(working_messages, effective_tools, context_limit,
-                                                     tool_exposure, tool_calls_history)
+                effective_tools, packet = self._fit_followup(working_messages, effective_tools, context_limit,
+                                                              tool_exposure, tool_calls_history, discoveries=discoveries)
             except RuntimeError as exc:
                 return failed(exc)
             exposed_names = {tool["function"]["name"] for tool in effective_tools}
@@ -3399,9 +3406,12 @@ class AIClient:
             # ★ Hook: on_before_request — 允许插件修改 messages
             try:
                 from .hooks import get_hook_manager as _ghm
-                working_messages = _ghm().fire_filter(
-                    'on_before_request', working_messages,
+                filtered = _ghm().fire_filter(
+                    'on_before_request', packet,
                     model=model, provider=provider, iteration=iteration)
+                if packet is working_messages:
+                    working_messages = filtered
+                packet = filtered
             except Exception:
                 pass
             
@@ -3411,7 +3421,7 @@ class AIClient:
             _this_iter_thinking = enable_thinking and (
                 bool(reasoning_effort) or iteration == 1 or server_error_retries > 0)
             for chunk_index, chunk in enumerate(self._agent_chunks(
-                messages=working_messages,
+                messages=packet,
                 model=model,
                 provider=provider,
                 temperature=temperature,
@@ -3986,11 +3996,14 @@ class AIClient:
                     if _loop_inject:
                         result_content += _loop_hint
 
-                    _append_working_message({
+                    message = {
                         'role': 'tool',
                         'tool_call_id': tool_id,
                         'content': result_content,
-                    })
+                    }
+                    _append_working_message(message)
+                    if tool_name == "search_tool_contracts" and arguments.get("load") is True and result.get("success"):
+                        discoveries[tool_id] = message
                     _needs_sanitize = True
 
                     if supports_vision and result.get('_viewport_image'):
@@ -4436,8 +4449,8 @@ class AIClient:
                 on_iteration_start(iteration)
 
             try:
-                effective_tools = self._fit_followup(working_messages, effective_tools, context_limit,
-                                                     tool_exposure, tool_calls_history, update_prompt)
+                effective_tools, _ = self._fit_followup(working_messages, effective_tools, context_limit,
+                                                        tool_exposure, tool_calls_history, update_prompt)
             except RuntimeError as exc:
                 return failed(exc)
             exposed_names = {tool["function"]["name"] for tool in effective_tools}

@@ -608,7 +608,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             return dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn))
 
         for confirm in (False, True):
-            for case in ("fits", "overflow", "stream", "unknown", "before", "fault",
+            for case in ("fits", "triple", "triple_fault", "overflow", "stream", "unknown", "before", "fault",
                          "stopped", "stop_unknown", "stop_before", "large"):
                 before = case in ("before", "stop_before")
                 tab, request, _ = self._idle_input(text, confirm)
@@ -628,12 +628,15 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 done = dict(type="done", usage={})
                 discovery = [call("find1", "search_tool_contracts", query="build_fx_branch", load=True, limit=1),
                              call("find2", "search_tool_contracts", query="create_node", load=True, limit=1), done]
+                if case.startswith("triple"):
+                    discovery.insert(-1, call("find3", "search_tool_contracts",
+                                              query="inspect_frame_range_risk", load=True, limit=1))
                 if case == "before":
                     discovery.insert(0, dict(type="content", content="step " * 2500))
                 write = call("call_create_node", "create_node", parent_path="/obj/gui_fixture",
                              node_type="grid", node_name="write1234")
                 finish = [dict(type="content", content="Complete."), done]
-                if case in ("stream", "unknown"):
+                if case in ("stream", "unknown", "triple_fault"):
                     finish = [dict(type="error", error="HTTP 503")]
                 client = object.__new__(AIClient)
                 client._stop_event = threading.Event()
@@ -659,13 +662,40 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 request(text, options=dict(context_limit=8192, fx_message=message, fx_brief=brief),
                         existing=True, runner=run)
                 result = results[0]
-                self.assertEqual(result["ok"], case == "fits", (case, result.get("error")))
-                expected = ["find1", "find2"] + ([] if before else ["call_create_node"])
+                self.assertEqual(result["ok"], case in ("fits", "triple"), (case, result.get("error")))
+                expected = ["find1", "find2"]
+                if case.startswith("triple"):
+                    expected.append("find3")
+                    packet = client.chat_stream.call_args.kwargs
+                    tools = packet["tools"]
+                    names = {s["function"]["name"] for s in tools}
+                    self.assertTrue({"build_fx_branch", "create_node", "inspect_frame_range_risk",
+                                     "get_network_structure", "search_node_types", "search_tool_contracts"} <= names)
+                    sent = packet["messages"]
+                    estimate = client._estimate_messages_tokens
+                    self.assertLessEqual(estimate(sent, tools), 8192)
+                    raw = {m["tool_call_id"]: m for m in result["new_messages"] if m["role"] == "tool"}
+                    restored = [raw.get(m.get("tool_call_id"), m) for m in sent]
+                    compact = estimate(restored, tools) > 8192
+                    for msg in sent:
+                        if msg["role"] != "tool":
+                            continue
+                        key = msg["tool_call_id"]
+                        original = raw[key]
+                        if key in ("find1", "find3") and compact:
+                            data, end = json.JSONDecoder().raw_decode(original["content"])
+                            del data["matches"][0]["description"]
+                            content = json.dumps(data, ensure_ascii=False) + original["content"][end:]
+                            self.assertEqual(msg, dict(original, content=content))
+                        else:
+                            self.assertEqual(msg, original)
+                if not before:
+                    expected.append("call_create_node")
                 self.assertEqual([m["tool_call_id"] for m in result["new_messages"] if m["role"] == "tool"], expected)
                 packets = {"before": 1, "overflow": 2, "large": 2, "stop_before": 2}
                 self.assertEqual(client.chat_stream.call_count, packets.get(case, 3))
                 self.assertEqual(tab._execute_tool_in_main_thread.call_count, int(not before))
-                if case == "fits":
+                if case in ("fits", "triple"):
                     names = {s["function"]["name"] for s in client.chat_stream.call_args.kwargs["tools"]}
                     self.assertTrue({"build_fx_branch", "create_node", "get_network_structure",
                                      "search_node_types", "search_tool_contracts"} <= names)

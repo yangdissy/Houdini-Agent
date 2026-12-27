@@ -2,6 +2,7 @@
 """Pure-ish assembly of provider messages and tool schemas for an agent request."""
 
 import copy
+import json
 import re
 import threading
 import uuid
@@ -68,6 +69,7 @@ class ToolExposureState:
         self.max_schema_tokens = max_schema_tokens
         self._record_event = record_event
         self._lock = threading.RLock()
+        self._issued_discoveries = set()
         self._counter = TokenOptimizer().calculate_message_tokens
         initial_names = {tool.get("function", {}).get("name", "") for tool in initial_tools}
         initial_names = registry._expand_tool_dependencies(initial_names)
@@ -200,12 +202,42 @@ class ToolExposureState:
         if removed:
             changes["evicted_tools"] = removed
         self._record({"event_type": "tool_exposure", "action": "load", **changes})
-        return {"success": True, "result": {
+        receipt = {
             "matches": [{"name": contract["name"], "description": contract["schema"]["function"].get("description", "")[:200]}
                         for contract in matches],
             **changes,
             "available": "Loaded tools are callable in the next model request, not in this response.",
-        }}
+        }
+        # Attest only the exact structured payload issued by this run, before hooks or formatting.
+        with self._lock:
+            self._issued_discoveries.add(json.dumps(receipt, ensure_ascii=False))
+        return {"success": True, "result": receipt}
+
+    def compact_discoveries(self, messages, tools, receipts):
+        """Build a send-only view. History, lookalike outputs and partial matches stay intact."""
+        descriptions = {}
+        for tool in tools:
+            fn = tool["function"]
+            name = fn["name"]
+            descriptions[name] = fn.get("description") if name not in descriptions else None
+        packet = list(messages)
+        for i, message in enumerate(messages):
+            if message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            original = receipts.get(message.get("tool_call_id"))
+            if not original or not isinstance(content, str) or content is not original["content"]:
+                continue
+            # The formatter may append instructions after the single JSON line.
+            line, newline, tail = content.partition("\n")
+            if line not in self._issued_discoveries:
+                continue
+            data = json.loads(line)
+            for match in data["matches"]:
+                if match["description"] and descriptions.get(match["name"]) == match["description"]:
+                    del match["description"]
+            packet[i] = dict(message, content=json.dumps(data, ensure_ascii=False) + newline + tail)
+        return packet
 
     def reject(self, name: str, provider_tool_call_id: str = "") -> dict:
         call_id = uuid.uuid4().hex
