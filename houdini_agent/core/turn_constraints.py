@@ -666,7 +666,9 @@ def _wire_proposal(name, args, text):
             return None, "连线目标不唯一"
         source, dest = paths
         between = clause[source.end():dest.start()]
-        link = re.search(rf"{_WIRE_TO}|\bto\b", between, re.I)
+        # The verb may precede both nodes (连接 A 到 B) or sit between them.
+        # The clause must already carry a wiring verb, so 到 alone cannot authorize a write.
+        link = re.search(r"到|\bto\b", between, re.I)
         if not link:
             continue
         if name != "connect_nodes":

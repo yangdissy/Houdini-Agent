@@ -907,6 +907,36 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target, input_index=2)["success"])
         self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
 
+    def test_leading_wire_verb_binds_both_paths_and_ordinal_before_group_dispatch(self):
+        from unittest.mock import Mock
+        from houdini_agent.utils.ai_client import AIClient
+        target = dict(from_path="/obj/lab/source", to_path="/obj/lab/dest", input_index=1)
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            request("连接 /obj/lab/source 到 /obj/lab/dest 的第二个输入")
+            self.assertTrue(load("connect_nodes")["success"])
+            client = object.__new__(AIClient)
+            client._tool_executor = tab._execute_tool_with_todo
+            executor = client._get_streaming_tool_executor()
+            exposure = tab._tool_exposure
+            hou = Mock()
+            with patch.dict("sys.modules", hou=hou), patch.object(tab, "_execute_tool_impl") as adapter:
+                for change in (dict(from_path="/obj/source"), dict(to_path="/obj/dest"),
+                               dict(input_index=2), dict(input_index=0)):
+                    wrong = dict(target, **change)
+                    calls = [("ok", "connect_nodes", target, {}), ("bad", "connect_nodes", wrong, {})]
+                    blocked = executor.execute_round(calls, tool_exposure=exposure,
+                        exposed_names=exposure.exposed_names())["results_ordered"]
+                    blocked.append(tab._execute_tool_with_todo("connect_nodes", **wrong))
+                    self.assertEqual([r["execution_stage"] for r in blocked], ["not_started"] * 3)
+                adapter.assert_not_called()
+                tab._request_tool_confirmation.assert_not_called()
+                hou.undos.group.assert_not_called()
+                hou.setUpdateMode.assert_not_called()
+            self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target)["success"])
+            tab._execute_tool_in_main_thread.assert_called_once_with("connect_nodes", target)
+
     def test_box_vectors_axes_staging_and_other_nodes(self):
         for text, kind, params in (
             ("创建一个盒子，尺寸为 2", "box", {"sizex": 2, "sizey": 2.0, "sizez": 2}),
