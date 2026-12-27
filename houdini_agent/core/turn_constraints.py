@@ -68,9 +68,14 @@ _DEPENDENCY = re.compile(
     re.I | re.ASCII)
 _STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
+_NUMBER = r"-?\d+(?:\.\d+)?"
+_ASSIGN = r"(?:\s*(?:为|=|[:：]|is\b)\s*|\s+)"
+_SIZE = re.compile(rf"(?<![a-z_])(?:尺寸|边长|size)(?:{_ASSIGN}|\s+(?:of|to)\s+|改为|改成)"
+                   rf"({_NUMBER})(?![a-z\d]|\.\d|\s*[x×*])", re.I | re.ASCII)
 # Only join complete creation objects. Unknown continuations must still be
 # checked as separate instructions, including requests to wait for a signal.
-_NODE_NOUN = r"(?:(?:null|box|sphere|grid|merge|tube|line|circle|curve|transform)(?: node| sop)?|[a-z_]\w* node)"
+_NODE_NOUN = (rf"(?:(?:(?:{_SIZE.pattern} )?box|null|sphere|grid|merge|tube|line|circle|curve|transform)"
+              r"(?: node| sop)?|[a-z_]\w* node)")
 _NODE_ID = r"(?:named target|target|[a-z]|[a-z_]\w*[_0-9]\w*|(?-i:[A-Z]{2,3}))"
 _NODE_ITEM = rf"(?:(?:an?|one|another) )?{_NODE_NOUN}(?: {_NODE_ID})?"
 _NODE_LIST = re.compile(
@@ -88,8 +93,6 @@ _ASK_FIRST = re.compile(r"先(?:征得|问|询问)|请问我|\b(?:ask me|get my 
 _GATED_LEAD = re.compile(
     r"^(?:请|先|应等|只在|只有|[等待]|收到|在|(?:only|after|once|wait|you can)\b)", re.I)
 _FIELD = r"(?:[trs][xyz]|scale|size|frame|帧|缩放|尺寸)"
-_NUMBER = r"-?\d+(?:\.\d+)?"
-_ASSIGN = r"(?:\s*(?:为|=|[:：]|is\b)\s*|\s+)"
 _PARAMETER_NOTE = re.compile(rf"{_FIELD}{_ASSIGN}{_NUMBER}", re.I | re.ASCII)
 # A concrete scene comparison is a predicate for the agent to check, not
 # evidence of user approval. Preserve the full request for the agent.
@@ -653,8 +656,6 @@ def conflicts(name, args, meta, denied):
 
 _PORT_NUMBER = re.compile(r"(第\s*)?([零一二三四五六七八九十]|\d+)(st|nd|rd|th)?", re.I)
 _BOX = re.compile(r"盒子?|立方体|方块|\bbox\b", re.I | re.ASCII)
-_SIZE = re.compile(rf"(?<![a-z_])(?:尺寸|边长|size)(?:{_ASSIGN}|\s+(?:of|to)\s+|改为|改成)"
-                   rf"({_NUMBER})(?![a-z\d]|\.\d|\s*[x×*])", re.I | re.ASCII)
 _SET_LATER = re.compile(r"(?:再|然后|后|then |and )\s*(?:设置|调整|修改|set |change )(?:其|它的|its |the )?\s*$", re.I)
 _SIZE_AXES = {"sizex", "sizey", "sizez"}
 
@@ -712,6 +713,7 @@ def _size_proposal(name, args, text, attempted):
     batch = name == "create_nodes_batch"
     setter = name in {"set_node_parameter", "batch_set_parameters"}
     boxes = []
+    null_size = False
     if not setter:
         nodes = args.get("nodes") if batch else [args]
         if not isinstance(nodes, list):
@@ -720,10 +722,12 @@ def _size_proposal(name, args, text, attempted):
             if not isinstance(spec, dict):
                 return None, "节点提议不是对象"
             kind = (spec.get("type") if batch else None) or spec.get("node_type")
-            if kind not in ("box", "sop/box"):
-                continue
             field = "parms" if batch and spec.get("parameters") is None else "parameters"
             params = spec.get(field) or {}
+            if kind not in ("box", "sop/box"):
+                if kind in ("null", "sop/null") and isinstance(params, dict):
+                    null_size |= "size" in params or bool(_SIZE_AXES.intersection(params))
+                continue
             if not isinstance(params, dict):
                 return None, "Box 的参数必须是对象"
             size = params.get("size")
@@ -733,6 +737,8 @@ def _size_proposal(name, args, text, attempted):
     sizes = list(_SIZE.finditer(text))
     if not sizes or not _BOX.search(text) or not _ACTIONS["create"].search(text):
         return None, ""
+    if null_size:
+        return None, "指定的 Box 尺寸不能用于 Null 节点"
     if len(sizes) != 1:
         return None, "有多项尺寸，无法确定对应关系"
     size = sizes[0]

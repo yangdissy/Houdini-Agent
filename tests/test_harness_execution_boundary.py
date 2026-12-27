@@ -969,6 +969,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 "Create a Null and wait for my signal", "Create two Null nodes named A and WAIT",
                 "Create a Null and a Grid only after I sign", "Create a Null and a Box, pending my review",
                 "Create a Null and a Sphere and await further instructions",
+                "Do not create a size 2 box and a null", "Create a size 2 box and a null?",
+                "Create a size 2 box and a null after I approve", "Create a size 2 null and a box",
             ):
                 self.assertNotEqual(task_intent(text), "edit", text)
                 for paused in (False, True):
@@ -977,6 +979,72 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     self.assertEqual((loaded, writes), (False, 0), text)
             self.assertEqual(self._node_request("A Grid and a Merge", confirm, paused=True,
                 budget=64000, tool="create_nodes_batch"), (False, False, 0))
+
+    def test_sized_box_list_checks_the_entire_batch_before_confirmation(self):
+        from houdini_agent.core.turn_constraints import task_intent
+        from houdini_agent.utils.ai_client import AIClient
+
+        text, tool = "Create a size 2 box and a null", "create_nodes_batch"
+        self.assertEqual(task_intent(text), "edit")
+        self.assertEqual(task_intent("Add a Null and a size 1.25 Box SOP"), "edit")
+        box = dict(id="a", type="box", parameters={"size": 2})
+        null = dict(id="b", type="null")
+        expected = dict(nodes=[dict(box, parameters={"size": [2, 2, 2]}), null])
+        for budget in (8192, 64000):
+            for approval in (None, True, False):
+                tab, request, load = self._idle_input(text, approval is not None)
+                tab._request_tool_confirmation.return_value = approval
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                events = request(text, existing=True, options=dict(context_limit=budget))
+                exposure = tab._tool_exposure
+                found = load(tool)
+                required = exposure.registry._expand_tool_dependencies({tool, "search_tool_contracts"})
+                cost = exposure._counter([], tools=exposure._schemas(sorted(required)))
+                self.assertEqual(found["success"], cost <= budget // 3)
+                events.iteration(2)
+                client = object.__new__(AIClient)
+                client._tool_executor = tab._execute_tool_with_todo
+                stream = client._get_streaming_tool_executor()
+
+                def run(label, *nodes):
+                    return stream.execute_round([(label, tool, dict(nodes=list(nodes)), {})],
+                        tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"][0]
+
+                if not found["success"]:
+                    self.assertEqual(budget, 8192)
+                    self.assertEqual(found["error_code"], "tool_schema_budget")
+                    self.assertEqual(found["required_schema_tokens"], cost)
+                    self.assertEqual(run("over", box, null)["error_code"], "tool_not_exposed")
+                    tab._request_tool_confirmation.assert_not_called()
+                    tab._execute_tool_in_main_thread.assert_not_called()
+                    continue
+                for denied in (
+                    run("wrong", null, dict(box, parameters={"size": 3})),
+                    run("custom", dict(box, type="studio::box"), null),
+                    run("extra", box, dict(null, parms={"size": 2})),
+                    run("axis", box, dict(null, parameters={"sizex": 7})),
+                ):
+                    self.assertEqual(denied["error_code"], "policy_denied")
+                    self.assertEqual(denied["execution_stage"], "not_started")
+                tab._request_tool_confirmation.assert_not_called()
+                tab._execute_tool_in_main_thread.assert_not_called()
+                result = run("corrected", box, null)
+                if approval is False:
+                    self.assertEqual(result["error_code"], "confirmation_cancelled")
+                    tab._execute_tool_in_main_thread.assert_not_called()
+                else:
+                    self.assertTrue(result["success"])
+                    events.iteration(3)
+                    repeat = run("repeat", *expected["nodes"])
+                    self.assertEqual(repeat["error_code"], "policy_denied")
+                    self.assertEqual(repeat["execution_stage"], "not_started")
+                    tab._execute_tool_in_main_thread.assert_called_once_with(tool, expected)
+                if approval is not None:
+                    tab._request_tool_confirmation.assert_called_once_with(tool, expected)
+                else:
+                    tab._request_tool_confirmation.assert_not_called()
+                self.assertEqual(box["parameters"]["size"], 2)
 
     def test_dual_null_budget_preserves_full_contracts_or_refuses_before_dispatch(self):
         import threading
