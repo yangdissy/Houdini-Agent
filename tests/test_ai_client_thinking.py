@@ -221,6 +221,153 @@ class AIClientThinkingHintTest(unittest.TestCase):
                      'usage': {'output_tokens': 4}})
         return body, [{'type': 'message_stop'}]
 
+    def test_provider_faults_stay_private_through_agent_history_and_restart(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from tests.test_harness_execution_boundary import HarnessExecutionBoundaryTest
+        from houdini_agent.core.cache_mixin import _restore_interruption
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.core.session_state import SessionState
+        from houdini_agent.core.workspace_persistence import save_workspace, load_restore_plan
+
+        marker = "private-synthetic-value"
+        echo = f"https://example.invalid/?token={marker} body={marker}"
+        error = {"message": echo}
+        cases = [
+            ("openai", "http_json", []), ("openai", "http_text", []),
+            ("openai", "event", [{"error": error}]),
+            ("of3d", "connection", [ConnectionError(echo)]),
+            ("of3d", "event", [{"type": "response.failed", "response": {
+                "error": error, "usage": {"input_tokens": 9, "output_tokens": 2}}}]),
+            ("openai", "connection", [ConnectionError(echo)]),
+            ("openai", "exception", [RuntimeError(echo)]),
+        ]
+        for provider, source, frames in cases:
+            for written in (False, True):
+                with self.subTest(provider=provider, source=source, written=written):
+                    fixture = HarnessExecutionBoundaryTest()
+                    self.addCleanup(fixture.doCleanups)
+                    text = "Create a box"
+                    tab, request, _ = fixture._idle_input(text, False)
+                    tab._on_send()
+                    sid = tab._agent_session_id = tab._session_id
+                    tab._run_progress = RunProgress(False)
+                    tab._add_tool_result = mock.Mock()
+                    tab._append_session_diagnostics_records = mock.Mock()
+                    retries = not written and (source.startswith("http") or source == "connection")
+                    attempts = 4 if retries else 1
+                    client = self._wire_client([frames] * attempts)
+                    client._max_retries = 1
+                    client._of3d_observer = mock.Mock()
+                    if source.startswith("http"):
+                        responses = list(client._http_session.post.side_effect)
+                        for response in responses:
+                            response.status_code = 401
+                            response.json.return_value = {"error": error} if source == "http_json" else {}
+                            response.text = echo
+                        client._http_session.post.side_effect = responses
+                    client._tool_executor = tab._execute_tool_with_todo
+                    del client._get_streaming_tool_executor
+                    stream = client.chat_stream
+                    if written:
+                        call = self._tool_call_chunk("call_box", "create_node")
+                        call["tool_call"]["function"]["arguments"] = json.dumps(
+                            dict(parent_path="/obj/gui_fixture", node_type="box"))
+                        client.chat_stream = mock.Mock(side_effect=[iter([call, dict(type="done")]),
+                            stream([], provider=provider, model="test")])
+                    result = {}
+
+                    def run(_, payload, *, tool_exposure, events, **kw):
+                        result.update(client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                            model="test", provider=provider, tool_exposure=tool_exposure, max_iterations=6,
+                            on_tool_call=events.tool_call, on_tool_result=events.tool_result,
+                            on_iteration_start=events.iteration))
+                        return result
+
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        request(text, existing=True, runner=run)
+                        tab._finish_run_output = mock.Mock(return_value=True)
+                        tab._agent_response = tab._current_response = None
+                        tab._set_running = lambda _: setattr(tab, "_agent_session_id", None)
+                        tab._on_agent_finished()
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(tab._execute_tool_in_main_thread.call_count, int(written))
+                    self.assertEqual(result["write_status"], "executed" if written else "not_started")
+                    history = tab._conversation_history
+                    state = SessionState(sid, "now", history, interruption=tab._sessions[sid]["recovery"].checkpoint())
+                    with tempfile.TemporaryDirectory() as tmp:
+                        self.assertTrue(save_workspace(Path(tmp), {sid: state}, [(sid, "A")], sid))
+                        record = load_restore_plan(Path(tmp)).sessions[0][2]
+                        for path in Path(tmp).rglob("*"):
+                            if path.is_file():
+                                self.assertNotIn(marker.encode(), path.read_bytes())
+                    self.assertEqual(history, record.conversation_history)
+                    restored = {}
+                    _restore_interruption(restored, record.interruption)
+                    self.assertEqual(bool(restored.get("writes_paused")), written)
+                    self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"],
+                                     ["call_box"] if written else [])
+                    self.assertEqual(client._http_session.post.call_count, attempts)
+                    if source.startswith("http"):
+                        self.assertIn("HTTP 401", history[-1]["content"])
+                    if written:
+                        self.assertIn("核验未完成", history[-1]["content"])
+                        self.assertEqual(history[-3]["tool_calls"][0]["id"], "call_box")
+                        tab._sessions[sid] = restored
+                        tab._retry_last_request()
+                        self.assertFalse(tab._start_agent_run.call_args.args[0]["use_agent"])
+                        tab._execute_tool_in_main_thread.assert_called_once()
+                    telemetry = client._of3d_observer.submit.call_args_list
+                    if provider == "of3d":
+                        self.assertEqual(len(telemetry), attempts)
+                        last = telemetry[-1].args[0]
+                        self.assertEqual(last["status"], "connection_error" if source == "connection" else "failed")
+                        if source == "event":
+                            self.assertEqual(last["usage"]["completion_tokens"], 2)
+                    for captured in (result, output.getvalue(), history, telemetry,
+                                     tab._append_session_diagnostics_records.call_args_list):
+                        self.assertNotIn(marker, str(captured))
+
+    def test_provider_error_keeps_retry_classification_without_remote_detail(self):
+        from houdini_agent.utils.provider_adapters import AnthropicStreamEventParser
+
+        client = self._wire_client([[], []])
+        first, second = client._http_session.post.side_effect
+        first.status_code = 400
+        first.json.return_value = {"error": {"message": "temperature only 1 private-detail"}}
+        second.iter_content.return_value = [b'data: [DONE]\n\n']
+        client._http_session.post.side_effect = [first, second]
+        events = list(client.chat_stream([], provider="openai", model="test"))
+        self.assertEqual(client._http_session.post.call_count, 2)
+        self.assertEqual(client._http_session.post.call_args.kwargs["json"]["temperature"], 1)
+        self.assertNotIn("private-detail", str(events))
+        for message, flag in (("too many tokens", "context"), ("HTTP 503", "transient"),
+                              ("tool_call_id", "unpaired"), ("Connection broken", "native_transient"),
+                              ("function tools with reasoning_effort", "reasoning")):
+            first.json.return_value = {"error": {"message": message + " private-detail"}}
+            chunk = client._stream_http_error(first, 0)
+            self.assertIn(flag, chunk["error_flags"])
+            self.assertNotIn("private-detail", str(chunk))
+        parser = AnthropicStreamEventParser(client._parse_usage, False)
+        self.assertNotIn("private-detail", str(parser.process_event("error", json.dumps(first.json()))))
+
+    def test_nonstream_provider_errors_omit_body_and_url(self):
+        for provider in ("of3d", "openai", "duojie"):
+            client = self._wire_client([[]])
+            client._max_retries = 1
+            response = next(client._http_session.post.side_effect)
+            client._http_session.post.side_effect = [response]
+            response.status_code = 200 if provider == "of3d" else 403
+            response.json.return_value = {"status": "failed", "error": {"message": "private-detail"}}
+            response.raise_for_status.side_effect = RuntimeError("https://example.invalid/?token=private-detail")
+            result = client.chat([], provider=provider, model="test")
+            self.assertFalse(result["ok"])
+            self.assertNotIn("private-detail", str(result))
+            if provider != "of3d":
+                self.assertIn("403", result["error"])
+
     def test_stream_fault_never_forwards_untrusted_exception_payloads(self):
         for args in ((), ("",), ("connection refused\nAuthorization: Bearer synthetic-token",),
                      ("password=synthetic",), ("https://user:synthetic@example.invalid",),

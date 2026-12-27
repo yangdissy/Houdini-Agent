@@ -10,6 +10,65 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from houdini_agent.utils.provider_normalization import payload_temperature
 
 
+def error_flags(message, exception_type=None):
+    """Classify before discarding provider text. Only local labels leave the parser."""
+    lower = message.lower()
+    flags = []
+    if "http 413" in lower:
+        flags.append("body_limit")
+    if "body_limit" in flags or any(term in lower for term in (
+        "context_length_exceeded", "maximum context length", "max_tokens", "token limit",
+        "too many tokens", "request too large", "payload too large", "context window", "input too long",
+    )):
+        flags.append("context")
+    elif "HTTP 4" in message:
+        flags.append("format")
+    if "temperature" in lower or "only 1" in lower:
+        flags.append("temperature")
+    if ("http 400" in lower and "reasoning_effort" in lower and
+            ("function tools with reasoning_effort" in lower or "does not support 'none'" in lower)):
+        flags.append("reasoning")
+    if "tool_call_id" in message or "tool_calls" in message:
+        flags.append("unpaired")
+    # An exception's display detail must not cause a new retry.
+    reason = exception_type or message
+    if any(term in reason for term in ("HTTP 502", "HTTP 503", "HTTP 529", "压缩失败", "no available")):
+        flags.append("transient")
+    elif any(term in reason for term in (
+        "InvalidChunkLength", "ChunkedEncodingError", "Connection broken", "IncompleteRead",
+        "ConnectionReset", "RemoteDisconnected", "连接错误", "连接中断",
+    )):
+        flags.append("native_transient")
+    return flags
+
+
+def provider_error(detail, source, status=None):
+    """Never copy a provider message, response body or unknown code into history."""
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    prefix = f"HTTP {status}" if status is not None else source
+    text = str(detail)
+    flags = error_flags(f"{prefix}: {text}")
+    hint = {
+        400: "请求参数无效，请检查模型和工具设置", 401: "身份验证失败，请检查凭据",
+        403: "服务拒绝访问，请检查权限", 404: "请检查模型和服务地址",
+        429: "请求受限，请检查额度或稍后再试",
+    }.get(status, "服务请求失败，请检查服务状态和模型配置")
+    if "model_endpoint_mismatch" in text:
+        hint = "model_endpoint_mismatch，模型与服务地址不匹配"
+    elif "max_output_tokens" in text:
+        hint = "max_output_tokens，输出达到上限"
+    elif "reasoning" in flags:
+        hint = "模型不支持当前 reasoning_effort 配置"
+    elif "context" in flags:
+        hint = "请求体或上下文超限，请减少输入"
+    elif "unpaired" in flags:
+        hint = "请检查工具调用与回执配对"
+    elif "temperature" in flags:
+        hint = "请检查模型的温度设置"
+    return {"type": "error", "error": f"{prefix}: {hint}", "error_flags": flags}
+
+
 class AnthropicRequestAdapter:
     """Build Anthropic Messages protocol requests from OpenAI-shaped inputs."""
 
@@ -546,8 +605,7 @@ class AnthropicStreamEventParser:
             })
 
         elif ev_type == "error":
-            err_msg = data.get("error", {}).get("message", str(data))
-            results.append({"type": "error", "error": err_msg})
+            results.append(provider_error(data.get("error") or data, "Anthropic"))
 
         return results
 

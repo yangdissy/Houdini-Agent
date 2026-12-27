@@ -455,3 +455,13 @@ python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py
 专项复跑 `python -m pytest -q tests/test_ai_client_thinking.py tests/test_harness_execution_boundary.py tests/test_runtime_session_ownership.py tests/test_cache_mixin_runtime.py -k "stream_fault or gui_stream_exception or interrupted_receipts or grid_emitter or repeated_review or restore_interrupted or summary_cancellation"`。涵盖原生及 JSON 写后断流、逐步确认开关、配对回执、暂停、主动停止和重复恢复。产品仅改 `ai_client.py`，物理行 5,000 → 5,022，排除空行和整行注释 4,123 → 4,141。两个测试文件净增 57 行。
 
 按第十二轮命令，估算与实际分词各通过 2,080 项，各排除 21 项宿主测试。仅验证离线流式异常和模拟界面消费，未启动 Houdini、GUI、真实模型或生产镜头。未更改服务端正常返回的 HTTP 错误消息处理。原样 GUI 第三轮仍需实机复验。
+
+## 第二十二轮 · 服务端错误与持久记录
+
+在 `b579a8c` 给 HTTP 401 的 JSON、纯文本、OpenAI 流内错误、OF3D 连接异常及失败事件注入含查询凭据与正文的合成标记。另以普通连接及运行时异常对照，每类分别在写前与模拟写入一次后触发。真实请求组装、协议解析和界面终止消费后保存临时工作区并重开，修复前历史与缓存命中 10/14 组，标准输出命中 5/14 组。修复后均为 0/14，诊断、计量和返回消息也未发现该标记。
+
+解析时将原文转换为本地分类，界面仅收到状态码、已知错误代码和本地说明。统一原生工具与 JSON 的重试分类，保留原生工具拒绝、温度回退、配对修复与请求体预算。写前两类 HTTP 与两类连接错误各请求 4 次，其余各 1 次。写后各只请求 1 次，恢复后保持配对和暂停，重试不再次写入。各组次数均与基线相同。另对照原版两套分类表达式，11 种状态（含无状态码）与 25 类错误交叉，550 次上下文、临时故障等判断一致。同步处理 Anthropic 流内错误、普通非流式 HTTP 异常和 OF3D 非流式失败详情。
+
+复跑 `python -m pytest -q tests/test_ai_client_thinking.py tests/test_of3d_usage.py -k "provider_faults or provider_error or stream_fault or temperature or http_rejections or of3d"`。两个产品文件物理行 5,579 → 5,603，排除空行和整行注释 4,626 → 4,659。测试文件净增 147 行。范围限于错误路径，不对模型正常返回的正文做过滤，也不改写既存会话文件。
+
+按第十二轮命令，估算和实际分词各通过 2,083 项，各排除 21 项宿主测试。专项 40 项通过，包括上一轮短诊断、主动停止和重开后防重复写入。未修改 GUI 探针，未运行宿主、真实模型或生产镜头。

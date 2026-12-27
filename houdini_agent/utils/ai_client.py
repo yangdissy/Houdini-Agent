@@ -26,7 +26,9 @@ from ..utils.token_optimizer import (
     plan_context_rounds,
     prune_context_assembly_to_token_target,
 )
-from houdini_agent.utils.provider_adapters import AnthropicRequestAdapter, AnthropicStreamEventParser
+from houdini_agent.utils.provider_adapters import (
+    AnthropicRequestAdapter, AnthropicStreamEventParser, error_flags, provider_error,
+)
 from houdini_agent.utils.provider_normalization import (
     DUOJIE_ANTHROPIC_MODELS,
     model_capabilities,
@@ -603,6 +605,12 @@ _LIMIT_WRAP_UP_HINT = (
     "然后简要总结已完成的内容和剩余步骤，便于用户发送「继续」后接着执行。"
 )
 _TOOL_LIMIT_SKIPPED_RESULT = "[未执行] 已达到本次运行的工具调用次数上限，此调用未执行。"
+
+
+def _stream_error_flags(chunk):
+    if "error_flags" in chunk:
+        return chunk["error_flags"]
+    return error_flags(chunk.get("error", ""), chunk.get("exception_type"))
 
 
 def _stream_fault(exc):
@@ -2479,7 +2487,7 @@ class AIClient:
             message = response.text
 
         status = response.status_code
-        chunk = {'type': 'error', 'error': f'HTTP {status}: {message}'}
+        chunk = provider_error(message, "HTTP", status)
         if attempt == 0 and status in (400, 422) and re.search(
             r"(?:\bdoes(?: not|n't) support (?:tools|(?:native )?(?:tool|function) calling)"
             r"|(?:\btools|['\"`]tools['\"`]|\b(?:native )?(?:tool|function) calling) (?:is|are) not supported"
@@ -2489,6 +2497,7 @@ class AIClient:
             message.strip(), re.IGNORECASE,
         ):
             chunk['native_tools_unsupported'] = True
+            chunk['error'] = f"HTTP {status}: 当前模型不支持原生工具调用"
         return chunk
 
     def _stream_lines(self, response):
@@ -2748,7 +2757,7 @@ class AIClient:
                             meter.status = 'incomplete' if kind == 'response.incomplete' else 'failed'
                             detail = (failed.get('error') or failed.get('incomplete_details')
                                       or event.get('error') or kind)
-                            yield {'type': 'error', 'error': str(detail)}
+                            yield provider_error(detail, "OF3D")
                             return
                     if self._stop_event.is_set():
                         meter.status = 'stopped'
@@ -2775,7 +2784,7 @@ class AIClient:
                 if attempt < self._max_retries - 1:
                     time.sleep(self._retry_delay * (attempt + 1))
                     continue
-                yield {'type': 'error', 'error': f'连接错误: {exc}'}
+                yield {'type': 'error', 'error': f'连接错误: {_stream_fault(exc)}'}
                 return
             finally:
                 meter.finish()
@@ -2884,8 +2893,7 @@ class AIClient:
 
     @staticmethod
     def _retry_temperature(payload, error):
-        message = error.lower()
-        if payload.get('temperature') != 1 and ('temperature' in message or 'only 1' in message):
+        if payload.get('temperature') != 1 and 'temperature' in error.get('error_flags', ()):
             payload['temperature'] = 1
             return True
         return False
@@ -2908,7 +2916,7 @@ class AIClient:
                         if retry and response.status_code >= 500:
                             time.sleep(self._retry_delay * (attempt + 1))
                             continue
-                        if not anthropic and self._retry_temperature(payload, error['error']):
+                        if not anthropic and self._retry_temperature(payload, error):
                             continue
                         yield error
                         return
@@ -2962,7 +2970,7 @@ class AIClient:
             except json.JSONDecodeError:
                 continue
             if data.get('error'):
-                yield {'type': 'error', 'error': str(data['error'])}
+                yield provider_error(data['error'], "OpenAI")
                 return
             if data.get('usage'):
                 usage = self._parse_usage(data['usage'])
@@ -3059,7 +3067,8 @@ class AIClient:
                     raise ValueError('Invalid OF3D response')
                 meter.response(obj, self._parse_usage)
                 if obj.get('status') in ('failed', 'incomplete'):
-                    return {'ok': False, 'error': str(obj.get('error') or obj.get('incomplete_details'))}
+                    failure = provider_error(obj.get('error') or obj.get('incomplete_details'), "OF3D")
+                    return {'ok': False, 'error': failure['error']}
                 content = ''.join(part.get('text', '') for item in obj.get('output', [])
                                   if item.get('type') == 'message' for part in item.get('content', [])
                                   if part.get('type') == 'output_text')
@@ -3094,14 +3103,14 @@ class AIClient:
                 response = self._http_session.post(
                     url, json=payload, headers=headers, timeout=timeout, proxies={'http': None, 'https': None},
                 )
-                if not adapter and response.status_code != 200:
-                    try:
-                        error = response.json().get('error', {}).get('message', response.text)
-                    except Exception:
-                        error = response.text
-                    if self._retry_temperature(payload, error):
+                if response.status_code >= 400:
+                    error = self._stream_http_error(response, attempt)
+                    if not adapter and self._retry_temperature(payload, error):
                         continue
-                response.raise_for_status()
+                    if attempt < self._max_retries - 1:
+                        time.sleep(self._retry_delay)
+                        continue
+                    return {'ok': False, 'error': error['error']}
                 obj = response.json()
                 if adapter:
                     return adapter.normalize_response(obj, self._parse_usage)
@@ -3125,7 +3134,7 @@ class AIClient:
                 if attempt < self._max_retries - 1:
                     time.sleep(self._retry_delay)
                     continue
-                return {'ok': False, 'error': str(e)}
+                return {'ok': False, 'error': f'请求失败: {_stream_fault(e)}'}
         
         return {'ok': False, 'error': '请求失败'}
 
@@ -3483,7 +3492,7 @@ class AIClient:
                     error_msg = chunk.get('error', '')
                     if self._write_status(tool_calls_history) != "not_started":
                         return failed(error_msg)
-                    error_lower = error_msg.lower()
+                    flags = _stream_error_flags(chunk)
                     print(f"[AI Client] Agent loop error at iteration {iteration}: {error_msg}")
 
                     if (iteration == 1 and chunk_index == 0 and effective_tools
@@ -3493,47 +3502,15 @@ class AIClient:
                         loop_stop_reason = 'native_tools_unsupported'
                         break
                     
-                    # ---- 精确分类错误类型 ----
-                    if ('http 400' in error_lower and 'reasoning_effort' in error_lower
-                            and ('function tools with reasoning_effort' in error_lower
-                                 or "does not support 'none'" in error_lower)):
+                    if "reasoning" in flags:
                         should_abort = True
                         abort_error = error_msg
                         break
 
-                    # 1. 真正的上下文超限（API 明确告知 token 超限）
-                    is_http_413 = 'http 413' in error_lower
-                    is_context_exceeded = any(k in error_lower for k in (
-                        'context_length_exceeded', 'maximum context length',
-                        'max_tokens', 'token limit', 'too many tokens',
-                        'request too large', 'payload too large',
-                        'context window', 'input too long',
-                    )) or is_http_413
-                    
-                    # 2. 临时服务器错误 / 连接中断（502/503/529 / InvalidChunkLength 等）
-                    # Display detail must not turn a raised exception into a retry.
-                    transient_reason = chunk.get("exception_type", error_msg)
-                    is_server_transient = any(k in transient_reason for k in (
-                        'HTTP 502', 'HTTP 503', 'HTTP 529', 'no available',
-                        'InvalidChunkLength', 'ChunkedEncodingError',
-                        'Connection broken', 'IncompleteRead',
-                        'ConnectionReset', 'RemoteDisconnected',
-                        '连接错误', '连接中断',
-                    ))
-                    
-                    # 3. 压缩/格式问题
-                    # ★ 移除 iteration > 1 限制：iteration 1 也可能因历史消息
-                    #    格式问题（如未配对的 tool_calls）触发 400，需要清洗后重试
-                    is_format_error = ('HTTP 4' in error_msg and not is_context_exceeded)
-                    is_compress_fail = '压缩失败' in error_msg
-                    
-                    # ★ 专项检测：未配对的 tool_calls（API 明确报错）
-                    is_unpaired_tool_calls = 'tool_call_id' in error_msg or 'tool_calls' in error_msg
-                    
-                    is_recoverable = (is_context_exceeded or is_server_transient
-                                      or is_format_error or is_compress_fail)
-                    
-                    if is_recoverable:
+                    is_http_413 = "body_limit" in flags
+                    is_context_exceeded = "context" in flags
+                    is_server_transient = "transient" in flags or "native_transient" in flags
+                    if is_context_exceeded or is_server_transient or "format" in flags:
                         server_error_retries += 1
                         
                         # 超过最大重试次数 → 停止
@@ -3580,7 +3557,7 @@ class AIClient:
                                 abort_error = str(exc)
                                 break
                             
-                        elif is_server_transient or is_compress_fail:
+                        elif is_server_transient:
                             # ---- 临时服务器错误：先等待重试，不急着裁剪 ----
                             wait_seconds = 5 * server_error_retries
                             if on_content:
@@ -3604,7 +3581,7 @@ class AIClient:
                             
                         else:
                             # ---- 4xx 格式问题 ----
-                            if is_unpaired_tool_calls:
+                            if "unpaired" in flags:
                                 # ★ 专项修复：未配对的 tool_calls
                                 # 先强制重新清洗（补发占位 tool 消息），再重试
                                 print(f"[AI Client] 🔧 检测到未配对的 tool_calls，强制重新清洗消息")
@@ -4496,21 +4473,10 @@ class AIClient:
                     err_msg = chunk.get('error', '')
                     if self._write_status(tool_calls_history) != "not_started":
                         return failed(err_msg)
-                    err_lower = err_msg.lower()
-                    
-                    # 精确分类错误
-                    is_context_exceeded = any(k in err_lower for k in (
-                        'context_length_exceeded', 'maximum context length',
-                        'max_tokens', 'token limit', 'too many tokens',
-                        'request too large', 'payload too large',
-                        'context window', 'input too long',
-                    )) or ('http 413' in err_lower)
-                    is_http_413 = 'http 413' in err_lower
-                    is_server_transient = any(k in err_msg for k in (
-                        'HTTP 502', 'HTTP 503', 'HTTP 529', '压缩失败', 'no available'
-                    ))
-                    
-                    if is_context_exceeded or is_server_transient:
+                    flags = _stream_error_flags(chunk)
+                    is_http_413 = "body_limit" in flags
+                    is_context_exceeded = "context" in flags
+                    if is_context_exceeded or "transient" in flags:
                         server_error_retries += 1
                         if server_error_retries > max_server_retries:
                             if on_content:
