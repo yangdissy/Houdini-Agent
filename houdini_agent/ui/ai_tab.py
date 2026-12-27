@@ -143,7 +143,8 @@ class AITab(
     _appendContent = QtCore.Signal(str)
     _streamAttempt = QtCore.Signal(str, bool)
     _addStatus = QtCore.Signal(str)
-    _toolResultReady = QtCore.Signal(str, str)
+    _toolResultReady = QtCore.Signal(str, str, str)
+    _policyTimelineChanged = QtCore.Signal(str, str)
     _updateThinkingTime = QtCore.Signal()
     _agentFinished = QtCore.Signal()
     _updateTodo = QtCore.Signal(str, str, str)  # (todo_id, text, status)
@@ -178,6 +179,7 @@ class AITab(
 
     def __init__(self, parent=None, workspace_dir: Optional[Path] = None, username: Optional[str] = None):
         super().__init__(parent)
+        self._ui_thread_id = threading.get_ident()
 
         self._username = (username or "").strip().lower() or "default"
         user_paths = UserPaths(self._username)
@@ -311,6 +313,7 @@ class AITab(
         self._streamAttempt.connect(self._on_stream_attempt)
         self._addStatus.connect(self._on_add_status)
         self._toolResultReady.connect(self._add_tool_result_ui, QtCore.Qt.QueuedConnection)
+        self._policyTimelineChanged.connect(self._refresh_mode_guard_ui, QtCore.Qt.QueuedConnection)
         self._queued_slots = {"_add_tool_result_ui": self._toolResultReady}
         self._updateThinkingTime.connect(self._on_update_thinking)
         self._agentFinished.connect(self._on_agent_finished)
@@ -323,17 +326,10 @@ class AITab(
         self._executeToolRequest.connect(self._on_execute_tool_main_thread, QtCore.Qt.BlockingQueuedConnection)
         self._executeToolBatchRequest.connect(self._on_execute_tool_batch_main_thread, QtCore.Qt.BlockingQueuedConnection)
 
-        def _emit_tool_request(tool_name: str, request_kwargs: dict):
-            self._pending_tool_request_queue.put((tool_name, request_kwargs))
-            self._executeToolRequest.emit()
-
-        def _emit_batch_request(request_batch: list):
-            self._pending_tool_batch_queue.put(request_batch)
-            self._executeToolBatchRequest.emit()
-
         self._houdini_main_thread_executor = HoudiniMainThreadExecutor(
-            emit_tool_request=_emit_tool_request,
-            emit_batch_request=_emit_batch_request,
+            emit_tool_request=self._emit_tool_request,
+            emit_batch_request=self._emit_batch_request,
+            ui_thread_id=self._ui_thread_id,
             result_queue=self._tool_result_queue,
             pending_requests=self._pending_tool_request_queue,
             main_timeout=self._TOOL_MAIN_THREAD_TIMEOUT,

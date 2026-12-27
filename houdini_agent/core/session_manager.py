@@ -162,6 +162,8 @@ class SessionManagerMixin:
                          created_paths=self._session_agent_created_paths)
 
     def _load_edit_state(self, state):
+        if hasattr(self, '_refresh_mode_guard_ui'):
+            self._refresh_mode_guard_ui()
         self._pending_ops = state.setdefault('pending_ops', [])
         self._session_node_map = state.setdefault('node_map', {})
         self._session_agent_created_paths = state.setdefault('created_paths', set())

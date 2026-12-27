@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from itertools import count
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -49,11 +50,13 @@ class HoudiniMainThreadExecutor:
         identity_provider: Optional[Callable[[], dict]] = None,
         max_receipts: int = 32,
         pending_requests: Optional[queue.Queue] = None,
+        ui_thread_id: Optional[int] = None,
     ):
         self._emit_tool_request = emit_tool_request
         self._emit_batch_request = emit_batch_request
         self._result_queue = result_queue
         self._pending_requests = pending_requests
+        self._ui_thread_id = ui_thread_id
         self._started_operation_id = None
         self._main_timeout = main_timeout
         self._batch_timeout = batch_timeout
@@ -119,9 +122,19 @@ class HoudiniMainThreadExecutor:
             pass
         return "unknown"
 
+    @contextmanager
+    def _dispatch_guard(self, tool_name):
+        # A worker holding this lock may be waiting for the GUI to deliver its slot.
+        if not self._lock.acquire(blocking=threading.get_ident() != self._ui_thread_id):
+            yield {"success": False, "error": "Main-thread executor busy", "execution_stage": "not_started"}
+            return
+        try:
+            yield self._guard_result(tool_name)
+        finally:
+            self._lock.release()
+
     def execute(self, tool_name: str, kwargs: dict) -> ToolResult:
-        with self._lock:
-            guard = self._guard_result(tool_name)
+        with self._dispatch_guard(tool_name) as guard:
             if guard is not None:
                 return guard
 
@@ -207,8 +220,7 @@ class HoudiniMainThreadExecutor:
                 })
 
     def execute_batch(self, batch: ToolBatch) -> List[ToolResult]:
-        with self._lock:
-            guard = self._guard_result("batch")
+        with self._dispatch_guard("batch") as guard:
             if guard is not None:
                 return [guard for _ in batch]
 

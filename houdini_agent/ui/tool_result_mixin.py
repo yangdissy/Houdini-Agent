@@ -5,7 +5,7 @@ import json
 import re
 from houdini_agent.core.streaming_parser import response_for_output
 
-from houdini_agent.qt_compat import QtCore, invoke_on_main
+from houdini_agent.qt_compat import QtCore, invoke_on_main, is_qobject_alive, on_ui_thread
 from houdini_agent.ui.cursor_chat_widgets import (
     NodeOperationLabel,
     StreamingCodePreview,
@@ -23,6 +23,11 @@ class ToolResultMixin:
         """添加工具结果到执行流程（自动压缩长结果）"""
         if getattr(self, '_discard_run_output', False) is True:
             return
+        run_id = getattr(getattr(self, "_harness_state", None), "run_id", "")
+
+        def display(text):
+            invoke_on_main(self, "_add_tool_result_ui", name, text, run_id)
+
         success = result.get('success', True)
         result_text = str(result.get('result', '') if success else result.get('error') or result.get('result', ''))
         if name in ('run_skill', 'get_skill_instructions') and isinstance(arguments, dict):
@@ -56,7 +61,7 @@ class ToolResultMixin:
                 self._addPythonShell.emit(code, json.dumps(shell_data))
                 # 同时设置 ToolCallItem 结果
                 short = f"[ok] Python ({len(code.splitlines())} lines)" if success else f"[err] {result_text[:50]}"
-                invoke_on_main(self, "_add_tool_result_ui", name, short)
+                display(short)
                 # ★ 如果 execute_python 导致了节点变更，额外生成 checkpoint
                 if result.get('_node_changes'):
                     self._emit_node_operation(name, result)
@@ -75,7 +80,7 @@ class ToolResultMixin:
                 }
                 self._addSystemShell.emit(command, json.dumps(shell_data))
                 short = f"[ok] $ {command[:40]}" if success else f"[err] {result_text[:50]}"
-                invoke_on_main(self, "_add_tool_result_ui", name, short)
+                display(short)
                 return
         
         # Route each batch edit through the normal per-parameter card/ownership checks.
@@ -98,14 +103,8 @@ class ToolResultMixin:
                 if name != 'create_nodes_batch' or (result.get('dry_run') is False and result.get('_undo_snapshot')):
                     self._emit_node_operation(name, result)
                 # 同时设置 ToolCallItem 结果（折叠式，可展开查看完整内容）
-                invoke_on_main(self, "_add_tool_result_ui", name, f"[ok] {result_text}")
+                display(f"[ok] {result_text}")
                 return
-            else:
-                # 失败时也结束流式预览
-                if name in self._VEX_TOOLS:
-                    self._finalize_streaming_preview()
-                # 失败时显示错误信息（继续下面的逻辑）
-                pass
         
         # 添加到执行流程（CollapsibleSection 风格，点击展开查看完整结果）
         if response_for_output(self):
@@ -114,15 +113,28 @@ class ToolResultMixin:
                 self._addStatus.emit(
                     f"恢复建议: {name} 执行失败，可点 Policy 按钮查看时间线并切换 Plan/Ask。"
                 )
-            invoke_on_main(self, "_add_tool_result_ui", name, f"{prefix} {result_text}")
+            display(f"{prefix} {result_text}")
     
-    @QtCore.Slot(str, str)
-    def _add_tool_result_ui(self, name: str, result: str):
-        """在 UI 线程中添加工具结果"""
+    @QtCore.Slot(str, str, str)
+    def _add_tool_result_ui(self, name: str, result: str, run_id=""):
+        """One queued channel for execution headers and their prefixed results."""
+        if not on_ui_thread(self) or getattr(self, "_ai_tab_active", True) is False:
+            return
+        if run_id:
+            run = getattr(self, "_harness_state", None)
+            if (run_id != getattr(run, "run_id", None) or run.session_id != self._agent_session_id
+                    or self._agent_response is None):
+                return
         try:
             resp = response_for_output(self)
-            if resp:
-                resp.add_tool_result(name, result)
+            if not is_qobject_alive(resp):
+                return
+            if not result:
+                self._on_add_status(f"[tool]{name}")
+                return
+            if name in self._VEX_TOOLS and result.startswith("[err]"):
+                self._finalize_streaming_preview()
+            resp.add_tool_result(name, result)
         except RuntimeError:
             pass  # widget 已被 clear 销毁
 

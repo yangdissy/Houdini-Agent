@@ -398,6 +398,7 @@ class SendOrchestratorMixin:
         session_data = getattr(self, '_sessions', {}).get(getattr(self, '_session_id', None), {})
         current = (current_user_message or '').strip()
         agent_params['routing_anchor'] = _routing_anchor(self, current)
+        agent_params['manual_directive'] = self._build_manual_mode_directive(confirm_mode=agent_params['confirm_mode'])
         brief, fx_message = production_brief(session_data.get('fx_brief'), current_user_message)
         session_data['fx_brief'] = brief
         agent_params.update(fx_message=fx_message, fx_brief=brief)
@@ -752,7 +753,7 @@ class SendOrchestratorMixin:
             # ★ Houdini 更新模式硬约束注入（放在 system prompt 末尾，AI 无法忽略）
             # 只在用户/hip 自身处于 Manual 时注入——此时 _pre_agent_update_mode 记录的是
             # 用户原始模式（Agent 尚未切换或已恢复），若它就是 Manual 说明这是用户的持久设置。
-            manual_directive = self._build_manual_mode_directive(confirm_mode=confirm_mode)
+            manual_directive = agent_params.get('manual_directive')
             if manual_directive:
                 sys_prompt = sys_prompt + "\n\n" + manual_directive
             
@@ -944,9 +945,9 @@ class SendOrchestratorMixin:
                 required.add('create_plan')
 
             def record_exposure(record):
-                payload = dict(record, run_id=self._harness_state.run_id)
-                if self._append_session_diagnostics_records([payload], session_id=self._harness_state.session_id) is False:
-                    self._harness_state.audit_state['degraded'] = True
+                payload = dict(record, run_id=run.run_id)
+                if self._append_session_diagnostics_records([payload], session_id=run.session_id) is False:
+                    run.audit_state['degraded'] = True
 
             self._tool_exposure = ToolExposureState(
                 registry, tools, mode=exposure_mode, use_web=use_web, yolo_mode=yolo,
@@ -1068,9 +1069,10 @@ class SendOrchestratorMixin:
             def on_tool_call(name, arguments):
                 if progress is not None:
                     progress.started(name)
-                if name in _silent or ((plan_mode or confirmed_plan_execution) and name == 'create_plan'):
+                if (self._harness_state is not run or getattr(self, '_ai_tab_active', True) is False
+                        or name in _silent or ((plan_mode or confirmed_plan_execution) and name == 'create_plan')):
                     return
-                self._addStatus.emit(f"[tool]{name}")
+                self._toolResultReady.emit(name, "", run.run_id)
                 self._showToolStatus.emit(name)
 
             def on_tool_result(name, arguments, result):
@@ -1078,7 +1080,7 @@ class SendOrchestratorMixin:
                     progress.finished(result)
                 if delivery is not None:
                     delivery.observe(name, arguments, result)
-                if name not in _silent:
+                if name not in _silent and self._harness_state is run and getattr(self, '_ai_tab_active', True) is not False:
                     self._add_tool_result(name, result, arguments)
                     self._hideToolStatus.emit()
 

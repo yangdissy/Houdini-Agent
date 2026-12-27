@@ -7,7 +7,7 @@ import re
 import time
 import traceback
 
-from houdini_agent.qt_compat import QtCore, QtWidgets
+from houdini_agent.qt_compat import QtCore, on_ui_thread
 from houdini_agent.ui.i18n import tr
 from houdini_agent.core.harness_engine import GovernedToolExecutor
 from houdini_agent.core.houdini_main_thread_executor import OPERATION_ID_KEY
@@ -245,9 +245,12 @@ class ToolExecutionMixin:
 
     def _after_tool_result(self, tool_name: str, result: dict, arguments=None) -> None:
         self._track_agent_created_paths(tool_name, result, arguments)
-        if tool_name != 'set_update_mode' or not isinstance(result, dict) or not result.get('success'):
+        if tool_name != 'set_update_mode' or not on_ui_thread(self):
             return
-        if not result.get('persistent_update_mode_change'):
+        self._record_update_mode(result)
+
+    def _record_update_mode(self, result):
+        if not isinstance(result, dict) or not result.get('success') or not result.get('persistent_update_mode_change'):
             return
         data = result.get('data')
         mode_kind = data.get('mode_kind') if isinstance(data, dict) else None
@@ -305,7 +308,7 @@ class ToolExecutionMixin:
                 data = report.get("data") or {}
                 return report.get("success") and data.get("scan_complete") and data.get("risk_level") == "low"
             context["cook_preflight"] = cook_preflight
-        retry_counts = self._harness_state.policy_retry_counts if self._harness_state else {}
+        retry_counts = state.policy_retry_counts if state else {}
 
         def execute(name, args, confirmed):
             iterations = getattr(getattr(self, "_tool_exposure", None), "fx_iterations", None)
@@ -362,10 +365,11 @@ class ToolExecutionMixin:
             return self._append_session_diagnostics_records([record], session_id=session_id, strict=True)
 
         def trace(event, **fields):
-            if self._harness_state:
-                self._harness_state.add_trace(event, **fields)
+            if state:
+                state.add_trace(event, **fields)
             if event == 'tool_policy':
-                self._append_policy_timeline(tool_name, fields.get('action', ''), fields.get('reason', ''))
+                self._append_policy_timeline(tool_name, fields.get('action', ''), fields.get('reason', ''),
+                                             context=context)
 
         owner = GovernedToolExecutor(
             self._tool_policy_engine,
@@ -376,16 +380,13 @@ class ToolExecutionMixin:
             retry_counts=retry_counts,
             partial_batches=getattr(state, 'partial_batches', None),
             retry_limit=self._policy_retry_limit,
-            execution_failures=(
-                self._harness_state.execution_failures if self._harness_state else None
-            ),
+            execution_failures=state.execution_failures if state else None,
             audit_state=state.audit_state if state else self.__dict__.setdefault('_tool_audit_state', {}),
         )
         result = owner.execute(tool_name, kwargs, context)
         if isinstance(result, dict) and tool_name != "read_tool_result":
             try:
                 from .tool_result_store import ToolResultStore
-                session_id = self._agent_session_id or self._session_id
                 result = ToolResultStore(self._cache_dir, session_id).archive_if_large(tool_name, result)
             except Exception:
                 try:
@@ -394,7 +395,7 @@ class ToolExecutionMixin:
                         "tool": tool_name,
                         "success": False,
                         "error_code": "archive_failed",
-                    }])
+                    }], session_id=session_id)
                 except Exception:
                     pass
         if tool_name == "remember_memory":
@@ -679,6 +680,21 @@ class ToolExecutionMixin:
     # 修改操作可能触发 Houdini cook，需要足够的超时时间
     _TOOL_MAIN_THREAD_TIMEOUT = 120.0
 
+    def _emit_tool_request(self, tool_name, kwargs):
+        self._pending_tool_request_queue.put((tool_name, kwargs))
+        # BlockingQueuedConnection must never be emitted to our own thread.
+        if on_ui_thread(self):
+            self._on_execute_tool_main_thread()
+        else:
+            self._executeToolRequest.emit()
+
+    def _emit_batch_request(self, batch):
+        self._pending_tool_batch_queue.put(batch)
+        if on_ui_thread(self):
+            self._on_execute_tool_batch_main_thread()
+        else:
+            self._executeToolBatchRequest.emit()
+
     def _execute_tool_in_main_thread(self, tool_name: str, kwargs: dict) -> dict:
         """在主线程执行工具（线程安全）
         
@@ -695,15 +711,21 @@ class ToolExecutionMixin:
         return {"success": False, "error": f"Houdini 主线程执行器不可用，拒绝执行 {tool_name}"}
 
     def _operation_identity(self) -> dict:
-        """Return non-sensitive runtime identity recorded with operation receipts."""
+        """The routing anchor captures the scene before the worker starts."""
         import hashlib
 
         identity = {"executor_id": str(getattr(self, "_executor_id", "unknown"))}
+        session_id = str(getattr(self, "_agent_session_id", None) or getattr(self, "_session_id", None) or "unknown")
+        owner = (session_id, getattr(getattr(self, "_harness_state", None), "run_id", None))
+        if not on_ui_thread(self):
+            saved, snapshot = getattr(self, "_operation_snapshot", (None, None))
+            if owner == saved:
+                return dict(snapshot)
+            return dict(identity, houdini_version="unknown", hip_path="", scene_id="unknown")
         try:
             import hou  # type: ignore
             hip_path = str(hou.hipFile.path() or "")
             houdini_version = str(hou.applicationVersionString())
-            session_id = str(self._agent_session_id or self._session_id or "unknown")
             scene_material = "\0".join((identity["executor_id"], session_id, hip_path))
             identity.update({
                 "houdini_version": houdini_version,
@@ -712,6 +734,7 @@ class ToolExecutionMixin:
             })
         except Exception:
             identity.update({"houdini_version": "unknown", "hip_path": "", "scene_id": "unknown"})
+        self._operation_snapshot = (owner, dict(identity))
         return identity
 
     def _execute_tools_batch_in_main_thread(self, batch: list) -> list:
@@ -734,7 +757,7 @@ class ToolExecutionMixin:
                 for i, (name, args) in enumerate(batch)]
 
     def _queued_tool_cancelled(self, executor, operation_id, queued):
-        if getattr(self, "_ai_tab_active", True) is False or (executor and executor.is_blocked()):
+        if not on_ui_thread(self) or getattr(self, "_ai_tab_active", True) is False or (executor and executor.is_blocked()):
             return True
         if queued and (executor is None or not executor.owns_pending_request(operation_id)):
             return True
@@ -979,12 +1002,6 @@ class ToolExecutionMixin:
         operation_id = (kwargs or {}).get(OPERATION_ID_KEY)
         if self._queued_tool_cancelled(executor, operation_id, queued):
             return self._reject_pending_tool(operation_id)
-        # ★ 主线程断言（调试辅助：如果在非主线程执行，输出警告）
-        _app = QtWidgets.QApplication.instance()
-        if _app and _app.thread() != QtCore.QThread.currentThread():
-            print(f"[⚠️ THREAD SAFETY] _on_execute_tool_main_thread 不在主线程执行! "
-                  f"tool={tool_name}, current_thread={QtCore.QThread.currentThread()}")
-        
         if executor is not None:
             kwargs = dict(kwargs or {})
             kwargs.pop(OPERATION_ID_KEY, None)
@@ -1010,6 +1027,10 @@ class ToolExecutionMixin:
             except Exception as e:
                 result = {"success": False, "error": tr('ai.tool_exec_err', str(e))}
 
+        if tool_name == "set_update_mode":
+            self._record_update_mode(result)
+        elif tool_name == "save_hip" and result.get("success"):
+            self._operation_identity()
         from .task_evidence import record_host_result
         record_host_result(self, tool_name, kwargs, result, operation_id if executor is not None else None)
         # ★ 清除主线程忙标记：主线程 slot 已返回。

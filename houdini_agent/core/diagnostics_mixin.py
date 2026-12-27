@@ -7,15 +7,33 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from houdini_agent.qt_compat import QtWidgets, QtCore
+from houdini_agent.qt_compat import QtWidgets, QtCore, is_qobject_alive, on_ui_thread
 from ..ui.i18n import tr
 
 
 class DiagnosticsMixin:
     _diagnostics_write_lock = threading.Lock()
+    _timeline_lock = threading.Lock()
 
-    def _refresh_mode_guard_ui(self):
+    @QtCore.Slot(str, str)
+    def _refresh_mode_guard_ui(self, session_id="", run_id=""):
         """刷新输入区模式风险提示与策略时间线入口。"""
+        if (not on_ui_thread(self)
+                or getattr(self, "_ai_tab_active", True) is False or not is_qobject_alive(self)):
+            return
+        current = getattr(self, "_session_id", "")
+        if session_id and (session_id != current or getattr(self, "_discard_run_output", False)
+                           or run_id and run_id != getattr(getattr(self, "_harness_state", None), "run_id", None)):
+            return
+        state = getattr(self, "_sessions", {}).get(current)
+        if state is not None:
+            with self._timeline_lock:
+                self._policy_timeline_records = list(state.get("_policy_timeline_records", ()))
+                self._policy_failure_count = state.get("_policy_failure_count", 0)
+        has_label = is_qobject_alive(getattr(self, 'mode_guard_label', None))
+        has_button = is_qobject_alive(getattr(self, 'policy_timeline_btn', None))
+        if not (has_label or has_button):
+            return
         mode = 'PLAN' if self._plan_mode else ('AGENT' if self._agent_mode else 'ASK')
         if mode == 'ASK':
             hint = tr('guard.readonly')
@@ -33,7 +51,7 @@ class DiagnosticsMixin:
         # 状态快照去重:避免 Qt setStyleSheet/setText 在值未变时仍触发全树样式重算 —
         # 是 Houdini 20.5 QHeaderView race 的高频源头之一。
         cache = self.__dict__.setdefault('_mode_guard_cache', {})
-        if hasattr(self, 'mode_guard_label') and self.mode_guard_label:
+        if has_label:
             if cache.get('hint') != hint:
                 self.mode_guard_label.setText(hint)
                 cache['hint'] = hint
@@ -60,7 +78,7 @@ class DiagnosticsMixin:
                 self.mode_guard_label.setToolTip(tip)
                 cache['tip'] = tip
 
-        if hasattr(self, 'policy_timeline_btn') and self.policy_timeline_btn:
+        if has_button:
             n = len(self._policy_timeline_records)
             has_failures = self._policy_failure_count > 0
             text = (
@@ -80,18 +98,27 @@ class DiagnosticsMixin:
                 self.policy_timeline_btn.setToolTip(safety_tip)
                 cache['btn_tip'] = safety_tip
 
-    def _append_policy_timeline(self, tool_name: str, action: str, reason: str = ""):
+    def _append_policy_timeline(self, tool_name: str, action: str, reason: str = "", *, context=None):
+        context = context or {}
+        session_id = context.get("session_id") or getattr(self, "_agent_session_id", None) or self._session_id
+        run_id = context.get("run_id", "")
         item = {
             'time': datetime.now().strftime('%H:%M:%S'),
             'tool': tool_name,
             'action': action,
             'reason': (reason or '').strip(),
         }
-        self._policy_timeline_records.append(item)
-        if len(self._policy_timeline_records) > 200:
-            self._policy_timeline_records = self._policy_timeline_records[-200:]
-        if action in {'deny', 'ask_cancel', 'retry_limit', 'exec_fail'}:
-            self._policy_failure_count += 1
+        # Record synchronously for the owner, even if its tab is no longer visible.
+        sessions = getattr(self, "_sessions", None)
+        state = sessions.get(session_id, {}) if sessions is not None else self.__dict__
+        with self._timeline_lock:
+            records = state.setdefault("_policy_timeline_records", [])
+            records.append(item)
+            del records[:-200]
+            failures = state.get("_policy_failure_count", 0)
+            if action in {'deny', 'ask_cancel', 'retry_limit', 'exec_fail'}:
+                failures += 1
+                state["_policy_failure_count"] = failures
         try:
             mode = 'plan' if self._plan_mode else ('agent' if self._agent_mode else 'ask')
             self._append_session_diagnostics_records([
@@ -100,16 +127,25 @@ class DiagnosticsMixin:
                     'tool': tool_name,
                     'action': action,
                     'reason_code': 'timeline_' + action,
-                    'mode': mode,
-                    'plan_phase': getattr(self, '_plan_phase', 'idle'),
-                    'confirm_mode': bool(getattr(self, '_confirm_mode', False)),
-                    'yolo_mode': getattr(self, '_yolo_mode', False) is True,
-                    'failure_count': int(getattr(self, '_policy_failure_count', 0) or 0),
+                    'run_id': run_id,
+                    'mode': context.get('mode', mode),
+                    'plan_phase': context.get('plan_phase', getattr(self, '_plan_phase', 'idle')),
+                    'confirm_mode': context.get('confirm_mode', bool(getattr(self, '_confirm_mode', False))),
+                    'yolo_mode': context.get('yolo_mode', getattr(self, '_yolo_mode', False) is True),
+                    'failure_count': failures,
                 }
-            ])
+            ], session_id=session_id)
         except Exception:
             pass
-        self._refresh_mode_guard_ui()
+        if getattr(self, "_ai_tab_active", True) is False:
+            return
+        try:
+            if on_ui_thread(self):
+                self._refresh_mode_guard_ui(session_id, run_id)
+            else:
+                self._policyTimelineChanged.emit(session_id, run_id)
+        except (AttributeError, RuntimeError):
+            pass  # Headless or already deleted. A notification cannot decide policy.
 
     def _get_session_diagnostics_jsonl_path(self, session_id: Optional[str] = None) -> Path:
         sid = (session_id or self._session_id or "unknown").strip() or "unknown"

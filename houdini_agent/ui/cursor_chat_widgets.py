@@ -1148,7 +1148,10 @@ class AIResponse(QtWidgets.QWidget):
         self._feedback_calls.append({'tool': tool_name, 'result_excerpt': result[:300]})
         """添加工具结果"""
         success = not result.startswith("[err]") and not result.startswith("错误") and not result.startswith("Error")
-        clean_result = result.removeprefix("[ok] ").removeprefix("[err] ")
+        clean_result = result
+        for prefix in ("[ok] ", "[err] "):
+            if clean_result.startswith(prefix):
+                clean_result = clean_result[len(prefix):]
         self.execution_section.set_tool_result(tool_name, clean_result, success)
     
     def _apply_line_spacing(self, percent: int = 160):

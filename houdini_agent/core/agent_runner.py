@@ -187,6 +187,8 @@ class AgentRunnerMixin:
         后台线程在 queue 上阻塞等待用户决策。
         ★ 请求通过队列传递，信号不携带参数（规避 PySide6 dict 序列化和并发覆盖问题）。
         """
+        if threading.get_ident() == getattr(self, "_ui_thread_id", None):
+            return False  # The GUI cannot wait for its own confirmation callback.
         result_queue = queue.Queue(maxsize=1)
         if not hasattr(self, '_confirm_request_queue'):
             self._confirm_request_queue = queue.Queue()

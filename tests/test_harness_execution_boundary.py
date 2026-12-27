@@ -1091,6 +1091,200 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertEqual({t["function"]["name"] for t in packet["tools"]}, minimum)
             self.assertLessEqual(client._estimate_messages_tokens(packet["messages"], packet["tools"]), 8192)
 
+    def test_policy_thread_ownership_replay_and_late_refresh(self):
+        import json
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from queue import Queue
+        from unittest.mock import Mock
+        from houdini_agent.core.houdini_main_thread_executor import HoudiniMainThreadExecutor
+
+        tab, request, _ = self._offline_request()
+        request("Create a Null and a Null")
+        del tab._append_policy_timeline, tab._execute_tool_in_main_thread, tab._append_session_diagnostics_records
+        tab._cache_dir = Path(tab._cache_dir)
+        sid, run = tab._session_id, tab._harness_state.run_id
+        tab._sessions = {sid: {}, "other": {}}
+        tab._ai_tab_active = True
+        tab._ui_thread_id = threading.get_ident()
+        tab._policyTimelineChanged = _SignalStub()
+        calls = []
+
+        def observe(label, value=None):
+            def call(*args, **kwargs):
+                calls.append((label, threading.get_ident()))
+                return value
+            return call
+
+        for name in ("mode_guard_label", "policy_timeline_btn"):
+            widget = Mock()
+            setattr(tab, name, widget)
+            widget.style.side_effect = observe(name + ".style", widget)
+            for method in ("setText", "setToolTip", "setProperty", "unpolish", "polish"):
+                getattr(widget, method).side_effect = observe(name + "." + method)
+        host = Mock()
+        host.hipFile.path.side_effect = observe("hip", "synthetic.hip")
+        host.applicationVersionString.side_effect = observe("version", "mock")
+        tab._tool_result_queue = Queue()
+        tab._pending_tool_request_queue = Queue()
+        ready = threading.Event()
+        tab._executeToolRequest = Mock()
+        tab._executeToolRequest.emit.side_effect = ready.set
+        executor = tab._houdini_main_thread_executor = HoudiniMainThreadExecutor(
+            tab._emit_tool_request, tab._emit_batch_request, tab._tool_result_queue, main_timeout=3,
+            ui_thread_id=tab._ui_thread_id, session_id_provider=lambda: tab._agent_session_id,
+            identity_provider=tab._operation_identity)
+        executor.run_in_main_thread = Mock(side_effect=observe("dispatch", {"success": True}))
+
+        def create(a, b):
+            return tab._execute_tool_with_todo("create_nodes_batch", nodes=[
+                dict(id=a, type="null"), dict(id=b, type="null")])
+
+        with patch.dict(sys.modules, hou=host), ThreadPoolExecutor(1) as worker:
+            identity = tab._operation_identity()
+            first = worker.submit(create, "a", "b")
+            self.assertTrue(ready.wait(2))
+            # The panel cannot wait for the sender that is waiting for its own slot.
+            self.assertEqual(executor.execute("create_node", {})["execution_stage"], "not_started")
+            self.assertFalse(executor.execute_batch([("scene_info", {})])[0]["success"])
+            tab._on_execute_tool_main_thread()
+            result = first.result(timeout=3)
+            self.assertTrue(result["success"], result)
+            receipt = result["operation_receipt"]
+            self.assertEqual(receipt["scene_id"], identity["scene_id"])
+            self.assertEqual(receipt["houdini_version"], "mock")
+            self.assertEqual(receipt["session_id"], sid)
+            tab.policy_timeline_btn.setText.assert_not_called()
+            signal = tab._policyTimelineChanged.values
+            self.assertEqual(signal, [(sid, run)])
+            tab._refresh_mode_guard_ui(*signal.pop())
+            tab.policy_timeline_btn.setText.assert_called_once()
+            before = list(calls)
+            tab._session_id = "other"
+            blocked = worker.submit(create, "left", "right").result(timeout=3)
+            self.assertEqual(blocked["error_code"], "write_replay_blocked")
+            executor.run_in_main_thread.assert_called_once()
+            self.assertEqual(signal, [(sid, run), (sid, run)])
+            for event in signal:
+                tab._refresh_mode_guard_ui(*event)
+            self.assertEqual(calls, before)
+            self.assertEqual(tab._sessions["other"], {})
+            rows = [json.loads(line) for line in tab._get_session_diagnostics_jsonl_path(sid)
+                    .read_text(encoding="utf-8").splitlines()]
+            decisions = [r for r in rows if r["event_type"] == "policy_decision"]
+            self.assertEqual([r["action"] for r in decisions], ["allow", "allow", "deny"])
+            self.assertTrue(all((r["session_id"], r["run_id"]) == (sid, run) for r in decisions))
+            self.assertFalse(tab._get_session_diagnostics_jsonl_path("other").exists())
+            tab._refresh_mode_guard_ui()
+            self.assertEqual(tab._policy_timeline_records, [])
+            tab._session_id = sid
+            tab._refresh_mode_guard_ui(*signal[-1])
+            self.assertEqual(tab._policy_failure_count, 1)
+            self.assertEqual(tab.policy_timeline_btn.setProperty.call_count, 2)
+            self.assertEqual(tab.policy_timeline_btn.polish.call_count, 2)
+            self.assertEqual(tab.policy_timeline_btn.unpolish.call_count, 2)
+            self.assertGreater(tab.mode_guard_label.setToolTip.call_count, 1)
+            self.assertTrue(all(tid == tab._ui_thread_id for _, tid in calls), calls)
+            tab._harness_state = HarnessRuntimeState(session_id=sid)
+            self.assertEqual(worker.submit(tab._operation_identity).result()["scene_id"], "unknown")
+            tab._mode_guard_cache.clear()
+            before = list(calls)
+            tab._refresh_mode_guard_ui(*signal[-1])
+            with patch("houdini_agent.core.diagnostics_mixin.is_qobject_alive", return_value=False):
+                tab._refresh_mode_guard_ui()
+            tab._ai_tab_active = False
+            tab._refresh_mode_guard_ui()
+            self.assertEqual(calls, before)
+
+    def test_policy_thread_execution_headers_and_late_results(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+        from houdini_agent.ui.cursor_chat_widgets import AIResponse, ExecutionSection, ToolCallItem
+
+        tab, request, _ = self._offline_request()
+        tab._auto_optimize = False
+        tab._scroll_agent_to_bottom = Mock()
+        tab._toolResultReady = _SignalStub()
+        tab._agent_node_map = {}
+        events = request("Create two Nulls")
+        owner = tab._harness_state.run_id
+        resp = tab._agent_response = object.__new__(AIResponse)
+        resp._feedback_calls, resp._has_execution = [], True
+        section = resp.execution_section = object.__new__(ExecutionSection)
+        section._tool_calls, section.content_layout = [], Mock()
+        item = object.__new__(ToolCallItem)
+        item.tool_name, item._result, item.progress_bar = "create_nodes_batch", None, Mock()
+        touched = []
+
+        def mark(*_):
+            touched.append(threading.get_ident())
+
+        for control in (section, item):
+            control._icon, control._collapsed, control._start_time = "", True, time.time()
+            control.header = Mock()
+            control.header.setText.side_effect = control.header.setProperty.side_effect = mark
+            style = control.header.style.return_value
+            style.polish.side_effect = style.unpolish.side_effect = mark
+        resp.status_label = Mock()
+        resp.status_label.setText.side_effect = mark
+        with patch("houdini_agent.ui.tool_result_mixin.invoke_on_main",
+                   side_effect=lambda obj, slot, *args: obj._toolResultReady.emit(*args)), ThreadPoolExecutor(1) as pool:
+            pool.submit(events.tool_call, item.tool_name, {}).result(timeout=3)
+            pool.submit(events.tool_result, item.tool_name, {}, {"success": False}).result(timeout=3)
+        self.assertFalse(touched)
+        pending = tab._toolResultReady.values
+        self.assertEqual(pending, [(item.tool_name, "", owner), (item.tool_name, "[err] ", owner)])
+        with patch("houdini_agent.ui.cursor_chat_widgets.ToolCallItem", return_value=item):
+            for event in pending:
+                tab._add_tool_result_ui(*event)
+        self.assertEqual(section.header.setText.call_count, 2)
+        item.header.setText.assert_called_once()
+        item.header.style.return_value.polish.assert_called_once()
+        self.assertEqual(set(touched), {threading.get_ident()})
+        tab._agent_session_id = None
+        tab._current_response = Mock()
+        tab._agent_response = None
+        for event in pending:
+            tab._add_tool_result_ui(*event)
+        self.assertFalse(tab._current_response.mock_calls)
+
+    def test_policy_thread_direct_delivery_and_headless_shutdown(self):
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from unittest.mock import Mock
+
+        tab = self._make_tab()
+        del tab._append_policy_timeline
+        tab._ui_thread_id = threading.get_ident()
+        tab._pending_tool_request_queue = Queue()
+        tab._pending_tool_batch_queue = Queue()
+        tab._on_execute_tool_main_thread = Mock()
+        tab._on_execute_tool_batch_main_thread = Mock()
+        tab._executeToolRequest = tab._executeToolBatchRequest = Mock()
+        tab._emit_tool_request("scene_info", {})
+        tab._emit_batch_request([("scene_info", {})])
+        tab._on_execute_tool_main_thread.assert_called_once()
+        tab._on_execute_tool_batch_main_thread.assert_called_once()
+        tab._executeToolRequest.emit.assert_not_called()
+        self.assertFalse(tab._request_tool_confirmation("create_node", {}))
+        tab._append_policy_timeline("scene_info", "allow")
+        tab._policyTimelineChanged = Mock()
+        tab._policyTimelineChanged.emit.side_effect = RuntimeError("receiver deleted")
+        with patch.dict(sys.modules, hou=None), ThreadPoolExecutor(1) as pool:
+            self.assertEqual(pool.submit(tab._operation_identity).result()["scene_id"], "unknown")
+            pool.submit(tab._append_policy_timeline, "create_node", "deny").result(timeout=3)
+            tab._ai_tab_active = False
+            pool.submit(tab._append_policy_timeline, "delete_node", "deny").result(timeout=3)
+        tab._policyTimelineChanged.emit.assert_called_once()
+        self.assertEqual(tab._policy_failure_count, 2)
+        self.assertEqual(len(tab._policy_timeline_records), 3)
+
     def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
         from unittest.mock import Mock
         from tests.test_ai_client_thinking import AIClientThinkingHintTest

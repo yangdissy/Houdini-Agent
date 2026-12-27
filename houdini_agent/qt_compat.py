@@ -10,6 +10,14 @@ Houdini 20.5 及之前版本自带 PySide2，Houdini 21+ 自带 PySide6。
     from houdini_agent.qt_compat import QtWidgets, QtCore, QtGui, QSettings
 """
 
+import threading
+
+
+def on_ui_thread(receiver):
+    """Check the panel owner's Python thread without touching Qt from a worker."""
+    return threading.get_ident() == getattr(receiver, "_ui_thread_id", threading.main_thread().ident)
+
+
 try:
     from PySide6 import QtWidgets, QtCore, QtGui          # noqa: F401
     from PySide6.QtCore import QSettings                   # noqa: F401
