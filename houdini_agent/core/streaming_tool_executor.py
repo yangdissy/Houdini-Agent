@@ -157,6 +157,15 @@ class StreamingToolExecutor:
             for index, (call_id, name, _, _) in enumerate(original_calls)
             if tool_exposure is not None and name not in exposed_names
         }
+        if tool_exposure is not None and len(parsed_calls) > 1:
+            from .turn_constraints import preflight_proposals
+            blocked = preflight_proposals([(name, args) for _, name, args, _ in parsed_calls],
+                                          getattr(tool_exposure, "proposal_context", None))
+            for index, result in blocked.items():
+                if index not in rejected:
+                    call_id, name, _, _ = parsed_calls[index]
+                    tool_exposure.record_skip(name, "not_started", call_id)
+                    rejected[index] = result
         if rejected:
             parsed_calls = [call for index, call in enumerate(original_calls) if index not in rejected]
         results_ordered: List[Optional[Dict[str, Any]]] = [None] * len(parsed_calls)

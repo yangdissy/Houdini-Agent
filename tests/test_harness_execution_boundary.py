@@ -443,7 +443,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertEqual(tab._execute_tool_in_main_thread.call_count, 8)
 
     def _node_request(self, text, confirm, *, paused=False, stop=False, budget=8192, kind="box",
-                      tool="create_node", payload=None, previous=None):
+                      tool="create_node", payload=None, previous=None, dispatched=None):
         """Use actual exposure, streaming reload and dispatch. Only the host is simulated."""
         from unittest.mock import Mock
         from houdini_agent.utils.ai_client import AIClient
@@ -487,7 +487,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         count = tab._execute_tool_in_main_thread.call_count
         self.assertEqual(count, int(result["success"]), text)
         if count:
-            tab._execute_tool_in_main_thread.assert_called_once_with(tool, args)
+            tab._execute_tool_in_main_thread.assert_called_once_with(tool, dispatched or args)
             tab._agent_session_id = None
             tab._retry_last_request()
             tab._start_agent_run.assert_called_once()
@@ -809,7 +809,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         wire = "请把 /obj/src 的输出端口 1 接到 /obj/dst 的输入端口 2"
         ports = dict(tool="connect_nodes", payload=dict(from_path="/obj/src", to_path="/obj/dst",
                                                        output_index=1, input_index=2))
-        box = dict(payload=dict(node_type="box", parameters={"size": 2}))
+        box = dict(payload=dict(node_type="box", parameters={"size": 2}),
+                   dispatched=dict(node_type="box", parameters={"size": [2, 2, 2]}))
         for confirm in (False, True):
             for previous in ("暂停", "不要创建节点，也不要连线"):
                 for text, options in (
@@ -837,6 +838,162 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 for paused in (False, True):
                     self.assertEqual(self._node_request(text, confirm, paused=paused, **options)[2], 0, text)
             self.assertEqual(self._node_request(wire, confirm, stop=True, **ports)[2], 0)
+
+    def test_explicit_edit_proposals_are_checked_before_confirmation_and_retry(self):
+        from copy import deepcopy
+        wire = "把 /obj/src 的输出端口 1 接到 /obj/dst 的输入端口 2"
+        ports = dict(from_path="/obj/src", to_path="/obj/dst", output_index=1, input_index=2)
+        for confirm in (False, True):
+            for text, tool, errors, valid, expected in (
+                (wire, "connect_nodes",
+                 [dict(ports, from_path="/obj/x"), dict(ports, to_path="/obj/DST"),
+                  dict(ports, input_index=1), dict(ports, output_index=0),
+                  dict(from_path="/obj/src", to_path="/obj/dst")], ports, ports),
+                ("创建一个盒子，尺寸为 2", "create_node",
+                 [dict(node_type="box", parameters=params) for params in (
+                     {}, {"size": 4}, {"size": [2, 2]}, {"size": [2, 1, 2]}, {"sizex": 2},
+                     {"size": 2, "sizez": 3}, {"size": True})],
+                 dict(node_type="box", parameters={"size": 2.0}),
+                 dict(node_type="box", parameters={"size": [2.0] * 3})),
+                ("Create a size 2 box.", "create_nodes_batch",
+                 [dict(nodes=[dict(id="b", type="sop/box", parms=params)]) for params in (
+                     {}, {"size": 9}, {"size": [2]}, {"sizex": 2, "sizey": 2, "sizez": 4})],
+                 dict(nodes=[dict(id="b", type="sop/box", parms={"size": 2})]),
+                 dict(nodes=[dict(id="b", type="sop/box", parms={"size": [2] * 3})])),
+            ):
+                tab, request, load = self._idle_input(text, confirm)
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                window = 64000 if tool == "create_nodes_batch" else 8192
+                events = request(text, existing=True, options=dict(context_limit=window))
+                self.assertTrue(load(tool)["success"], tool)
+                tab._agent_history.append(dict(role="assistant", content="Actually use /obj/x and size 9"))
+                for args in errors:
+                    denied = tab._execute_tool_with_todo(tool, **args)
+                    self.assertEqual(denied["error_code"], "policy_denied", denied)
+                    self.assertEqual(denied["execution_stage"], "not_started")
+                    self.assertIn("更正", denied["error"])
+                tab._request_tool_confirmation.assert_not_called()
+                tab._execute_tool_in_main_thread.assert_not_called()
+                events.iteration(2)
+                original = deepcopy(valid)
+                self.assertTrue(tab._execute_tool_with_todo(tool, **valid)["success"])
+                self.assertEqual(valid, original)
+                self.assertFalse(tab._execute_tool_with_todo(tool, **expected)["success"])
+                tab._execute_tool_in_main_thread.assert_called_once_with(tool, expected)
+                if confirm:
+                    tab._request_tool_confirmation.assert_called_once_with(tool, expected)
+                tab._agent_session_id = None
+                tab._retry_last_request()
+                tab._start_agent_run.assert_called_once()
+
+    def test_port_ordinals_batch_scope_and_fresh_correction(self):
+        tab, request, load = self._offline_request()
+        target = dict(from_path="/obj/up", to_path="/obj/down")
+        request("请把 /obj/up 的第一个输出接到 /obj/down 的第二个输入，回归测试 8")
+        self.assertTrue(load("create_nodes_batch")["success"])
+        batch = dict(nodes=[dict(id=x, type="null") for x in ("a", "b")],
+                     connections=[{"from": "a", "to": "b", "input": 1}])
+        self.assertFalse(tab._execute_tool_with_todo("create_nodes_batch", **batch)["success"])
+        self.assertTrue(load("connect_nodes")["success"])
+        blocked = tab._execute_tools_batch_in_main_thread([
+            ("connect_nodes", dict(target, input_index=i)) for i in (1, 2)])
+        self.assertTrue(all(item["execution_stage"] == "not_started" for item in blocked))
+        tab._execute_tool_in_main_thread.assert_not_called()
+        self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target, input_index=1)["success"])
+        request("Connect /obj/up output 0 to /obj/down input 2")
+        self.assertTrue(load("connect_nodes")["success"])
+        self.assertFalse(tab._execute_tool_with_todo("connect_nodes", **target, input_index=1)["success"])
+        self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target, input_index=2)["success"])
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_box_vectors_axes_staging_and_other_nodes(self):
+        for text, kind, params in (
+            ("创建一个盒子，尺寸为 2", "box", {"sizex": 2, "sizey": 2.0, "sizez": 2}),
+            ("创建一个盒子，尺寸为 2", "box", {"size": [2, 2.0, 2]}),
+            ("创建一个盒子", "box", {"size": [1, 2, 3]}),
+            ("Create a box of size 1 x 2 x 3", "box", {"size": [1, 2, 3]}),
+            ("创建一个盒子", "box", {"sizex": 2}),
+            ("Create a grid, size 2", "grid", {"size": 2}),
+            ("Create a custom node", "studio::box", {"size": 2}),
+        ):
+            self.assertEqual(self._node_request(text, True, payload=dict(node_type=kind, parameters=params))[2], 1)
+        tab, request, load = self._offline_request()
+        request("先创建盒子，再设置尺寸为 2")
+        self.assertTrue(load("create_node")["success"])
+        tab._execute_tool_in_main_thread.return_value = dict(
+            success=True, verification=dict(status="verified", node_path="/obj/created", node_type="box"))
+        self.assertTrue(tab._execute_tool_with_todo("create_node", node_type="box")["success"])
+        self.assertTrue(load("set_node_parameter")["success"])
+        self.assertTrue(load("batch_set_parameters")["success"])
+        self.assertFalse(tab._execute_tool_with_todo(
+            "batch_set_parameters", node_paths=["/obj/created", "/obj/wrong"], param_name="size", value=2)["success"])
+        for value, ok in (([2, 3, 2], False), (2, True)):
+            result = tab._execute_tool_with_todo("set_node_parameter", node_path="/obj/created",
+                                                param_name="size", value=value)
+            self.assertEqual(result["success"], ok, result)
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+        tab._execute_tool_in_main_thread.assert_called_with(
+            "set_node_parameter", dict(node_path="/obj/created", param_name="size", value=[2] * 3))
+
+    def test_box_preflight_confirmation_and_application_match(self):
+        tab, request, load = self._offline_request()
+        tab._confirm_mode = True
+        request("Create a box, size 1.25")
+        name = "create_nodes_batch"
+        self.assertTrue(load(name)["success"])
+        nodes = [dict(id="b", type="box", parameters={"size": 1.25})]
+        normalized = [dict(id="b", type="box", parameters={"size": [1.25] * 3})]
+        self.assertTrue(tab._execute_tool_with_todo(name, nodes=nodes, dry_run=True)["success"])
+        tab._execute_tool_in_main_thread.assert_called_once_with(name, dict(nodes=normalized, dry_run=True))
+        tab._request_tool_confirmation.side_effect = [False, True]
+        cancelled = tab._execute_tool_with_todo(name, nodes=nodes)
+        self.assertEqual(cancelled["error_code"], "confirmation_cancelled")
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 1)
+        self.assertTrue(tab._execute_tool_with_todo(name, nodes=nodes)["success"])
+        tab._request_tool_confirmation.assert_called_with(name, dict(nodes=normalized))
+        tab._execute_tool_in_main_thread.assert_called_with(name, dict(nodes=normalized))
+        self.assertEqual(nodes[0]["parameters"]["size"], 1.25)
+        self.assertTrue(load("create_node")["success"])
+        self.assertFalse(tab._execute_tool_with_todo(
+            "create_node", node_type="box", parameters={"size": 1.25})["success"])
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
+    def test_invalid_dimensions_stop_before_adapter_mode_switch_and_undo(self):
+        from unittest.mock import Mock
+        from houdini_agent.utils.ai_client import AIClient
+        for confirm in (False, True):
+            tab, request, load = self._idle_input("创建盒子，尺寸为 2", confirm)
+            request("创建盒子，尺寸为 2")
+            for name in ("create_node", "create_nodes_batch"):
+                self.assertTrue(load(name)["success"])
+            client = object.__new__(AIClient)
+            client._tool_executor = tab._execute_tool_with_todo
+            exposure = tab._tool_exposure
+            hou = Mock()
+            redo = ["prior edit"]
+            hou.undos.group.side_effect = hou.setUpdateMode.side_effect = lambda *_: redo.clear()
+            with patch.dict("sys.modules", hou=hou), patch.object(tab, "_execute_tool_impl") as adapter:
+                for size in ([2, 2], [2, 3, 2], [2] * 4, 3):
+                    invalid = dict(node_type="box", parameters={"size": size})
+                    calls = [("first", "create_node", dict(node_type="box", parameters={"size": 2}), {}),
+                             ("later", "create_node", invalid, {})]
+                    results = client._get_streaming_tool_executor().execute_round(
+                        calls, tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"]
+                    results.append(tab._execute_tool_with_todo("create_node", **invalid))
+                    results.append(tab._execute_tool_with_todo(
+                        "create_nodes_batch", nodes=[dict(id="a", type="null"),
+                                                     dict(id="b", type="box", parameters={"size": size})]))
+                    self.assertEqual(len(results), 4)
+                    for result in results:
+                        self.assertEqual(result["error_code"], "policy_denied")
+                        self.assertEqual(result["execution_stage"], "not_started")
+                tab._request_tool_confirmation.assert_not_called()
+                adapter.assert_not_called()
+                tab._execute_tool_in_main_thread.assert_not_called()
+                hou.setUpdateMode.assert_not_called()
+                hou.undos.group.assert_not_called()
+                self.assertEqual(redo, ["prior edit"])
 
     def test_annotations_do_not_grant_consent_or_hide_a_clear_edit(self):
         edits = (

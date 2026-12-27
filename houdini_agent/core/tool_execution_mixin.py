@@ -268,7 +268,7 @@ class ToolExecutionMixin:
         mode = self._registry_execution_mode()
         state = self._harness_state
         session_id = (state.session_id if state else None) or self._agent_session_id or self._session_id
-        from .turn_constraints import pending_paused
+        from .turn_constraints import pending_paused, proposal_conflict
         paused = (pending_paused(self, plan=mode == "plan_executing")
                   or getattr(state, "writes_paused", False) is True
                   or getattr(state, "plan_approval_pending", False) is True)
@@ -280,6 +280,7 @@ class ToolExecutionMixin:
         context = {
             'dispatch_cancelled': cancelled,
             'history_attempted': getattr(state, 'history_attempted', False) is True,
+            'explicit_writes': getattr(state, 'explicit_writes', None),
             'mode': mode,
             'session_id': session_id,
             'run_id': state.run_id if state else '',
@@ -313,6 +314,12 @@ class ToolExecutionMixin:
                 return {"success": False, "error": "Three measured edits did not improve this parameter. Stop tuning it and revise the approach."}
             trials = getattr(state, "visual_trials", None)
             def dispatch(payload):
+                attempted = context["explicit_writes"]
+                bind_box = name in ("create_node", "create_nodes_batch") and "box" not in (attempted or {})
+                mismatch = proposal_conflict(name, payload, context, consume=True)
+                if mismatch:
+                    return {"success": False, "error_code": "policy_denied",
+                            "execution_stage": "not_started", "error": mismatch}
                 # A lost receipt is not evidence that no change happened.
                 # Consume retry eligibility after permission and before dispatch.
                 session = getattr(self, "_sessions", {}).get(session_id)
@@ -325,7 +332,14 @@ class ToolExecutionMixin:
                     # This tool is a serialized execution barrier. Even an
                     # uncertain result must not advance the stack a second time.
                     state.history_attempted = True
-                return self._execute_tool_impl(name, payload, skip_builtin_confirm=confirmed or context["yolo_mode"])
+                outcome = self._execute_tool_impl(name, payload, skip_builtin_confirm=confirmed or context["yolo_mode"])
+                if bind_box and attempted and "box" in attempted and isinstance(outcome, dict) and outcome.get("success"):
+                    check = outcome.get("verification") or {}
+                    paths = check.get("created_paths") or [check.get("node_path")]
+                    known = check.get("node_type") == "box" if name == "create_node" else len(payload["nodes"]) == 1
+                    if known and check.get("status") == "verified" and len(paths) == 1:
+                        attempted["box"] = paths[0]
+                return outcome
             if name in ("preview_fx_motion", "preview_fx_versions"):
                 exposure = getattr(self, "_tool_exposure", None)
                 if not exposure or name not in exposure.exposed_names():
@@ -714,7 +728,10 @@ class ToolExecutionMixin:
                 {"success": False, "error": "Houdini 主线程执行器不可用，拒绝执行 batch"}
                 for _ in batch
             ]
-        return [self._execute_tool_with_todo(tool_name, **dict(kwargs or {})) for tool_name, kwargs in batch]
+        from .turn_constraints import preflight_proposals
+        blocked = preflight_proposals(batch, getattr(getattr(self, "_tool_exposure", None), "proposal_context", None))
+        return [blocked.get(i) or self._execute_tool_with_todo(name, **dict(args or {}))
+                for i, (name, args) in enumerate(batch)]
 
     def _queued_tool_cancelled(self, executor, operation_id, queued):
         if getattr(self, "_ai_tab_active", True) is False or (executor and executor.is_blocked()):

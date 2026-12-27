@@ -1,5 +1,6 @@
 """Deny conflicting tool effects for the current user turn. Never grant permission."""
 import re
+from decimal import Decimal
 from typing import NamedTuple
 
 from houdini_agent.utils.request_labels import TEST_LABEL
@@ -78,7 +79,8 @@ _GATED_LEAD = re.compile(
     r"^(?:请|先|应等|只在|只有|[等待]|收到|在|(?:only|after|once|wait|you can)\b)", re.I)
 _FIELD = r"(?:[trs][xyz]|scale|size|frame|帧|缩放|尺寸)"
 _NUMBER = r"-?\d+(?:\.\d+)?"
-_PARAMETER_NOTE = re.compile(rf"{_FIELD}(?:\s*(?:为|=|[:：]|is\b)\s*|\s+){_NUMBER}", re.I | re.ASCII)
+_ASSIGN = r"(?:\s*(?:为|=|[:：]|is\b)\s*|\s+)"
+_PARAMETER_NOTE = re.compile(rf"{_FIELD}{_ASSIGN}{_NUMBER}", re.I | re.ASCII)
 # A concrete scene comparison is a predicate for the agent to check, not
 # evidence of user approval. Preserve the full request for the agent.
 _PARAMETER_TEST = re.compile(
@@ -636,6 +638,181 @@ def conflicts(name, args, meta, denied):
         return True
     return any(isinstance(limit, _PathLimit) and ("*" in limit.blocked or effects & limit.blocked)
                and not _matches_exception(limit, name, args, effects) for limit in denied)
+
+
+_PORT_NUMBER = re.compile(r"(第\s*)?([零一二三四五六七八九十]|\d+)(st|nd|rd|th)?", re.I)
+_BOX = re.compile(r"盒子?|立方体|方块|\bbox\b", re.I | re.ASCII)
+_SIZE = re.compile(rf"(?<![a-z_])(?:尺寸|边长|size)(?:{_ASSIGN}|\s+(?:of|to)\s+|改为|改成)"
+                   rf"({_NUMBER})(?![a-z\d]|\.\d|\s*[x×*])", re.I | re.ASCII)
+_SET_LATER = re.compile(r"(?:再|然后|后|then |and )\s*(?:设置|调整|修改|set |change )(?:其|它的|its |the )?\s*$", re.I)
+_SIZE_AXES = {"sizex", "sizey", "sizez"}
+
+
+def _wire_proposal(name, args, text):
+    # A batch connection references newly created ids, never existing absolute paths.
+    mismatch = ""
+    # Segment on prose, not node names such as /obj/then. Keep original offsets.
+    masked = _PATH.sub(lambda m: " " * len(m[0]), text)
+    start = 0
+    for split in _STEPS.finditer(masked + "\n"):
+        clause, action = text[start:split.start()], masked[start:split.start()]
+        start = split.end()
+        if not _ACTIONS["wire"].search(action) or _NEGATION.search(action):
+            continue
+        paths = list(_PATH.finditer(clause))
+        if len(paths) < 2:
+            continue
+        if len(paths) > 2:
+            return None, "连线目标不唯一"
+        source, dest = paths
+        between = clause[source.end():dest.start()]
+        link = re.search(rf"{_WIRE_TO}|\bto\b", between, re.I)
+        if not link:
+            continue
+        if name != "connect_nodes":
+            return None, "批建不能代替指定路径的连线"
+        edge = (source.group(), dest.group())
+        if (args.get("from_path"), args.get("to_path")) != edge:
+            wrong = "from_path" if args.get("from_path") != edge[0] else "to_path"
+            mismatch = f"{wrong} 与指定节点路径不符"
+            continue
+        for key, label in (("output_index", between[:link.start()]), ("input_index", clause[dest.end():])):
+            numbers = _PORT_NUMBER.findall(label)
+            if not numbers:
+                continue
+            if len(numbers) != 1:
+                return None, f"{key} 端口编号有歧义"
+            ordinal, number, suffix = numbers[0]
+            index = int(number) if number.isdecimal() else "零一二三四五六七八九十".index(number)
+            index -= bool(ordinal or suffix)
+            actual = args.get(key, 0)
+            if index < 0:
+                return None, f"{key} 序数必须从第一开始"
+            if type(actual) is not int or actual != index:
+                return None, f"{key} 应为索引 {index}，提议的端口不符"
+        return edge, ""
+    return None, mismatch
+
+
+def _size_proposal(name, args, text, attempted):
+    """Only normalize a standard Box SOP with a user-specified uniform size."""
+    batch = name == "create_nodes_batch"
+    setter = name in {"set_node_parameter", "batch_set_parameters"}
+    boxes = []
+    if not setter:
+        nodes = args.get("nodes") if batch else [args]
+        if not isinstance(nodes, list):
+            return None, "nodes 应是节点列表"
+        for i, spec in enumerate(nodes):
+            if not isinstance(spec, dict):
+                return None, "节点提议不是对象"
+            kind = (spec.get("type") if batch else None) or spec.get("node_type")
+            if kind not in ("box", "sop/box"):
+                continue
+            field = "parms" if batch and spec.get("parameters") is None else "parameters"
+            params = spec.get(field) or {}
+            if not isinstance(params, dict):
+                return None, "Box 的参数必须是对象"
+            size = params.get("size")
+            if isinstance(size, (tuple, list)) and len(size) != 3:
+                return None, "Box 的 size 需要三个分量"
+            boxes.append((i, spec, field, params))
+    sizes = list(_SIZE.finditer(text))
+    if not sizes or not _BOX.search(text) or not _ACTIONS["create"].search(text):
+        return None, ""
+    if len(sizes) != 1:
+        return None, "有多项尺寸，无法确定对应关系"
+    size = sizes[0]
+    expected = Decimal(size[1])
+    if setter:
+        key = args.get("param_name")
+        if key != "size" and key not in _SIZE_AXES:
+            return None, ""
+        target = attempted.get("box")
+        paths = args.get("node_paths") if name == "batch_set_parameters" else [args.get("node_path")]
+        if target and paths != [target]:
+            return None, "尺寸修改目标与本轮已核实的新 Box 不符"
+        params = {key: args.get("value")}
+    else:
+        if not boxes and sum(bool(_ACTIONS["create"].search(p)) for p in _STEPS.split(text)) > 1:
+            return None, ""  # A separately requested creation.
+        if len(boxes) != 1:
+            return None, "未找到唯一指定的 Box 节点"
+        i, spec, field, params = boxes[0]
+        key = "box"
+        if "size" not in params and not _SIZE_AXES.issubset(params):
+            if not _SIZE_AXES.intersection(params) and _SET_LATER.search(text[:size.start()]):
+                return key, ""
+            return None, f"缺少指定的 size={expected} 或完整三个分量"
+    for param in ("size", "sizex", "sizey", "sizez"):
+        if param not in params:
+            continue
+        value = params[param]
+        vector = isinstance(value, (tuple, list))
+        if (vector and (param != "size" or len(value) != 3)
+                or any(type(v) not in (int, float) or Decimal(str(v)) != expected
+                       for v in (value if vector else [value]))):
+            return None, f"{param} 与明确要求的尺寸 {expected} 不符"
+    if "size" in params and not isinstance(params["size"], (tuple, list)):
+        uniform = [params["size"]] * 3
+        if setter:
+            if not target:
+                return None, "尚未核实 Box 类型和路径，不能把标量改为三分量"
+            args["value"] = uniform
+            return key, ""
+        # Copy on write. Keep the original tool call and dry-run hash reproducible.
+        normalized = dict(params, size=uniform)
+        if batch:
+            args["nodes"] = list(args["nodes"])
+            args["nodes"][i] = {**spec, field: normalized}
+        else:
+            args[field] = normalized
+    return key, ""
+
+
+_BOUND_EDITS = {"connect_nodes", "create_node", "create_nodes_batch", "set_node_parameter", "batch_set_parameters"}
+
+
+def proposal_conflict(name, args, context, *, consume=False):
+    """Check the current submission only. Tool replies cannot amend it."""
+    if name not in _BOUND_EDITS:
+        return ""
+    text = _QUOTE.sub(lambda m: m[0][1:-1] if _PATH.fullmatch(m[0][1:-1]) else " ",
+                      context.get("user_message") or "")
+    attempted = context.get("explicit_writes")
+    key, reason = None, ""
+    if name == "connect_nodes" or (name == "create_nodes_batch" and args.get("connections")):
+        key, reason = _wire_proposal(name, args, text)
+    if name != "connect_nodes" and not reason:
+        key, reason = _size_proposal(name, args, _PATH.sub(" ", text), attempted or {})
+    if reason:
+        return reason + "。未执行，请更正工具参数或向用户澄清。"
+    if key and attempted is not None and not (name == "create_nodes_batch" and args.get("dry_run") is True):
+        if key in attempted:
+            return "本轮已经尝试过指定操作，请核对现场，不要重复写入。"
+        if consume:
+            attempted[key] = None
+    return ""
+
+
+def preflight_proposals(batch, context):
+    """Check the whole group before the first write. Still govern each actual call."""
+    if len(batch) < 2 or not isinstance(context, dict):
+        return {}
+    for name, args in batch:
+        if name in _BOUND_EDITS:
+            try:
+                reason = proposal_conflict(name, dict(args or {}), context)
+            except (TypeError, ValueError, ArithmeticError):
+                reason = "工具参数格式不明确，请更正或澄清。"
+            if reason:
+                from ..utils.tool_registry import get_tool_registry
+                registry = get_tool_registry()
+                return {i: dict(success=False, error_code="policy_denied", execution_stage="not_started",
+                                error="批次预检失败。" + reason)
+                        for i, (tool, _) in enumerate(batch)
+                        if tool in _BOUND_EDITS or _effects(tool, {}, registry.get_meta(tool))}
+    return {}
 
 
 def conflicts_with_turn(name, args, meta, context):

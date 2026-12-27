@@ -179,6 +179,7 @@ class HarnessRuntimeState:
     writes_paused: bool = False
     plan_approval_pending: bool = False
     history_attempted: bool = False
+    explicit_writes: dict = field(default_factory=dict)
 
     def add_trace(self, event: str, **payload: Any):
         item = {"ts": round(time.time(), 3), "event": event}
@@ -476,7 +477,7 @@ class HarnessToolPolicyEngine:
                 tool_name in self.policy.tools[group]
                 for group in ("destructive_tools", "scene_mutation_tools", "code_exec_tools")):
             return self._decision("deny", f"Plan planning blocked tool: {tool_name}", required_control="deny")
-        from .turn_constraints import conflicts_with_turn
+        from .turn_constraints import conflicts_with_turn, proposal_conflict
         if tool_name == "undo_redo" and context.get("history_attempted"):
             return self._decision("deny", "本轮已经尝试过历史操作，请先核对场景，禁止重复执行。")
         if conflicts_with_turn(tool_name, safe_args, meta, context):
@@ -484,6 +485,9 @@ class HarnessToolPolicyEngine:
                 "deny", "本轮用户限制与操作冲突或范围不明。未执行，请先向用户澄清。",
                 required_control="deny",
             )
+        mismatch = proposal_conflict(tool_name, safe_args, context)
+        if mismatch:
+            return self._decision("deny", mismatch, required_control="deny")
         confirm_mode = bool(context.get("confirm_mode", False))
         confirmed = bool(context.get("confirmed", False))
         skill_params = safe_args.get("params") if isinstance(safe_args.get("params"), dict) else {}
@@ -603,6 +607,7 @@ class HarnessToolPolicyEngine:
             return self._decision(
                 "ask",
                 foreign_factor.message if foreign_factor is not None else f"Tool requires confirmation: {tool_name}",
+                patched_args=safe_args if safe_args != args else None,
                 risk_factors=factors,
                 required_control="confirm",
             )

@@ -958,6 +958,8 @@ class SendOrchestratorMixin:
                 denied_effects=discovery_limits,
             )
             self._tool_exposure.fx_message = fx_message
+            self._tool_exposure.proposal_context = dict(user_message=user_last_msg,
+                                                        explicit_writes=getattr(run, "explicit_writes", None))
             self._tool_exposure.fx_reference = brief.get("reference")
             if getattr(run, "writes_paused", False) is True:
                 self._tool_exposure.pause_writes()
