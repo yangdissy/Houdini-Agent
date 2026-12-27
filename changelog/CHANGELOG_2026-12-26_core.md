@@ -445,3 +445,13 @@ python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py
 专项复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_ai_client_thinking.py tests/test_runtime_session_ownership.py tests/test_cache_mixin_runtime.py -k "grid_emitter_followup or interrupted_receipts or repeated_review or restore_interrupted"`。6 个产品文件物理行 9,188 → 9,160，排除空行及整行注释 7,629 → 7,599。3 个测试文件物理行 5,758 → 5,865。
 
 在双会话测试上另做 24 组离线组合，覆盖两种原写入状态、只读调用与结果计数 (0,0)、(1,0)、(1,1)、两种停止与报错顺序、结构化与旧式终止事件。24 组均保留原配对、暂停及检查点。按第十二轮离线命令，两种计量各通过 2,078 项，各排除 21 项宿主测试。未启动 Houdini、GUI、真实模型或生产镜头。恢复依赖工作区成功保存，不能由已收回执推断仍在宿主内的操作已经完成。
+
+## 第二十一轮 · 流式传输异常的安全说明
+
+对照 `80a4492`，`12c68ac` 引入的 `_agent_chunks` 在保留中断回执时只传异常类型。沿 `91509b4` 的真实请求组装、模拟传输及界面终止事件消费路径，使用 GUI 第三轮原句和合成异常。直接消费流可见 `RuntimeError: offline transport fault`，经包装后只剩 `Stream interrupted (RuntimeError)`，两者均请求一次、写入零次。未修改 `tests/integration/run_gui_chat.py`。
+
+流读取与 Agent 异常入口共用说明格式。单个短字符串参数先经现有脱敏函数处理，完整匹配中英文传输故障用语才展示。未知自由文本、正文、凭据、多个参数或缺少说明均只显示异常类型。原例现保留 `Stream interrupted (RuntimeError): offline transport fault`。新增显示文字不参与原生流临时故障重试判断，避免中文“连接中断”引起额外重试。另向写前界面链路注入 8 组敏感或超长合成异常，历史与捕获的标准输出均未出现原文。
+
+专项复跑 `python -m pytest -q tests/test_ai_client_thinking.py tests/test_harness_execution_boundary.py tests/test_runtime_session_ownership.py tests/test_cache_mixin_runtime.py -k "stream_fault or gui_stream_exception or interrupted_receipts or grid_emitter or repeated_review or restore_interrupted or summary_cancellation"`。涵盖原生及 JSON 写后断流、逐步确认开关、配对回执、暂停、主动停止和重复恢复。产品仅改 `ai_client.py`，物理行 5,000 → 5,022，排除空行和整行注释 4,123 → 4,141。两个测试文件净增 57 行。
+
+按第十二轮命令，估算与实际分词各通过 2,080 项，各排除 21 项宿主测试。仅验证离线流式异常和模拟界面消费，未启动 Houdini、GUI、真实模型或生产镜头。未更改服务端正常返回的 HTTP 错误消息处理。原样 GUI 第三轮仍需实机复验。

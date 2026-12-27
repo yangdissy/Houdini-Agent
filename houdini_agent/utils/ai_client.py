@@ -14,7 +14,7 @@ from typing import List, Dict, Optional, Any, Callable, Generator, Tuple
 from urllib.parse import quote_plus
 
 from shared.common_utils import load_config, save_config, load_user_config, save_user_config
-from ..core.harness_engine import sanitize_tool_result
+from ..core.harness_engine import redact_secrets, sanitize_tool_result
 from ..core.visual_acceptance import VisualAcceptance
 from .security_guard import screen_external_result
 from .tool_schemas import core_tool_schemas
@@ -603,6 +603,25 @@ _LIMIT_WRAP_UP_HINT = (
     "然后简要总结已完成的内容和剩余步骤，便于用户发送「继续」后接着执行。"
 )
 _TOOL_LIMIT_SKIPPED_RESULT = "[未执行] 已达到本次运行的工具调用次数上限，此调用未执行。"
+
+
+def _stream_fault(exc):
+    """Exception text can echo headers, URLs and arbitrary request bodies."""
+    kind = type(exc).__name__
+    detail = exc.args[0] if len(exc.args) == 1 else None
+    if isinstance(detail, str) and len(detail) <= 96:
+        # Secret redaction alone cannot identify private free-form text.
+        detail = redact_secrets(detail).strip(" .")
+        if re.fullmatch(
+            r"(?:(?:local|remote|offline|upstream|downstream|unexpected|internal|network|server|client|"
+            r"proxy|transport|connection|stream|socket|read|write|protocol|TLS|DNS|handshake) ){0,4}"
+            r"(?:error|failure|fault|timeout|timed out|reset by peer|refused|failed|closed|interrupted|"
+            r"disconnected|unavailable|unreachable|aborted|lost|reset|dropped)"
+            r"|(?:网络|请求|连接|服务端|服务器|传输|数据流|读取|写入|握手){1,3}(?:超时|失败|断开|中断|异常|不可用)",
+            detail, re.IGNORECASE | re.ASCII,
+        ):
+            return f"({kind}): {detail}"
+    return f"({kind})"
 
 
 def _round_exceeds_tool_budget(used: int, requested: int, limit: int) -> bool:
@@ -2916,9 +2935,9 @@ class AIClient:
             except requests.exceptions.Timeout:
                 message = f"请求超时（已重试 {self._max_retries} 次）"
             except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
-                message = f"连接错误: {exc}"
+                message = f"连接错误: {_stream_fault(exc)}"
             except Exception as exc:
-                message = f"请求失败: {exc}"
+                message = f"请求失败: {_stream_fault(exc)}"
                 retry = retry and any(k in str(exc) for k in (
                     'InvalidChunkLength', 'ChunkedEncodingError', 'Connection broken',
                     'IncompleteRead', 'ConnectionReset', 'RemoteDisconnected',
@@ -3180,7 +3199,8 @@ class AIClient:
         try:
             yield from self.chat_stream(**options)
         except Exception as exc:
-            yield {"type": "error", "error": f"Stream interrupted ({type(exc).__name__})"}
+            yield {"type": "error", "error": f"Stream interrupted {_stream_fault(exc)}",
+                   "exception_type": type(exc).__name__}
 
     def agent_loop_stream(self,
                           messages: List[Dict[str, Any]],
@@ -3491,7 +3511,9 @@ class AIClient:
                     )) or is_http_413
                     
                     # 2. 临时服务器错误 / 连接中断（502/503/529 / InvalidChunkLength 等）
-                    is_server_transient = any(k in error_msg for k in (
+                    # Display detail must not turn a raised exception into a retry.
+                    transient_reason = chunk.get("exception_type", error_msg)
+                    is_server_transient = any(k in transient_reason for k in (
                         'HTTP 502', 'HTTP 503', 'HTTP 529', 'no available',
                         'InvalidChunkLength', 'ChunkedEncodingError',
                         'Connection broken', 'IncompleteRead',

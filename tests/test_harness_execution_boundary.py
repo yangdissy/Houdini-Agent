@@ -559,6 +559,37 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertEqual(self._node_request("Add a grid for smoke emission", confirm,
                              stop=True, kind="grid"), (False, True, 0))
 
+    def test_gui_stream_exception_before_write_retains_safe_reason(self):
+        import threading
+        from unittest.mock import Mock
+        from houdini_agent.utils.ai_client import AIClient
+
+        text = "请用中文说明测试结果，离线测试 3"
+        for detail in ("offline transport fault", "upstream connection reset", "读取超时", "连接中断"):
+            tab, request, _ = self._idle_input(text, False)
+            tab._on_send()
+            tab._agent_session_id = tab._session_id
+            client = object.__new__(AIClient)
+            client._stop_event = threading.Event()
+            client._tool_executor = tab._execute_tool_with_todo
+            client.chat_stream = Mock(side_effect=RuntimeError(detail))
+
+            def run(_, payload, **kw):
+                return client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                                                provider="offline", model="offline")
+
+            request(text, existing=True, runner=run)
+            tab._finish_run_output = Mock(return_value=True)
+            tab._agent_response = tab._current_response = None
+            tab._set_running = lambda _: setattr(tab, "_agent_session_id", None)
+            tab._on_agent_finished()
+            reply = tab._conversation_history[-1]
+            self.assertEqual(reply["role"], "assistant")
+            self.assertIn(detail, reply["content"])
+            self.assertNotIn("核验未完成", reply["content"])
+            client.chat_stream.assert_called_once()
+            tab._execute_tool_in_main_thread.assert_not_called()
+
     def test_grid_emitter_followup_preserves_receipts_and_never_replays(self):
         import json
         import threading
@@ -577,7 +608,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             return dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn))
 
         for confirm in (False, True):
-            for case in ("fits", "overflow", "stream", "unknown", "before",
+            for case in ("fits", "overflow", "stream", "unknown", "before", "fault",
                          "stopped", "stop_unknown", "stop_before", "large"):
                 before = case in ("before", "stop_before")
                 tab, request, _ = self._idle_input(text, confirm)
@@ -611,7 +642,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 if case.startswith("stop"):
                     finish = [dict(type="stopped")]
                 streams = [discovery, finish] if case == "stop_before" else [discovery, [write, done], finish]
-                client.chat_stream = Mock(side_effect=map(iter, streams))
+                replies = list(map(iter, streams))
+                if case == "fault":
+                    replies[-1] = RuntimeError("remote socket closed")
+                client.chat_stream = Mock(side_effect=replies)
                 results = []
 
                 def run(_, payload, *, tool_exposure, events, **kwargs):
@@ -650,6 +684,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 self.assertEqual(state["recovery"].write_status, status)
                 self.assertEqual(bool(state.get("writes_paused")), not before)
                 self.assertEqual(history[-1]["content"].startswith("[Stopped by user]"), case.startswith("stop"))
+                if case == "fault":
+                    self.assertIn("remote socket closed", history[-1]["content"])
                 if case == "large":
                     self._check_new_task_after_restore(state["recovery"], history, confirm)
                 if not before:

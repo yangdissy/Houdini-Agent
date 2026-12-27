@@ -221,6 +221,18 @@ class AIClientThinkingHintTest(unittest.TestCase):
                      'usage': {'output_tokens': 4}})
         return body, [{'type': 'message_stop'}]
 
+    def test_stream_fault_never_forwards_untrusted_exception_payloads(self):
+        for args in ((), ("",), ("connection refused\nAuthorization: Bearer synthetic-token",),
+                     ("password=synthetic",), ("https://user:synthetic@example.invalid",),
+                     ('{"messages":[{"content":"private example"}]}',), ("private example",),
+                     ({"body": "private example"},), ("transport fault", "private example")):
+            exc = RuntimeError(*args)
+            client = self._wire_client([[exc]])
+            events = list(client.chat_stream([], provider="openai", model="test"))
+            self.assertEqual(events[-1]["error"], "请求失败: (RuntimeError)")
+            client.chat_stream = mock.Mock(side_effect=exc)
+            self.assertEqual(list(client._agent_chunks())[0]["error"], "Stream interrupted (RuntimeError)")
+
     def test_transport_commits_only_successful_attempt_including_identical_calls(self):
         for provider in self._stream_providers:
             first, _ = self._wire_attempt(provider, ['stale'])
@@ -784,13 +796,13 @@ class AIClientThinkingHintTest(unittest.TestCase):
         import threading
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
 
-        def disconnected():
+        def disconnected(reason):
             yield {"type": "content", "content": "partial reply"}
-            raise ConnectionError("disconnected")
+            raise ConnectionError(reason)
 
         tools = [dict(type="function", function=dict(name="create_node", description="Create", parameters={}))]
         for native in (False, True):
-            cases = ["disconnect", "missing_done", "unknown", "before", "stopped", "active_stop"]
+            cases = ["disconnect", "sensitive", "missing_done", "unknown", "before", "stopped", "active_stop"]
             if native:
                 cases.append("summary")  # JSON keeps the tool block as content at the limit.
             for case in cases:
@@ -801,8 +813,11 @@ class AIClientThinkingHintTest(unittest.TestCase):
                     receipt.update(success=False, execution_stage="not_started")
                 call = self._tool_call_chunk("create", "create_node") if native else {
                     "type": "content", "content": '```json\n{"tool":"create_node","args":{}}\n```'}
-                last = {"missing_done": [], "disconnect": disconnected(), "stopped": [{"type": "stopped"}]}.get(
-                    case, [{"type": "error", "error": "HTTP 503" if case != "before" else "failed"}])
+                last = {
+                    "missing_done": [], "stopped": [{"type": "stopped"}],
+                    "disconnect": disconnected("disconnected"),
+                    "sensitive": disconnected("token=synthetic-secret body=synthetic-message"),
+                }.get(case, [{"type": "error", "error": "HTTP 503" if case != "before" else "failed"}])
                 client = self._loop_client([[call, dict(type="done", usage={})], last])
                 handler = mock.Mock(return_value=receipt)
                 if case == "active_stop":
@@ -815,6 +830,12 @@ class AIClientThinkingHintTest(unittest.TestCase):
                              model="offline", provider="offline", on_plan_incomplete=resume,
                              max_iterations=1 if case == "summary" else 4)
                 self.assertFalse(result["ok"], (case, native))
+                if case == "disconnect":
+                    self.assertIn("disconnected", result["error"])
+                    self.assertIn("核验未完成", result["error"])
+                if case == "sensitive":
+                    self.assertIn("ConnectionError", result["error"])
+                    self.assertNotIn("synthetic", str(result))
                 self.assertEqual(bool(result.get("stopped")), case in ("stopped", "active_stop"))
                 expected = {"unknown": "unknown", "before": "not_started"}.get(case, "executed")
                 self.assertEqual(result["write_status"], expected)
