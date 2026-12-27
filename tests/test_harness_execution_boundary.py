@@ -1081,7 +1081,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         done = dict(type="done", usage={})
         finish = [dict(type="content", content="Report the changes and remaining checks. " * 20), done]
         for confirm in (False, True):
-            for case in ("null", "box", "reversed", "wired", "unfinished", "missing", "unknown", "large", "fits"):
+            for case in ("null", "box", "reversed", "reload", "wired", "unfinished", "missing", "unknown", "large", "fits"):
                 text = {"box": "Create a size 2 box and a null",
                         "reversed": "Create a null and a size 2 box",
                         "unfinished": "Create two Nulls and then create a box"}.get(case, "创建两个 Null")
@@ -1121,6 +1121,11 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 client._smart_compress_in_loop = lambda messages, *a, **kw: messages
                 discovery = call("find", "search_tool_contracts", query=tool, load=True, limit=1)
                 streams = [discovery, call("batch", tool, **args), finish, finish]
+                ids = ["find", "batch"]
+                if case == "reload":
+                    streams[3:3] = [call("again", "search_tool_contracts", query=tool, load=True, limit=1),
+                                    call("forced", tool, **args)]
+                    ids += ["again", "forced"]
                 client.chat_stream = Mock(side_effect=list(map(iter, streams)))
                 results = []
 
@@ -1132,7 +1137,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 request(text, existing=True, runner=run, options=dict(context_limit=limit))
                 result, = results
                 raw = [m for m in result["new_messages"] if m["role"] == "tool"]
-                self.assertEqual([m["tool_call_id"] for m in raw], ["find", "batch"])
+                self.assertEqual([m["tool_call_id"] for m in raw], ids)
                 first = result["tool_calls_history"][0]["result"]
                 if first.get("error_code") == "tool_schema_budget":
                     self.assertGreater(first["required_schema_tokens"], limit // 3)
@@ -1155,7 +1160,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     self.assertLess(client.chat_stream.call_count, 4)
                     continue
                 self.assertTrue(result["ok"], result.get("error"))
-                self.assertEqual(client.chat_stream.call_count, 4)
+                self.assertEqual(client.chat_stream.call_count, len(streams))
                 last = client.chat_stream.call_args.kwargs
                 sent, tools = last["messages"], last["tools"]
                 self.assertLessEqual(client._estimate_messages_tokens(sent, tools), limit)
@@ -1166,8 +1171,17 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     continue
                 prior = client.chat_stream.call_args_list[1].kwargs["tools"]
                 self.assertEqual(tools, [t for t in prior if t["function"]["name"] != tool])
-                self.assertIn("Read-only review", sent[-1]["content"])
-                self.assertNotIn("Correct only", sent[-1]["content"])
+                review = next(m for m in reversed(sent) if m["role"] == "user")
+                self.assertIn("Read-only review", review["content"])
+                self.assertNotIn("Correct only", review["content"])
+                if case == "reload":
+                    self.assertIn(tool, first["result"]["loaded_tools"])
+                    again, forced = result["tool_calls_history"][2:]
+                    self.assertFalse(again["result"]["success"])
+                    self.assertNotIn("loaded_tools", raw[2]["content"])
+                    self.assertEqual(forced["result"]["error_code"], "tool_not_exposed")
+                    for packet in client.chat_stream.call_args_list[3:]:
+                        self.assertEqual(packet.kwargs["tools"], tools)
                 self.assertFalse(load(tool)["success"])
                 denied = tab._execute_tool_with_todo("create_node", node_type="null", parent_path="/obj/lab")
                 self.assertEqual(denied["error_code"], "policy_denied")
@@ -1206,6 +1220,37 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         pairs = [(m["tool_call_id"], m["content"]) for m in raw]
         self.assertEqual([(b["tool_use_id"], b["content"]) for b in blocks if b["type"] == "tool_result"], pairs)
         self.assertEqual([(m["call_id"], m["output"]) for m in items if m.get("type") == "function_call_output"], pairs)
+
+    def test_discovery_caches_queries_but_rechecks_loads(self):
+        from houdini_agent.utils.ai_client import AIClient
+        tab, request, _ = self._offline_request()
+        client = object.__new__(AIClient)
+        client._tool_executor = tab._execute_tool_with_todo
+        executor = client._get_streaming_tool_executor()
+
+        def discover(name, load=True, limit=1):
+            exposure = tab._tool_exposure
+            args = dict(query=name, load=load, limit=limit)
+            result = executor.execute_round([("find", "search_tool_contracts", args, {})],
+                                            tool_exposure=exposure, exposed_names=exposure.exposed_names())
+            return result["results_ordered"][0], result["dedup_flags"][0]
+
+        tool = "create_nodes_batch"
+        request("Create two Nulls")
+        self.assertFalse(discover(tool, load=False)[1])
+        self.assertTrue(discover(tool, load=False)[1])
+        self.assertTrue(discover(tool)[0]["success"])
+        self.assertEqual(discover(tool)[0]["result"]["loaded_tools"], [])
+        tab._tool_exposure.pause_writes()
+        for limit in (1, 2):
+            denied, cached = discover(tool, limit=limit)
+            self.assertFalse(cached or denied["success"])
+            self.assertNotIn(tool, tab._tool_exposure.exposed_names())
+        self.assertTrue(discover("get_network_structure")[0]["success"])
+        self.assertIn("get_network_structure", tab._tool_exposure.exposed_names())
+        request("Create two Nulls")
+        self.assertTrue(discover(tool)[0]["success"])
+        self.assertIn(tool, tab._tool_exposure.exposed_names())
 
     def test_dual_null_budget_preserves_full_contracts_or_refuses_before_dispatch(self):
         import threading

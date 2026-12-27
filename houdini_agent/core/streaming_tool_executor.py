@@ -297,7 +297,7 @@ class StreamingToolExecutor:
                 }
                 continue
             dedup_key = self._make_dedup_key(tname, pc[2])
-            if tname in self._runtime_dedup_tools and dedup_key in self._turn_dedup_cache:
+            if dedup_key is not None and dedup_key in self._turn_dedup_cache:
                 flush_readonly_segment()
                 results_ordered[idx] = copy.deepcopy(self._turn_dedup_cache[dedup_key])
                 dedup_flags[idx] = True
@@ -399,14 +399,14 @@ class StreamingToolExecutor:
             if not dedup_flags[idx] and self._invalidates_query_cache(tname, result):
                 self._invalidate_query_cache()
                 continue
-            if (
-                not dedup_flags[idx]
-                and tname in self._runtime_dedup_tools
-                and bool(result.get("success"))
-            ):
+            if not dedup_flags[idx] and result.get("success"):
                 dedup_key = self._make_dedup_key(tname, targs)
-                self._turn_dedup_cache[dedup_key] = copy.deepcopy(result)
+                if dedup_key is not None:
+                    self._turn_dedup_cache[dedup_key] = copy.deepcopy(result)
 
-    @staticmethod
-    def _make_dedup_key(tool_name: str, arguments: Dict[str, Any]) -> str:
+    def _make_dedup_key(self, tool_name: str, arguments: Dict[str, Any]) -> Optional[str]:
+        # Loading changes next-round exposure and must check live permissions and budget.
+        if tool_name not in self._runtime_dedup_tools or (
+                tool_name == "search_tool_contracts" and arguments.get("load", False) is not False):
+            return None
         return f"{tool_name}:{json.dumps(arguments, sort_keys=True)}"
