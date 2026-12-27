@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from itertools import count
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ..utils.batch_connections import preflight_connections
+
 
 ToolResult = Dict[str, object]
 ToolBatch = List[Tuple[str, dict]]
@@ -304,6 +306,9 @@ class HoudiniMainThreadExecutor:
         # One request at a time per executor. Keep evidence of actual GUI entry
         # even when shutdown clears the active waiter before the result returns.
         self._started_operation_id = self._active_operation_id
+        blocked = preflight_connections(tool_name, kwargs)
+        if blocked:
+            return blocked
         result: ToolResult = {"success": False, "error": "Unknown error"}
         semantics = self._tool_semantics(tool_name, kwargs)
         use_undo_group = semantics["undo"]

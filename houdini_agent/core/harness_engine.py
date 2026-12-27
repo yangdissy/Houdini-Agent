@@ -12,6 +12,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from .visual_acceptance import VisualTrials
+from ..utils.batch_connections import batch_node_id, endpoints
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -59,7 +60,7 @@ def _network_write_key(name, args):
     for i, spec in enumerate(args.get("nodes") or ()):
         if not isinstance(spec, dict):
             return build_tool_retry_key(name, args)
-        identifier = spec.get("id") or spec.get("name") or f"node_{i+1}"
+        identifier = batch_node_id(spec, i)
         if not isinstance(identifier, str) or identifier in ids:
             return build_tool_retry_key(name, args)
         ids[identifier] = i
@@ -69,7 +70,7 @@ def _network_write_key(name, args):
     for conn in args.get("connections") or ():
         if not isinstance(conn, dict):
             return build_tool_retry_key(name, args)
-        src, dst = conn.get("from") or conn.get("src"), conn.get("to") or conn.get("dst")
+        src, dst = endpoints(conn)
         if not isinstance(src, str) or not isinstance(dst, str) or src not in ids or dst not in ids:
             return build_tool_retry_key(name, args)
         links.append((ids[src], ids[dst], conn.get("input", 0)))

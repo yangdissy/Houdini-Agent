@@ -20,6 +20,9 @@ from collections import OrderedDict
 from typing import Any, Optional, Dict, List, Tuple
 from pathlib import Path
 from houdini_agent.utils.mcp.capabilities import build_tool_dispatch
+from houdini_agent.utils.batch_connections import (
+    batch_limit_error, batch_node_id, connection_reference_errors, endpoints, preflight_connections, validation_message,
+)
 from houdini_agent.utils.undo_guard import (
     capture_parameter, check_references, creation_state, deletion_guard, internal_wires,
     plain_values, record_created,
@@ -3375,7 +3378,7 @@ class HoudiniMCP:
             if not isinstance(spec, dict):
                 validation_errors.append(f"节点 #{idx} 不是 dict: {spec!r}")
                 continue
-            node_id = spec.get("id") or spec.get("name") or f"node_{idx+1}"
+            node_id = batch_node_id(spec, idx)
             label = f"[{node_id}]"
             type_hint = spec.get("type") or spec.get("node_type")
             if not type_hint:
@@ -3428,27 +3431,10 @@ class HoudiniMCP:
 
         # connections 端点必须指向 spec 内 id（校验通过的）
         connections_in = plan.get("connections") or []
-        for cidx, conn in enumerate(connections_in):
-            if not isinstance(conn, dict):
-                validation_errors.append(f"connections[{cidx}] 不是 dict: {conn!r}")
-                continue
-            src_id = conn.get("from") or conn.get("src")
-            dst_id = conn.get("to") or conn.get("dst")
-            missing = []
-            if not src_id or src_id not in valid_ids:
-                missing.append(f"from='{src_id}'")
-            if not dst_id or dst_id not in valid_ids:
-                missing.append(f"to='{dst_id}'")
-            if missing:
-                available = ", ".join(valid_ids.keys()) or "(无)"
-                validation_errors.append(
-                    f"connections[{cidx}] 端点不在 nodes 内: {', '.join(missing)}；"
-                    f"可用 id: {available}")
+        validation_errors.extend(connection_reference_errors(connections_in, valid_ids))
 
         if validation_errors:
-            return False, (
-                f"预校验失败（共 {len(validation_errors)} 项），未创建任何节点:\n  - "
-                + "\n  - ".join(validation_errors))
+            return False, validation_message(validation_errors)
 
         if dry_run:
             return True, (
@@ -3486,7 +3472,7 @@ class HoudiniMCP:
                     node_errors.append(f"节点 #{idx} 不是 dict: {spec!r}")
                     continue
                 
-                node_id = spec.get("id") or spec.get("name") or f"node_{idx+1}"
+                node_id = batch_node_id(spec, idx)
                 type_hint = spec.get("type") or spec.get("node_type")
                 
                 if not type_hint:
@@ -3562,8 +3548,7 @@ class HoudiniMCP:
                     connection_errors.append(f"连接项不是 dict: {conn!r}")
                     continue
 
-                src_id = conn.get("from") or conn.get("src")
-                dst_id = conn.get("to") or conn.get("dst")
+                src_id, dst_id = endpoints(conn)
                 input_index = int(conn.get("input", 0))
 
                 src_node = created.get(src_id)
@@ -5841,10 +5826,9 @@ class HoudiniMCP:
         if not nodes:
             return {"success": False, "error": "缺少 nodes 参数"}
         connections = args.get("connections", [])
-        if len(nodes) > 25:
-            return {"success": False, "error": "批量创建节点数超过上限 25"}
-        if len(connections) > 50:
-            return {"success": False, "error": "批量连接数超过上限 50"}
+        limit = batch_limit_error(nodes, connections)
+        if limit:
+            return {"success": False, "error": limit}
         parameter_count = sum(
             len((spec.get("parameters") if spec.get("parameters") is not None else spec.get("parms", {})) or {})
             for spec in nodes if isinstance(spec, dict)
@@ -7923,6 +7907,9 @@ class HoudiniMCP:
         except Exception:
             pass
         
+        blocked = preflight_connections(tool_name, arguments)
+        if blocked:
+            return blocked
         from ..fx_versions import guard
         try:
             reason = guard(hou, tool_name, arguments)

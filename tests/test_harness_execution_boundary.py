@@ -1084,6 +1084,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             for case in ("null", "box", "reversed", "reload", "wired", "unfinished", "missing", "unknown", "large", "fits"):
                 text = {"box": "Create a size 2 box and a null",
                         "reversed": "Create a null and a size 2 box",
+                        "wired": "Create two Null nodes and connect them",
                         "unfinished": "Create two Nulls and then create a box"}.get(case, "创建两个 Null")
                 tab, request, load = self._idle_input(text, confirm)
                 tab._on_send()
@@ -1491,6 +1492,115 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertEqual(tab._policy_failure_count, 2)
         self.assertEqual(len(tab._policy_timeline_records), 3)
 
+    def test_independent_creation_rejects_unrequested_links_before_approval(self):
+        from houdini_agent.core.turn_constraints import preflight_proposals
+        name = "create_nodes_batch"
+        nodes = [dict(type="null", id=k) for k in ("a", "b")]
+        wired = dict(nodes=nodes, connections=[{"from": "a", "to": "b", "input": 0}])
+        for confirm in (False, True):
+            for text in ("Create two Null nodes", "创建两个 Null", "请创建两个 Null 节点",
+                         "Create a Null and a Null", "Create two Null nodes named IN and OUT",
+                         "Create a Null and a Box", "Create two Null nodes under /obj/lab"):
+                tab, request, load = self._idle_input(text, confirm)
+                request(text)
+                self.assertTrue(load(name)["success"])
+                run = tab._execute_tool_with_todo
+                denied = run(name, **wired)
+                self.assertEqual(denied["error_code"], "policy_denied", text)
+                self.assertIn("连线", denied["error"])
+                self.assertEqual(denied["execution_stage"], "not_started")
+                for tool, args in [("connect_nodes", dict(from_path="/obj/a", to_path="/obj/b")),
+                                   ("create_named_null", dict(name="OUT", connect_from="/obj/a"))]:
+                    self.assertEqual(run(tool, **args)["error_code"], "policy_denied")
+                tab._request_tool_confirmation.assert_not_called()
+                tab._execute_tool_in_main_thread.assert_not_called()
+                self.assertTrue(run(name, nodes=nodes)["success"])
+                tab._execute_tool_in_main_thread.assert_called_once_with(name, dict(nodes=nodes))
+                self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+        # Confirmed plan steps use their governed plan scope, not an inferred restriction.
+        batch = [(name, wired), (name, dict(nodes=nodes))]
+        self.assertFalse(preflight_proposals(batch, dict(user_message=text, mode="plan_executing")))
+        self.assertFalse(preflight_proposals(batch, dict(user_message="Build a network of two Nulls")))
+        self.assertFalse(preflight_proposals(batch, dict(user_message="Connect them")))
+
+    def test_batch_references_stop_before_mode_and_undo_and_allow_correction(self):
+        from queue import Queue
+        from unittest.mock import MagicMock, Mock
+        from houdini_agent.core.houdini_main_thread_executor import HoudiniMainThreadExecutor
+        from houdini_agent.core.turn_constraints import preflight_proposals
+        from houdini_agent.utils.mcp import client, hou_core
+
+        name = "create_nodes_batch"
+        nodes = [dict(type="null", id=k) for k in ("left", "right")]
+        bad = dict(parent_path="/obj/lab", nodes=nodes, connections=[{"from": "a", "to": "b"}])
+        good = dict(bad, connections=[dict(src="left", dst="right", input=0)])
+        self.assertEqual(set(preflight_proposals([(name, good), (name, bad)], None)), {0, 1})
+        for confirm in (False, True):
+            tab, request, load = self._offline_request()
+            tab._confirm_mode = confirm
+            request("Create two Null nodes and connect them")
+            self.assertTrue(load(name)["success"])
+            host = MagicMock()
+            host.isUIAvailable.return_value = False
+            parent = host.node.return_value
+            category = parent.childTypeCategory.return_value
+            category.name.return_value = "Sop"
+            category.nodeTypes.return_value = {"null": None}
+            left, right = MagicMock(), MagicMock()
+            for node, label in ((left, "left"), (right, "right")):
+                node.name.return_value = label
+                node.path.return_value = "/obj/lab/" + label
+            parent.createNode.side_effect = [left, right]
+            undo, redo = ["old"], ["redo"]
+            host.setUpdateMode.side_effect = lambda *_: redo.clear()
+            host.undos.beginGroup.side_effect = undo.append
+            executor = HoudiniMainThreadExecutor(Mock(), Mock(), Queue())
+            executor._tool_semantics = Mock(return_value=dict(mutating=True, undo=True,
+                                                               cook_triggering=True, cook_before_read=False))
+            mcp = client.HoudiniMCP()
+
+            def dispatch(tool, payload):
+                return executor.run_in_main_thread(tool, payload, mcp.execute_tool, Mock(), Mock(),
+                                                   Mock(), Mock(), {name}, str)
+
+            tab._execute_tool_in_main_thread.side_effect = dispatch
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch.object(hou_core, "layout_nodes"), patch("houdini_agent.utils.fx_versions.records", return_value={}):
+                ok, error = mcp.create_network(bad)
+                self.assertFalse(ok)
+                self.assertIn("端点不在", error)
+                direct = mcp.execute_tool(name, bad)
+                self.assertEqual(direct["error"], error)
+                self.assertEqual(direct["failed_count"], 1)
+                self.assertEqual(dispatch(name, bad)["execution_stage"], "not_started")
+                host.undos.group.assert_not_called()
+                self.assertTrue(mcp.create_network(dict(good, dry_run=True))[0])
+                implicit = dict(good, nodes=[dict(name="left", type="null"), dict(type="null")],
+                                connections=[dict(src="left", dst="node_2")], dry_run=True)
+                self.assertTrue(mcp.execute_tool(name, implicit)["success"])
+                run = tab._execute_tool_with_todo
+                blocked = tab._execute_tools_batch_in_main_thread([(name, good), (name, bad)])
+                blocked.append(run(name, **bad))
+                self.assertTrue(all(r["execution_stage"] == "not_started" for r in blocked))
+                self.assertIn("from='a'", blocked[-1]["error"])
+                tab._request_tool_confirmation.assert_not_called()
+                tab._execute_tool_in_main_thread.assert_not_called()
+                parent.createNode.assert_not_called()
+                executor._tool_semantics.assert_not_called()
+                host.setUpdateMode.assert_not_called()
+                self.assertEqual((undo, redo), (["old"], ["redo"]))
+                result = run(name, **good)
+                self.assertTrue(result["success"], result)
+                right.setInput.assert_called_once_with(0, left)
+                self.assertEqual(parent.createNode.call_count, 2)
+                self.assertEqual(len(undo), 2)
+                self.assertEqual(redo, [])
+                renamed = dict(bad, nodes=[dict(type="null", id=k) for k in ("a", "b")])
+                self.assertEqual(run(name, **renamed)["error_code"], "write_replay_blocked")
+                self.assertEqual(run(name, **bad)["error_code"], "policy_denied")
+                tab._execute_tool_in_main_thread.assert_called_once_with(name, good)
+                self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+
     def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
         from unittest.mock import Mock
         from tests.test_ai_client_thinking import AIClientThinkingHintTest
@@ -1502,8 +1612,8 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
         ports = dict(from_path="/obj/src", to_path="/obj/dst", input_index=1)
         for text, tool, first, second in (
-            ("请创建两个 Null 节点", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
-            ("Create a Null and a Null", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
+            ("请创建两个连接的 Null 节点", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
+            ("Create two Null nodes and connect them", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
             ("连接 /obj/src 到 /obj/dst 的第二个输入", "connect_nodes", ports,
              dict(ports, replace=True, output_index=0)),
         ):

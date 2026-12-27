@@ -3,6 +3,7 @@ import re
 from decimal import Decimal
 from typing import NamedTuple
 
+from houdini_agent.utils.batch_connections import preflight_connections
 from houdini_agent.utils.request_labels import TEST_LABEL
 
 
@@ -789,20 +790,45 @@ def _size_proposal(name, args, text, attempted):
     return key, ""
 
 
-_BOUND_EDITS = {"connect_nodes", "create_node", "create_nodes_batch", "set_node_parameter", "batch_set_parameters"}
+_BOUND_EDITS = {"connect_nodes", "create_named_null", "create_node", "create_nodes_batch",
+                "set_node_parameter", "batch_set_parameters"}
+
+
+def _creation_count(command):
+    match = re.fullmatch(r"(?:(?:请)?(?:创建|新建)\s*(两|二|\d+)\s*个?\s*([a-z_]\w*)\s*(?:节点)?|"
+                         r"(?:please )?(?:create|add|make|build) (two|\d+) ([a-z_]\w*?)(?: nodes?| sops?|s)?)",
+                         command, re.ASCII)
+    if match:
+        number, kind = match.group(1, 2) if match[1] else match.group(3, 4)
+        return ("2" if number in ("two", "两", "二") else number), kind
+
+
+def _independent_creation(text):
+    visible = _NAME.sub(r"\1target", _PATH.sub(" target ", text))
+    command = " ".join(visible.split()).rstrip(".!。！")
+    count = _creation_count(re.sub(r" (?:in|under|at) target$", "", command.lower()))
+    return bool(_NODE_LIST.fullmatch(command) or (count and re.fullmatch(_NODE_NOUN, count[1], re.ASCII)))
 
 
 def proposal_conflict(name, args, context, *, consume=False):
     """Check the current submission only. Tool replies cannot amend it."""
     if name not in _BOUND_EDITS:
         return ""
+    blocked = preflight_connections(name, args)
+    if blocked:
+        return blocked["error"]
     text = _QUOTE.sub(lambda m: m[0][1:-1] if _PATH.fullmatch(m[0][1:-1]) else " ",
                       context.get("user_message") or "")
     attempted = context.get("explicit_writes")
     key, reason = None, ""
-    if name == "connect_nodes" or (name == "create_nodes_batch" and args.get("connections")):
-        reason = _wire_mismatch(name, args, text)
-    if name != "connect_nodes" and not reason:
+    if (name == "connect_nodes" or (name == "create_nodes_batch" and args.get("connections"))
+            or (name == "create_named_null" and args.get("connect_from"))):
+        if (context.get("mode") != "plan_executing" and _independent_creation(text)
+                and not (name == "create_nodes_batch" and args.get("dry_run") is True)):
+            return "本轮只要求创建节点，未指定连线。未执行，请移除额外连接或向用户确认连线要求。"
+        if name != "create_named_null":
+            reason = _wire_mismatch(name, args, text)
+    if name not in ("connect_nodes", "create_named_null") and not reason:
         key, reason = _size_proposal(name, args, _PATH.sub(" ", text), attempted or {})
     if reason:
         return reason + "。未执行，请更正工具参数或向用户澄清。"
@@ -816,8 +842,10 @@ def proposal_conflict(name, args, context, *, consume=False):
 
 def preflight_proposals(batch, context):
     """Check the whole group before the first write. Still govern each actual call."""
-    if len(batch) < 2 or not isinstance(context, dict):
+    if len(batch) < 2:
         return {}
+    if not isinstance(context, dict):
+        context = {}  # Structural checks need no conversation or user intent.
     for name, args in batch:
         if name in _BOUND_EDITS:
             try:
@@ -851,13 +879,10 @@ def covers_creation_request(text, call):
         return False
     kinds = [re.sub("^sop/", "", str(n.get("type") or n.get("node_type"))) for n in nodes]
     command = " ".join(text.lower().split()).rstrip(".!。！")
-    count = re.fullmatch(r"(?:(?:请)?(?:创建|新建)\s*(两|二|\d+)\s*个?\s*([a-z_]\w*)\s*(?:节点)?|"
-                         r"(?:please )?(?:create|add|make|build) (two|\d+) ([a-z_]\w*?)(?: nodes?| sops?|s)?)",
-                         command, re.ASCII)
+    count = _creation_count(command)
     if count:
-        number, kind = count.group(1, 2) if count[1] else count.group(3, 4)
-        return (str(len(nodes)) == ("2" if number in ("two", "两", "二") else number)
-                and all(k == kind for k in kinds))
+        number, kind = count
+        return str(len(nodes)) == number and all(k == kind for k in kinds)
     if not _NODE_LIST.fullmatch(command) or proposal_conflict(call["tool_name"], dict(args), {"user_message": command}):
         return False
     # Independent creations may be proposed in a different order. Compare
