@@ -24,6 +24,15 @@ def run_admission_closed(tab):
             or getattr(tab, '_host_recovery_required', False) is True)
 
 
+def _history_message(message):
+    clean = message.copy()
+    clean.pop("reasoning_content", None)
+    clean.pop("thinking_blocks", None)
+    if clean.get("role") == "assistant" and isinstance(clean.get("content"), str):
+        clean["content"] = strip_memory_usage(clean["content"]).strip()
+    return clean
+
+
 class RuntimeStateMixin:
     @staticmethod
     def _should_reflect_on_result(result: dict) -> bool:
@@ -457,12 +466,7 @@ class RuntimeStateMixin:
             for message in compacted_history:
                 if not isinstance(message, dict):
                     continue
-                clean = message.copy()
-                clean.pop('reasoning_content', None)
-                clean.pop('thinking_blocks', None)
-                if clean.get('role') == 'assistant' and isinstance(clean.get('content'), str):
-                    clean['content'] = strip_memory_usage(clean['content']).strip()
-                history.append(clean)
+                history.append(_history_message(message))
             target_sid = self._agent_session_id or self._session_id
             if target_sid == self._session_id:
                 self._ctx_anchor = None
@@ -471,14 +475,9 @@ class RuntimeStateMixin:
                 self._sessions[target_sid]['context_anchor'] = None
         elif new_messages:
             for message in new_messages:
-                clean = message.copy()
-                clean.pop('reasoning_content', None)
-                clean.pop('thinking_blocks', None)
-                if clean.get('role') == 'assistant' and isinstance(clean.get('content'), str):
-                    clean['content'] = strip_memory_usage(clean['content']).strip()
                 if message is new_messages[-1] and message.get('role') == 'assistant' and not message.get('tool_calls'):
                     continue
-                history.append(clean)
+                history.append(_history_message(message))
 
         final_content = result.get('final_content', '')
         if not final_content or not final_content.strip():
@@ -737,9 +736,23 @@ class RuntimeStateMixin:
         if getattr(getattr(self, '_harness_state', None), 'yolo_plan_id', ''):
             self._continue_yolo_plan(agent_sid, result)
 
-    def _on_agent_error(self, error: str):
+    def _on_agent_error(self, error):
         if not self._finish_run_output():
             return
+        if isinstance(error, dict):
+            # Keep only actual call/result messages, never a retry prompt,
+            # an image injected as user text or an uncommitted final answer.
+            history = self._agent_history if self._agent_history is not None else self._conversation_history
+            history.extend(_history_message(m) for m in error.get("new_messages", [])
+                           if m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")))
+            if error.get("write_status") in ("executed", "unknown"):
+                state = self._sessions.get(self._agent_session_id, {})
+                state.pop("retry_turn", None)
+                state["writes_paused"] = True
+                progress = getattr(self, "_run_progress", None)
+                if progress is not None:
+                    progress.write_status = error["write_status"]
+            error = error["error"]
         if getattr(self, '_pending_memory_reinforcement', None):
             self._record_unknown_memory_recall()
 
@@ -803,5 +816,5 @@ class RuntimeStateMixin:
     def _ensure_history_ends_with_assistant(self, fallback_content: str):
         """确保 conversation_history 以 assistant 消息结尾。"""
         history = self._agent_history if self._agent_history is not None else self._conversation_history
-        if history and history[-1].get('role') == 'user':
+        if history and history[-1].get('role') in ('user', 'tool'):
             history.append({'role': 'assistant', 'content': fallback_content})

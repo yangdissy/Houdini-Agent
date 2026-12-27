@@ -780,6 +780,48 @@ class AIClientThinkingHintTest(unittest.TestCase):
                 self.assertEqual([call['result'].get('result') or call['result'].get('error_code') for call in mixed],
                                  ['value-list_skills', 'tool_not_exposed', 'value-inspect_node'])
 
+    def test_interrupted_receipts_do_not_retry_or_become_user_messages(self):
+        from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor
+
+        def disconnected():
+            yield {"type": "content", "content": "partial reply"}
+            raise ConnectionError("disconnected")
+
+        tools = [dict(type="function", function=dict(name="create_node", description="Create", parameters={}))]
+        for native in (False, True):
+            cases = ["disconnect", "missing_done", "unknown", "before"]
+            if native:
+                cases.append("summary")  # JSON keeps the tool block as content at the limit.
+            for case in cases:
+                receipt = dict(success=True, result="created")
+                if case == "unknown":
+                    receipt.update(success=False, thread_still_running=True)
+                if case == "before":
+                    receipt.update(success=False, execution_stage="not_started")
+                call = self._tool_call_chunk("create", "create_node") if native else {
+                    "type": "content", "content": '```json\n{"tool":"create_node","args":{}}\n```'}
+                last = {"missing_done": [], "disconnect": disconnected()}.get(
+                    case, [{"type": "error", "error": "HTTP 503" if case != "before" else "failed"}])
+                client = self._loop_client([[call, dict(type="done", usage={})], last])
+                handler = mock.Mock(return_value=receipt)
+                client._get_streaming_tool_executor.return_value = StreamingToolExecutor(handler, None, None)
+                resume = mock.Mock(return_value="continue")
+                run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                result = run(messages=[dict(role="user", content="create a grid")], tools_override=tools,
+                             model="offline", provider="offline", on_plan_incomplete=resume,
+                             max_iterations=1 if case == "summary" else 4)
+                self.assertFalse(result["ok"], (case, native))
+                expected = {"unknown": "unknown", "before": "not_started"}.get(case, "executed")
+                self.assertEqual(result["write_status"], expected)
+                self.assertEqual(client.chat_stream.call_count, 2)
+                handler.assert_called_once()
+                resume.assert_not_called()
+                pair = result["new_messages"][:2]
+                self.assertEqual([m["role"] for m in pair], ["assistant", "tool"])
+                self.assertEqual(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"])
+                self.assertNotIn("partial reply", str(pair))
+                self.assertEqual(result["tool_calls_history"][0]["result"], receipt)
+
     def test_native_discovery_refreshes_schemas_only_after_current_response(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.core.streaming_tool_executor import StreamingToolExecutor

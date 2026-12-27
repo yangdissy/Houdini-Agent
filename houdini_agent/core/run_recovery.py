@@ -20,6 +20,7 @@ class RunProgress:
     evidence: TaskEvidence = field(default_factory=TaskEvidence)
 
     restored: bool = False
+    write_status: str = ""
 
     def checkpoint(self):
         def paths(values):
@@ -34,7 +35,7 @@ class RunProgress:
             latest, targets = self.recent[:1], self.recent[1:]
         return dict(version=1, calls=self.calls, results=self.results, succeeded=self.succeeded,
                     partial=self.partial, applied=paths(self.applied_paths), failed=paths(self.failed_paths),
-                    last_target=paths(latest), previous_targets=paths(targets))
+                    last_target=paths(latest), previous_targets=paths(targets), write_status=self.write_status)
 
     @classmethod
     def from_checkpoint(cls, data):
@@ -45,6 +46,8 @@ class RunProgress:
                 or counts['succeeded'] + counts['partial'] > counts['results']):
             return None
         obj = cls(False, restored=True, **counts)
+        if data.get("write_status") in ("executed", "unknown"):
+            obj.write_status = data["write_status"]
         for key in ('applied', 'failed', 'last_target', 'previous_targets'):
             values = data.get(key, [])
             if not isinstance(values, list) or len(values) > 8 or any(

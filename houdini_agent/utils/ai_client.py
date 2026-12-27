@@ -3105,6 +3105,72 @@ class AIClient:
     # Agent Loop（流式版本）
     # ============================================================
     
+    @staticmethod
+    def _write_status(history):
+        """Classify receipts, not streamed requests or model claims."""
+        from ..core.turn_constraints import conflicts
+        from .tool_registry import get_tool_registry
+
+        status = "not_started"
+        for call in history:
+            name, result = call["tool_name"], call["result"]
+            if (result.get("execution_stage") == "not_started" or result.get("dry_run") is True
+                    or result.get("error_code") in {"tool_not_exposed", "policy_denied", "confirmation_cancelled",
+                                                   "confirmation_unavailable", "audit_unavailable"}):
+                continue
+            if not conflicts(name, call["arguments"], get_tool_registry().get_meta(name), {"*", "create_plan"}):
+                continue
+            verification = result.get("verification")
+            if (result.get("success") is not True or result.get("partial") or result.get("thread_still_running")
+                    or result.get("scene_consistency") == "unknown"
+                    or result.get("execution_status") in ("unknown", "running")
+                    or (isinstance(verification, dict) and verification.get("status") == "applied_unknown")):
+                return "unknown"
+            status = "executed"
+        return status
+
+    def _interrupted_run(self, error, history, records, iteration, usage, content, messages=None, **extra):
+        status = self._write_status(history)
+        if messages is None:
+            # JSON mode carries tool results as prompts. Persist paired receipts
+            # instead, so those prompts can never become user instructions.
+            import uuid
+            messages = []
+            for call in history:
+                name = call["tool_name"]
+                key = "call_" + uuid.uuid4().hex
+                fn = dict(name=name, arguments=json.dumps(call["arguments"], ensure_ascii=False))
+                messages.append(dict(role="assistant", content=None,
+                                     tool_calls=[dict(id=key, type="function", function=fn)]))
+                messages.append(dict(role="tool", tool_call_id=key,
+                                     content=self._compress_tool_result(name, call["result"])))
+        if status != "not_started":
+            notice = "已有写入成功回执" if status == "executed" else "写入状态不确定，可能已部分执行"
+            error = f"{notice}，核验未完成。请先只读核对现场，勿重放。{error}"
+            extra["replay_safe"] = False
+        return dict(ok=False, error=str(error), content=content, final_content="", new_messages=messages,
+                    tool_calls_history=history, call_records=records, iterations=iteration, usage=usage,
+                    write_status=status, verification_complete=False, **extra)
+
+    def _fit_followup(self, messages, tools, limit, exposure, history, update_prompt=None):
+        """Never trim a receipt to make room for optional definitions."""
+        try:
+            self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
+        except RuntimeError:
+            if not history or not hasattr(type(exposure), "drop_optional"):
+                raise
+            tools = exposure.drop_optional()
+            if update_prompt:
+                update_prompt(tools)
+            self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
+        return tools
+
+    def _agent_chunks(self, **options):
+        try:
+            yield from self.chat_stream(**options)
+        except Exception as exc:
+            yield {"type": "error", "error": f"Stream interrupted ({type(exc).__name__})"}
+
     def agent_loop_stream(self,
                           messages: List[Dict[str, Any]],
                           model: str = 'gpt-5.2',
@@ -3162,6 +3228,10 @@ class AIClient:
         def _append_working_message(message):
             working_messages.append(message)
             run_messages.append(message)
+
+        def failed(error, **extra):
+            return self._interrupted_run(error, tool_calls_history, call_records, iteration, total_usage,
+                                         full_content, run_messages, **extra)
 
         incomplete_callback = on_incomplete or on_plan_incomplete
         
@@ -3233,11 +3303,6 @@ class AIClient:
             if tool_exposure is not None:
                 previous_exposed_names = exposed_names if iteration > 1 else set()
                 effective_tools = tool_exposure.snapshot()
-            exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
-            if tool_exposure is not None and iteration > 1:
-                newly_exposed_names = exposed_names - previous_exposed_names
-                if newly_exposed_names:
-                    _loaded_tool_obligation = frozenset(newly_exposed_names)
             _call_start = time.time()  # 记录本次 API 调用起始时间（对齐 Cursor 延迟统计）
             
             # 收集本轮的内容和工具调用
@@ -3263,11 +3328,7 @@ class AIClient:
                 if removed_images:
                     print(f"[AI Client] 请求体预算：已移除 {removed_images} 张旧图片")
             except ValueError as exc:
-                return {
-                    'ok': False, 'error': str(exc), 'content': full_content,
-                    'tool_calls_history': tool_calls_history, 'call_records': call_records,
-                    'iterations': iteration, 'usage': total_usage,
-                }
+                return failed(exc)
             
             # 诊断：仅打印消息数量摘要（完整内容通过"导出训练数据"功能获取）
             if iteration > 1:
@@ -3291,13 +3352,13 @@ class AIClient:
                 on_iteration_start(iteration)
 
             try:
-                self._ensure_context_within_budget(working_messages, effective_tools, context_limit)
+                effective_tools = self._fit_followup(working_messages, effective_tools, context_limit,
+                                                     tool_exposure, tool_calls_history)
             except RuntimeError as exc:
-                return {
-                    'ok': False, 'error': str(exc), 'content': full_content,
-                    'tool_calls_history': tool_calls_history, 'call_records': call_records,
-                    'iterations': iteration, 'usage': total_usage,
-                }
+                return failed(exc)
+            exposed_names = {tool["function"]["name"] for tool in effective_tools}
+            if tool_exposure is not None and iteration > 1 and exposed_names - previous_exposed_names:
+                _loaded_tool_obligation = frozenset(exposed_names - previous_exposed_names)
             
             # ★ Hook: on_before_request — 允许插件修改 messages
             try:
@@ -3313,7 +3374,7 @@ class AIClient:
             # Keep the original first-turn optimization for providers without levels.
             _this_iter_thinking = enable_thinking and (
                 bool(reasoning_effort) or iteration == 1 or server_error_retries > 0)
-            for chunk_index, chunk in enumerate(self.chat_stream(
+            for chunk_index, chunk in enumerate(self._agent_chunks(
                 messages=working_messages,
                 model=model,
                 provider=provider,
@@ -3411,6 +3472,8 @@ class AIClient:
                 
                 elif chunk_type == 'error':
                     error_msg = chunk.get('error', '')
+                    if self._write_status(tool_calls_history) != "not_started":
+                        return failed(error_msg)
                     error_lower = error_msg.lower()
                     print(f"[AI Client] Agent loop error at iteration {iteration}: {error_msg}")
 
@@ -3630,18 +3693,7 @@ class AIClient:
             
             # 不可恢复错误：返回
             if should_abort:
-                return {
-                    'ok': False,
-                    'error': abort_error,
-                    'content': full_content,
-                    'final_content': '',
-                    'new_messages': run_messages,
-                    'tool_calls_history': tool_calls_history,
-                    'call_records': call_records,
-                    'iterations': iteration,
-                    'usage': total_usage,
-                    **({'stop_reason': loop_stop_reason} if loop_stop_reason else {}),
-                }
+                return failed(abort_error, **({"stop_reason": loop_stop_reason} if loop_stop_reason else {}))
             
             if _loaded_tool_obligation and any(
                 tool_call.get('function', {}).get('name') in _loaded_tool_obligation
@@ -3786,9 +3838,7 @@ class AIClient:
                         raise ValueError('参数不是 JSON 对象')
                     parsed_calls.append((call['id'], fn['name'], arguments, call))
             except (KeyError, TypeError, ValueError) as exc:
-                return {'ok': False, 'error': f'无效的工具调用: {exc}', 'content': full_content,
-                        'new_messages': run_messages, 'tool_calls_history': tool_calls_history,
-                        'call_records': call_records, 'iterations': iteration, 'usage': total_usage}
+                return failed(f'无效的工具调用: {exc}')
 
 
             assistant_msg = {'role': 'assistant', 'tool_calls': round_tool_calls}
@@ -4058,7 +4108,11 @@ class AIClient:
             })
             
             # 再次请求生成总结
-            for chunk in self.chat_stream(
+            try:
+                self._ensure_context_within_budget(working_messages, None, context_limit)
+            except RuntimeError as exc:
+                return failed(exc)
+            for chunk in self._agent_chunks(
                 messages=working_messages,
                 model=model,
                 provider=provider,
@@ -4071,6 +4125,8 @@ class AIClient:
                 if self._stop_event.is_set() or chunk.get('type') == 'stopped':
                     _summary_stopped = True
                     break
+                if chunk.get('type') == 'error':
+                    return failed(chunk.get('error', 'Summary interrupted'))
                 if chunk.get('type') == 'content':
                     content = chunk.get('content', '')
                     summary_content += content
@@ -4079,6 +4135,9 @@ class AIClient:
                 elif chunk.get('type') == 'done':
                     break
             
+            else:
+                if not self._stop_event.is_set():
+                    return failed('流缺少完成事件')
             full_content = summary_content if summary_content else full_content
         
         if _summary_stopped or self._stop_event.is_set():
@@ -4342,6 +4401,20 @@ class AIClient:
         full_content = ""
         iteration = 0
         self._json_thinking_buffer = ""  # 初始化思考缓冲区
+
+        def failed(error):
+            return self._interrupted_run(error, tool_calls_history, call_records, iteration, total_usage, full_content)
+
+        def update_prompt(tools):
+            nonlocal json_system_prompt
+            prompt = self._get_json_mode_system_prompt(tools)
+            for message in working_messages:
+                if message.get('role') == 'system' and message.get('content') == json_system_prompt:
+                    message['content'] = prompt
+                    break
+            else:
+                working_messages.insert(0, {'role': 'system', 'content': prompt})
+            json_system_prompt = prompt
         
         # 累积 usage 统计（用于 cache 命中率统计）
         total_usage = {
@@ -4381,19 +4454,7 @@ class AIClient:
             if tool_exposure is not None:
                 previous_exposed_names = exposed_names
                 effective_tools = tool_exposure.snapshot()
-                updated_prompt = self._get_json_mode_system_prompt(effective_tools)
-                for message in working_messages:
-                    if message.get('role') == 'system' and message.get('content') == json_system_prompt:
-                        message['content'] = updated_prompt
-                        break
-                else:
-                    working_messages.insert(0, {'role': 'system', 'content': updated_prompt})
-                json_system_prompt = updated_prompt
-            exposed_names = {tool.get('function', {}).get('name', '') for tool in effective_tools}
-            if tool_exposure is not None and iteration > 1:
-                newly_exposed_names = exposed_names - previous_exposed_names
-                if newly_exposed_names:
-                    _loaded_tool_obligation = frozenset(newly_exposed_names)
+                update_prompt(effective_tools)
             _call_start = time.time()  # 记录本次 API 调用起始时间（对齐 Cursor 延迟统计）
             round_content = ""
             
@@ -4405,15 +4466,17 @@ class AIClient:
             if on_iteration_start:
                 on_iteration_start(iteration)
 
-            if tool_exposure is not None:
-                try:
-                    self._ensure_context_within_budget(working_messages, None, context_limit)
-                except RuntimeError as exc:
-                    return {'ok': False, 'error': str(exc), 'content': full_content,
-                            'tool_calls_history': tool_calls_history, 'iterations': iteration, 'usage': total_usage}
+            try:
+                effective_tools = self._fit_followup(working_messages, effective_tools, context_limit,
+                                                     tool_exposure, tool_calls_history, update_prompt)
+            except RuntimeError as exc:
+                return failed(exc)
+            exposed_names = {tool["function"]["name"] for tool in effective_tools}
+            if tool_exposure is not None and iteration > 1 and exposed_names - previous_exposed_names:
+                _loaded_tool_obligation = frozenset(exposed_names - previous_exposed_names)
 
             # 流式请求（不传 tools 参数）
-            for chunk in self.chat_stream(
+            for chunk in self._agent_chunks(
                 messages=working_messages,
                 model=model,
                 provider=provider,
@@ -4452,6 +4515,8 @@ class AIClient:
                 
                 elif chunk_type == 'error':
                     err_msg = chunk.get('error', '')
+                    if self._write_status(tool_calls_history) != "not_started":
+                        return failed(err_msg)
                     err_lower = err_msg.lower()
                     
                     # 精确分类错误
@@ -4471,12 +4536,7 @@ class AIClient:
                         if server_error_retries > max_server_retries:
                             if on_content:
                                 on_content(f"\n[连续出错 {max_server_retries} 次，已停止重试。]\n")
-                            return {
-                                'ok': False, 'error': f"连续出错: {err_msg}",
-                                'content': full_content, 'tool_calls_history': tool_calls_history,
-                                'call_records': call_records,
-                                'iterations': iteration, 'usage': total_usage
-                            }
+                            return failed(f"连续出错: {err_msg}")
                         
                         if is_context_exceeded:
                             old_body_size = self._request_body_size(working_messages, effective_tools)
@@ -4488,18 +4548,7 @@ class AIClient:
                             )
                             new_body_size = self._request_body_size(working_messages, effective_tools)
                             if is_http_413 and new_body_size >= old_body_size:
-                                return {
-                                    'ok': False,
-                                    'error': (
-                                        "请求体过大，且自动裁剪未能缩小请求。"
-                                        "请减少当前消息中的图片数量或裁剪图片后重试。"
-                                    ),
-                                    'content': full_content,
-                                    'tool_calls_history': tool_calls_history,
-                                    'call_records': call_records,
-                                    'iterations': iteration,
-                                    'usage': total_usage,
-                                }
+                                return failed("请求体过大，且自动裁剪未能缩小请求。请减少当前消息中的图片数量或裁剪图片后重试。")
                             if on_content:
                                 reason = "请求体过大" if is_http_413 else "上下文超限"
                                 on_content(f"\n[{reason}，智能裁剪后重试 ({server_error_retries}/{max_server_retries})...]\n")
@@ -4517,12 +4566,7 @@ class AIClient:
                                     tools=effective_tools,
                                 )
                         break  # 退出 for，回到 while 重试
-                    return {
-                        'ok': False, 'error': err_msg,
-                        'content': full_content, 'tool_calls_history': tool_calls_history,
-                        'call_records': call_records,
-                        'iterations': iteration, 'usage': total_usage
-                    }
+                    return failed(err_msg)
                 
                 elif chunk_type == 'done':
                     # 成功收到响应 → 重置服务端错误重试计数
@@ -4576,9 +4620,7 @@ class AIClient:
                     })
                     break
             else:
-                return {'ok': False, 'error': '流缺少完成事件', 'content': full_content,
-                        'tool_calls_history': tool_calls_history, 'call_records': call_records,
-                        'iterations': iteration, 'usage': total_usage}
+                return failed('流缺少完成事件')
 
             if server_error_retries:
                 continue  # Recoverable error, not a completed JSON response.
@@ -4593,9 +4635,7 @@ class AIClient:
             # 解析 JSON 工具调用
             tool_calls = self._parse_json_tool_calls(cleaned_content)
             if tool_calls and finish_reason not in ('stop', 'end_turn', 'stop_sequence'):
-                return {'ok': False, 'error': f'JSON 工具调用未完成 ({finish_reason})', 'content': full_content,
-                        'tool_calls_history': tool_calls_history, 'call_records': call_records,
-                        'iterations': iteration, 'usage': total_usage}
+                return failed(f'JSON 工具调用未完成 ({finish_reason})')
             if _loaded_tool_obligation and any(
                 call['name'] in _loaded_tool_obligation for call in tool_calls
             ):
@@ -4924,7 +4964,11 @@ class AIClient:
             
             # 再次请求生成总结
             summary_content = ""
-            for chunk in self.chat_stream(
+            try:
+                self._ensure_context_within_budget(working_messages, None, context_limit)
+            except RuntimeError as exc:
+                return failed(exc)
+            for chunk in self._agent_chunks(
                 messages=working_messages,
                 model=model,
                 provider=provider,
@@ -4933,6 +4977,8 @@ class AIClient:
                 tools=None,
                 tool_choice=None, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
             ):
+                if chunk.get('type') == 'error':
+                    return failed(chunk.get('error', 'Summary interrupted'))
                 if chunk.get('type') == 'content':
                     content = chunk.get('content', '')
                     summary_content += content
@@ -4941,6 +4987,8 @@ class AIClient:
                 elif chunk.get('type') == 'done':
                     break
             
+            else:
+                return failed('流缺少完成事件')
             full_content = summary_content if summary_content else full_content
         
         print(f"[AI Client] JSON模式：Reached max iterations ({iteration})")

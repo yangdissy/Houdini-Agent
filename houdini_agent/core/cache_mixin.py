@@ -31,6 +31,15 @@ def _idle_tab_label(label):
     return label[len(prefix):] if isinstance(label, str) and label.startswith(prefix) else label
 
 
+def _restore_interruption(session, checkpoint):
+    from .run_recovery import RunProgress
+    progress = RunProgress.from_checkpoint(checkpoint)
+    if progress is not None:
+        session["recovery"] = progress
+        if progress.write_status:
+            session["writes_paused"] = True
+
+
 class CacheMixin:
     def _on_cache_menu(self):
         """显示缓存菜单"""
@@ -409,11 +418,7 @@ class CacheMixin:
                         active_tab_index = tab_index
 
                 # Restoring a checkpoint never restores a selection binding or write authority.
-                if state.interruption:
-                    from .run_recovery import RunProgress
-                    progress = RunProgress.from_checkpoint(state.interruption)
-                    if progress is not None:
-                        self._sessions[sid]['recovery'] = progress
+                _restore_interruption(self._sessions[sid], state.interruption)
 
             # 切换到之前活跃的标签
             if self.session_tabs.count() > 0:
@@ -544,6 +549,7 @@ class CacheMixin:
                         if self.session_tabs.tabData(i) == old_id:
                             self.session_tabs.setTabData(i, self._session_id)
                             break
+                _restore_interruption(self._sessions.get(self._session_id, {}), record.interruption)
                 self._render_loaded_session()
                 # 自动重命名标签
                 if history:
@@ -595,6 +601,7 @@ class CacheMixin:
                 'token_stats': saved_token_stats,
             }
             
+            _restore_interruption(self._sessions[cached_session_id], record.interruption)
             # 切换到新标签
             self._session_id = cached_session_id
             self._load_edit_state(self._sessions[cached_session_id])

@@ -153,6 +153,12 @@ class ToolExposureState:
         with self._lock:
             return self._schemas(self._names)
 
+    def drop_optional(self) -> List[dict]:
+        """Make room for receipts without losing a load or restoring a revoked tool."""
+        with self._lock:
+            self._names = [name for name in self._names if name in self._pinned and self._allowed(name)]
+            return self._schemas(self._names)
+
     def exposed_names(self) -> frozenset:
         with self._lock:
             return frozenset(self._names)

@@ -167,14 +167,14 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._execute_tool_in_main_thread = Mock(return_value={"success": True})
         tab._agent_history = []
 
-        def request(text, anchor=None, *, options=None, yolo=False, existing=False):
+        def request(text, anchor=None, *, options=None, yolo=False, existing=False, runner=None):
             tab._harness_state = HarnessRuntimeState(session_id=tab._session_id, yolo_mode=yolo)
             if not existing:
                 tab._agent_history.append(dict(role="user", content=text))
             tab._run_session = SimpleNamespace(session_id=tab._session_id, context_anchor={},
                                                context_summary="", conversation_history=tab._agent_history)
             with patch("houdini_agent.core.send_orchestrator_mixin.execute_agent_request",
-                       return_value={"ok": True}) as send:
+                       return_value={"ok": True}, side_effect=runner) as send:
                 params = dict(provider="offline", model="offline", use_agent=True, plan_mode=False,
                               use_web=False, use_think=False, confirm_mode=tab._confirm_mode,
                               context_limit=64000, user_message=text, routing_anchor=anchor)
@@ -558,6 +558,96 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 self.assertEqual(outcome, (False, False, 0), text)
             self.assertEqual(self._node_request("Add a grid for smoke emission", confirm,
                              stop=True, kind="grid"), (False, True, 0))
+
+    def test_grid_emitter_followup_preserves_receipts_and_never_replays(self):
+        import json
+        import threading
+        from unittest.mock import Mock
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.fx_direction import production_brief
+
+        text = "Please add a grid emitter for a smoke simulation"
+        brief, message = production_brief({}, text)
+        prompt = build_budgeted_system_prompt(False, True).prompt
+
+        def call(key, name, **args):
+            fn = dict(name=name, arguments=json.dumps(args))
+            return dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn))
+
+        for confirm in (False, True):
+            for case in ("fits", "overflow", "stream", "unknown", "before"):
+                tab, request, _ = self._idle_input(text, confirm)
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                tab._cached_prompt_no_think = prompt
+                tab._run_progress = RunProgress(False)
+                tab._add_tool_result = Mock()
+                receipt = dict(success=True, result=dict(path="/obj/gui_fixture/write", detail="x" * 288))
+                if case == "overflow":
+                    receipt.update(audit_status="degraded", result="ok " * 2100)
+                if case == "unknown":
+                    receipt = dict(success=False, scene_consistency="unknown", error="no final receipt")
+                tab._execute_tool_in_main_thread.return_value = receipt
+                done = dict(type="done", usage={})
+                discovery = [call("find1", "search_tool_contracts", query="build_fx_branch", load=True, limit=1),
+                             call("find2", "search_tool_contracts", query="create_node", load=True, limit=1), done]
+                if case == "before":
+                    discovery.insert(0, dict(type="content", content="step " * 2500))
+                write = call("call_create_node", "create_node", parent_path="/obj/gui_fixture",
+                             node_type="grid", node_name="write1234")
+                finish = [dict(type="content", content="Complete."), done]
+                if case in ("stream", "unknown"):
+                    finish = [dict(type="error", error="HTTP 503")]
+                client = object.__new__(AIClient)
+                client._stop_event = threading.Event()
+                client._tool_executor = tab._execute_tool_with_todo
+                client._smart_compress_in_loop = lambda messages, *a, **kw: messages
+                client.chat_stream = Mock(side_effect=[iter(discovery), iter([write, done]), iter(finish)])
+                results = []
+
+                def run(_, payload, *, tool_exposure, events, **kwargs):
+                    result = client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                        tool_exposure=tool_exposure, model="offline", provider="offline", context_limit=8192,
+                        max_iterations=3, on_tool_call=events.tool_call, on_tool_result=events.tool_result,
+                        on_iteration_start=events.iteration)
+                    results.append(result)
+                    return result
+
+                request(text, options=dict(context_limit=8192, fx_message=message, fx_brief=brief),
+                        existing=True, runner=run)
+                result = results[0]
+                self.assertEqual(result["ok"], case == "fits", (case, result.get("error")))
+                expected = ["find1", "find2"] + ([] if case == "before" else ["call_create_node"])
+                self.assertEqual([m["tool_call_id"] for m in result["new_messages"] if m["role"] == "tool"], expected)
+                self.assertEqual(client.chat_stream.call_count, {"before": 1, "overflow": 2}.get(case, 3))
+                self.assertEqual(tab._execute_tool_in_main_thread.call_count, int(case != "before"))
+                if case == "fits":
+                    names = {s["function"]["name"] for s in client.chat_stream.call_args.kwargs["tools"]}
+                    self.assertTrue({"build_fx_branch", "create_node", "get_network_structure",
+                                     "search_node_types", "search_tool_contracts"} <= names)
+                    continue
+                status = {"before": "not_started", "unknown": "unknown"}.get(case, "executed")
+                self.assertEqual(result["write_status"], status)
+                self.assertFalse(result["verification_complete"])
+                tab._finish_run_output = Mock(return_value=True)
+                tab._agent_response = tab._current_response = None
+                tab._set_running = lambda _: setattr(tab, "_agent_session_id", None)
+                tab._on_agent_finished()
+                history = tab._conversation_history
+                self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], expected)
+                self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], expected)
+                if case != "before":
+                    self.assertIn("核验未完成", history[-1]["content"])
+                    self.assertFalse(result["replay_safe"])
+                    self.assertTrue(tab._sessions[tab._session_id]["writes_paused"])
+                    tab._retry_last_request()
+                    self.assertFalse(tab._start_agent_run.call_args.args[0]["use_agent"])
+                    tab.input_edit.toPlainText.return_value = "请创建一个盒子节点"
+                    tab._on_send()
+                    self.assertNotIn("writes_paused", tab._sessions[tab._session_id])
+                    self.assertEqual(tab._execute_tool_in_main_thread.call_count, 1)
 
     def test_gui_turns_allow_both_preselection_and_budgeted_reload(self):
         for confirm in (False, True):

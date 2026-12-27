@@ -1116,8 +1116,10 @@ class SendOrchestratorMixin:
                 payload = result
             else:
                 error_msg = result.get('error', 'Unknown error')
-                # 显示更详细的错误
                 payload = f"API Error: {error_msg}"
+                if result.get("new_messages") or result.get("write_status") in ("executed", "unknown"):
+                    payload = dict(error=payload, new_messages=result.get("new_messages", []),
+                                   write_status=result.get("write_status"))
                 
         except Exception as e:
             import traceback

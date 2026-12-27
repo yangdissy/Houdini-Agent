@@ -410,3 +410,26 @@ python -m pytest -q -p no:cacheprovider tests/test_harness_execution_boundary.py
 重点复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_agent_request_assembly.py tests/test_context_corrections.py tests/test_ai_client_thinking.py tests/test_context_parity.py`，含 HTTP 400 分类、工具配对和重试。6 个产品文件物理行 1,790 → 1,818，去空行及整行注释 1,578 → 1,600。两个测试文件净增 124 行。未启动 Houdini、GUI、真实模型或生产镜头。
 
 按第十二轮离线命令，`HOUDINI_AGENT_USE_TIKTOKEN=0` 和 `1` 各通过 2,074 项，各排除 21 项宿主测试。传输、重试和预算专项另跑 45 项均通过。实际分词下，普通测试标签与烟雾发射请求加载后分别剩余 1,002 和 581 个工具令牌。
+
+## 第十九轮 · 写入后的核验预算与中断回执
+
+在 `80a4492` 使用产品首轮提示词和 8,192 窗口发送 `Please add a grid emitter for a smoke simulation`。首轮分别按名加载 `build_fx_branch` 和 `create_node`，第二轮模拟创建网格一次。关闭逐步确认与摘要压缩，模拟成功回执含路径和 288 个填充字符。估算三包为 7,915、8,021、8,209，第三包发送前失败，结果没有 `new_messages`，界面只收到错误字符串。
+
+修复后，续轮超限时先移除可选定义再重新计量，保留本轮点名、已加载工具、必要依赖和模式入口。原句第三包估算 7,907，工具 1,865 → 1,563。实际分词三包为 7,026、7,595、7,763，未触发回收。整窗和工具硬上限不变。
+
+另用原句、`A17，创建烟雾发射网格`、`Smoke test #12: add a grid for smoke emission` 交叉两种确认设置及四种回执情形，每种计量各 24 组。表中为核验请求能发送且模拟写入一次的组数。写前长文本为发现响应内重复 2,500 次的 `step `，写后长回执为保留审计警告的 2,100 次 `ok `。
+
+| 情形 | 估算修复前 → 后 | 实际分词修复前 → 后 | 修复后每组派发 |
+| --- | --- | --- | --- |
+| 短回执 | 6 → 6 | 6 → 6 | 1 |
+| 临界回执 | 3 → 6 | 6 → 6 | 1 |
+| 写前长文本 | 0 → 0 | 0 → 0 | 0 |
+| 写后长回执 | 0 → 0 | 0 → 0 | 1 |
+
+另测第三包边界。保留 `audit_status=degraded`，在模拟回执的 `result.detail` 重复 `ok `。逐步确认关、开时，估算分别重复 419、594 次，实际分词重复 866、1,062 次可使第三包恰好 8,192。四组各少一次和恰好满窗时发出核验请求，各多一次达到 8,193 时均拒发，保留三对记录及未核验提示。12 组均只模拟写入一次。
+
+两类长文本仍无法安全容纳，均拒发超限包，已收到的调用与回执完整配对。原生流与 JSON 共用中断结果，分别标明未写入、有成功回执、状态未知。写后错误不自动重试，提示核验未完成。只把配对记录和失败说明放回所属会话，JSON 工具回执以本地配对 ID 保存。重开中断工作区后保持暂停，手动重试仅发起只读核对，新明确指令可重新开始。新状态依赖成功落盘，不能据此判定进程异常退出时尚在宿主内的操作结果。
+
+复跑 `python -m pytest -q tests/test_harness_execution_boundary.py tests/test_ai_client_thinking.py tests/test_cache_mixin_runtime.py -k "grid_emitter_followup or interrupted_receipts or restore_interrupted or summary_cancellation"`。涵盖写后 HTTP 503、流异常、缺少结束事件、状态未知、摘要取消和隔离工作区恢复。6 个产品文件物理行 8,426 → 8,505，去空行及整行注释 7,058 → 7,121。3 个测试文件净增 169 行。
+
+按第十二轮命令，最终估算和实际分词各通过 2,077 项，各排除 21 项宿主测试。初次专项测试发现摘要流无结束事件时误报用户取消为断流，修正后原取消测试通过。仅验证离线传输、模拟适配器和合成会话，未启动 Houdini、GUI、真实模型或生产镜头。
