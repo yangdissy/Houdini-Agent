@@ -49,6 +49,8 @@ class AgentRequest:
 class ToolExposureState:
     """Own one run's permission-filtered, bounded provider tool schemas."""
 
+    _DESCRIPTION_LIMIT = 200
+
     def __init__(self, registry, initial_tools: Sequence[dict], mode: str = "agent",
                  use_web: bool = True, supports_vision: bool = True,
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
@@ -192,7 +194,9 @@ class ToolExposureState:
             if tokens > self.max_schema_tokens:
                 candidate, tokens = self._fit(candidate, self._pinned | requested)
                 if tokens > self.max_schema_tokens:
-                    return {"success": False, "error": "Tool schema budget exceeded; narrow the query",
+                    return {"success": False,
+                            "error": f"Required tool schemas and dependencies exceed the tool budget "
+                                     f"({tokens} > {self.max_schema_tokens}). No additional tools loaded.",
                             "error_code": "tool_schema_budget", "required_schema_tokens": tokens,
                             "max_schema_tokens": self.max_schema_tokens}
             removed = [name for name in self._names if name not in candidate]
@@ -203,7 +207,8 @@ class ToolExposureState:
             changes["evicted_tools"] = removed
         self._record({"event_type": "tool_exposure", "action": "load", **changes})
         receipt = {
-            "matches": [{"name": contract["name"], "description": contract["schema"]["function"].get("description", "")[:200]}
+            "matches": [{"name": contract["name"],
+                         "description": contract["schema"]["function"].get("description", "")[:self._DESCRIPTION_LIMIT]}
                         for contract in matches],
             **changes,
             "available": "Loaded tools are callable in the next model request, not in this response.",
@@ -213,13 +218,16 @@ class ToolExposureState:
             self._issued_discoveries.add(json.dumps(receipt, ensure_ascii=False))
         return {"success": True, "result": receipt}
 
-    def compact_discoveries(self, messages, tools, receipts):
-        """Build a send-only view. History, lookalike outputs and partial matches stay intact."""
+    def compact_discoveries(self, messages, tools, receipts, *, include_previews=False):
+        """Omit only exact duplicates of live definitions or their canonical previews."""
+        live = {t["function"]["name"]: t["function"] for t in self.snapshot()}
         descriptions = {}
         for tool in tools:
             fn = tool["function"]
             name = fn["name"]
-            descriptions[name] = fn.get("description") if name not in descriptions else None
+            unique = name not in descriptions and live.get(name) == fn
+            full = fn.get("description", "") if unique else ""
+            descriptions[name] = full[:self._DESCRIPTION_LIMIT] if include_previews else full
         packet = list(messages)
         for i, message in enumerate(messages):
             if message.get("role") != "tool":

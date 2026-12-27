@@ -3197,20 +3197,26 @@ class AIClient:
         """Drop optional definitions before considering any repeated discovery text."""
         try:
             self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
+            return tools, messages
         except RuntimeError:
             if not history or not hasattr(type(exposure), "drop_optional"):
                 raise
-            tools = exposure.drop_optional()
-            if update_prompt:
-                update_prompt(tools)
-            try:
-                self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
-            except RuntimeError:
-                if not discoveries or not hasattr(type(exposure), "compact_discoveries"):
-                    raise
-                messages = exposure.compact_discoveries(messages, tools, discoveries)
-                self._ensure_context_within_budget(messages, tools, limit)
-        return tools, messages
+        tools = exposure.drop_optional()
+        if update_prompt:
+            update_prompt(tools)
+        try:
+            self._ensure_context_within_budget(messages, None if update_prompt else tools, limit)
+            return tools, messages
+        except RuntimeError:
+            if not discoveries or not hasattr(type(exposure), "compact_discoveries"):
+                raise
+        compact = exposure.compact_discoveries(messages, tools, discoveries)
+        try:
+            self._ensure_context_within_budget(compact, tools, limit)
+        except RuntimeError:
+            compact = exposure.compact_discoveries(messages, tools, discoveries, include_previews=True)
+            self._ensure_context_within_budget(compact, tools, limit)
+        return tools, compact
 
     def _agent_chunks(self, **options):
         try:

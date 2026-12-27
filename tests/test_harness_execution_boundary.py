@@ -937,15 +937,62 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target)["success"])
             tab._execute_tool_in_main_thread.assert_called_once_with("connect_nodes", target)
 
-    def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
+    @staticmethod
+    def _model_call(key, name, **args):
         import json
+        fn = dict(name=name, arguments=json.dumps(args))
+        return iter([dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn)),
+                     dict(type="done", usage={})])
+
+    def test_dual_null_budget_preserves_full_contracts_or_refuses_before_dispatch(self):
+        import threading
+        from unittest.mock import Mock
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.utils.ai_client import AIClient
+
+        text, tool = "创建两个 Null", "create_nodes_batch"
+        for confirm in (False, True):
+            tab, request, _ = self._idle_input(text, confirm)
+            tab._cached_prompt_no_think = build_budgeted_system_prompt(False, True).prompt
+            tab._on_send()
+            tab._agent_session_id = tab._session_id
+            request(text, existing=True, options=dict(context_limit=8192))
+            payload, exposure = tab._offline_payload, tab._tool_exposure
+            minimum = exposure.registry._expand_tool_dependencies({tool, "search_tool_contracts"})
+            cost = exposure._counter([], tools=exposure._schemas(sorted(minimum)))
+            self.assertEqual(exposure.max_schema_tokens, 8192 // 3)
+            tab._execute_tool_in_main_thread.return_value = dict(success=True, result="done")
+            client = object.__new__(AIClient)
+            client._stop_event = threading.Event()
+            client._tool_executor = tab._execute_tool_with_todo
+            client._smart_compress_in_loop = lambda messages, *args, **kw: messages
+            nodes = [dict(id="a", type="null"), dict(id="b", type="null")]
+            client.chat_stream = Mock(side_effect=[
+                self._model_call("find1", "search_tool_contracts", query=tool, load=True, limit=1),
+                self._model_call("call_create_nodes_batch", tool, nodes=nodes),
+                iter([dict(type="content", content="Complete."), dict(type="done", usage={})])])
+            result = client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                tool_exposure=exposure, model="offline", provider="offline", context_limit=8192, max_iterations=3)
+            raw = [m for m in result["new_messages"] if m["role"] == "tool"]
+            self.assertEqual([m["tool_call_id"] for m in raw], ["find1", "call_create_nodes_batch"])
+            if cost > exposure.max_schema_tokens:
+                failed = result["tool_calls_history"][0]["result"]
+                self.assertEqual(failed["error_code"], "tool_schema_budget")
+                self.assertEqual(failed["required_schema_tokens"], cost)
+                self.assertNotIn(tool, exposure.exposed_names())
+                tab._execute_tool_in_main_thread.assert_not_called()
+                continue
+            tab._execute_tool_in_main_thread.assert_called_once_with(tool, dict(nodes=nodes))
+            self.assertTrue(result["ok"])
+            self.assertIn("description", raw[0]["content"])
+            packet = client.chat_stream.call_args.kwargs
+            self.assertEqual({t["function"]["name"] for t in packet["tools"]}, minimum)
+            self.assertLessEqual(client._estimate_messages_tokens(packet["messages"], packet["tools"]), 8192)
+
+    def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
         from unittest.mock import Mock
         from tests.test_ai_client_thinking import AIClientThinkingHintTest
-
-        def call(key, name, **args):
-            fn = dict(name=name, arguments=json.dumps(args))
-            return iter([dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn)),
-                         dict(type="done", usage={})])
+        call = self._model_call
 
         def pair(a, b):
             return dict(parent_path="/obj/geo1", nodes=[dict(type="null", id=a), dict(type="null", id=b)],

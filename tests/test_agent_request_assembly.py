@@ -353,6 +353,50 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         current = exposure.snapshot()
         self.assertEqual(exposure.compact_discoveries(messages, current, trusted), originals)
 
+    def test_tight_discovery_accepts_only_the_canonical_preview_of_a_live_definition(self):
+        from houdini_agent.core.agent_request_assembly import ToolExposureState
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.tool_registry import get_tool_registry
+
+        registry = get_tool_registry()
+        initial = registry.get_tool_schemas(["search_tool_contracts"])
+        exposure = ToolExposureState(registry, initial)
+        name = "create_nodes_batch"
+        receipt = exposure.load(name, limit=1)["result"]
+        preview = receipt["matches"][0]["description"]
+        self.assertEqual(len(preview), 200)
+        content = json.dumps(receipt, ensure_ascii=False) + "\nCheck the result."
+        msg = dict(role="tool", tool_call_id="discover", content=content)
+        trusted = {"discover": msg}
+        messages, tools = [msg], exposure.snapshot()
+        original = copy.deepcopy((messages, tools))
+        client = object.__new__(AIClient)
+        full = client._estimate_messages_tokens(messages, tools)
+        compact = exposure.compact_discoveries(messages, tools, trusted, include_previews=True)
+        cost = client._estimate_messages_tokens(compact, tools)
+        self.assertLess(cost, full)
+        self.assertEqual(exposure.compact_discoveries(messages, tools, trusted), messages)
+        expected = copy.deepcopy(receipt)
+        del expected["matches"][0]["description"]
+        self.assertEqual(compact, [dict(msg, content=json.dumps(expected, ensure_ascii=False) + "\nCheck the result.")])
+        for limit, view in ((full, messages), (cost, compact), (full, messages)):
+            self.assertEqual(client._fit_followup(messages, tools, limit, exposure, [receipt], discoveries=trusted),
+                             (tools, view))
+        with self.assertRaises(RuntimeError):
+            client._fit_followup(messages, tools, cost - 1, exposure, [receipt], discoveries=trusted)
+        self.assertEqual((messages, tools), original)
+        changed = copy.deepcopy(tools)
+        fn = next(t["function"] for t in changed if t["function"]["name"] == name)
+        self.assertTrue(fn["description"].startswith(preview))
+        fn["description"] += " altered suffix"
+        for offered in (initial, changed, tools + tools):
+            self.assertEqual(exposure.compact_discoveries(messages, offered, trusted, include_previews=True), messages)
+        for value in (content.encode().decode(), content.replace(preview[:10], "shorter")):
+            other = dict(msg, content=value)
+            self.assertEqual(exposure.compact_discoveries([other], tools, trusted, include_previews=True), [other])
+        exposure.pause_writes()
+        self.assertEqual(exposure.compact_discoveries(messages, tools, trusted, include_previews=True), messages)
+
     def test_tool_discovery_loads_only_current_run_and_current_permissions(self):
         from houdini_agent.core.agent_request_assembly import ToolExposureState
         from houdini_agent.utils.tool_registry import ToolRegistry
