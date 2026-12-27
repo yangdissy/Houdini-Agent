@@ -56,8 +56,11 @@ class ToolExposureState:
                  max_schema_tokens: int = 16000, record_event=None, allow_capture: bool = True,
                  capture_permission: Optional[CapturePermission] = None, hom_route: str = "native",
                  yolo_mode: bool = False, required_tools: Sequence[str] = (), denied_effects=(),
-                 allow_history: bool = False):
+                 allow_history: bool = False, run_state=None):
         self.registry = registry
+        self._run_state = run_state
+        self.batch_review = None
+        self.proposal_context = None
         self._allow_history = allow_history
         self._denied_effects = frozenset(denied_effects)
         self.yolo_mode = yolo_mode is True and mode in ('agent', 'plan_planning', 'plan_executing')
@@ -172,6 +175,31 @@ class ToolExposureState:
         with self._lock:
             self._denied_effects |= {"*", "create_plan"}
             self._names = [name for name in self._names if self._allowed(name)]
+
+    def restrict_batch_review(self, messages, history):
+        """On overflow, retire only the completed write. Keep its calls, results and read dependencies."""
+        from .turn_constraints import covers_creation_request
+
+        if (self.mode != "agent" or self._run_state is None or not self.batch_review
+                or not messages or messages[-1].get("role") != "user"
+                or messages[-1].get("content") is not self.batch_review[0]
+                or not history or any(c["tool_name"] != "search_tool_contracts" or not c["result"].get("success")
+                                      for c in history[:-1])
+                or not self.proposal_context
+                or not covers_creation_request(self.proposal_context.get("user_message", ""), history[-1])):
+            return False
+        with self._lock:
+            readonly = set(self._names) - {"create_nodes_batch"}
+            if not all(self.registry.is_tool_allowed_in_mode(n, "ask") and not self.registry.get_meta(n).mutating
+                       for n in readonly):
+                return False
+            self._run_state.inherited_limits |= {"*", "create_plan"}
+            self.pause_writes()
+            if set(self._names) != readonly:
+                return False
+            messages[-1]["content"] = self.batch_review[1].review_prompt(read_only=True)
+            self.batch_review = None
+            return True
 
     def load(self, query: str = "", tags=None, mode: str = "", limit: int = 5) -> dict:
         if mode and mode != self.mode:

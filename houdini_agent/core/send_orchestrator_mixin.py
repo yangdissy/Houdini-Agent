@@ -956,7 +956,7 @@ class SendOrchestratorMixin:
                 hom_route=get_tool_registry().hom_route(fx_message or ""),
                 required_tools=required,
                 allow_history=intent in ("undo", "redo"),
-                denied_effects=discovery_limits,
+                denied_effects=discovery_limits, run_state=run,
             )
             self._tool_exposure.fx_message = fx_message
             self._tool_exposure.proposal_context = dict(user_message=user_last_msg,

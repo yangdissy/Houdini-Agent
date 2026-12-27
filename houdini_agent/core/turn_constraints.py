@@ -834,6 +834,37 @@ def preflight_proposals(batch, context):
     return {}
 
 
+def covers_creation_request(text, call):
+    """Recognize a whole, single creation request, not just a successful substep."""
+    args, result = call["arguments"], call["result"]
+    check = result.get("verification") or {}
+    if (call["tool_name"] != "create_nodes_batch" or args.get("connections") or args.get("dry_run")
+            or write_receipt_status(result) != "executed" or not isinstance(check, dict)
+            or check.get("status") != "verified" or check.get("expected_connection_count") != 0):
+        return False
+    nodes = args.get("nodes") or []
+    paths = check.get("created_paths")
+    if (not isinstance(nodes, list) or not nodes or not all(isinstance(n, dict) for n in nodes)
+            or check.get("expected_node_count") != len(nodes) or not isinstance(paths, list)
+            or len(paths) != len(nodes) or not all(isinstance(p, str) and _PATH.fullmatch(p) for p in paths)
+            or len(set(paths)) != len(nodes)):
+        return False
+    kinds = [re.sub("^sop/", "", str(n.get("type") or n.get("node_type"))) for n in nodes]
+    command = " ".join(text.lower().split()).rstrip(".!。！")
+    count = re.fullmatch(r"(?:(?:请)?(?:创建|新建)\s*(两|二|\d+)\s*个?\s*([a-z_]\w*)\s*(?:节点)?|"
+                         r"(?:please )?(?:create|add|make|build) (two|\d+) ([a-z_]\w*?)(?: nodes?| sops?|s)?)",
+                         command, re.ASCII)
+    if count:
+        number, kind = count.group(1, 2) if count[1] else count.group(3, 4)
+        return (str(len(nodes)) == ("2" if number in ("two", "两", "二") else number)
+                and all(k == kind for k in kinds))
+    if not _NODE_LIST.fullmatch(command):
+        return False
+    items = re.split(r",? and |, ", _SIZE.sub("", command))
+    return len(items) == len(nodes) and all(
+        re.search(rf"\b{re.escape(kind)}(?: node| sop)?$", item) for item, kind in zip(items, kinds))
+
+
 def write_receipt_status(result):
     """Classify a mutating tool's receipt, never the model's description of it."""
     if (result.get("execution_stage") == "not_started" or result.get("execution_status") == "not_started"

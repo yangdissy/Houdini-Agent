@@ -3399,7 +3399,14 @@ class AIClient:
                 effective_tools, packet = self._fit_followup(working_messages, effective_tools, context_limit,
                                                               tool_exposure, tool_calls_history, discoveries=discoveries)
             except RuntimeError as exc:
-                return failed(exc)
+                if (not hasattr(type(tool_exposure), "restrict_batch_review")
+                        or not tool_exposure.restrict_batch_review(working_messages, tool_calls_history)):
+                    return failed(exc)
+                effective_tools, packet = tool_exposure.snapshot(), working_messages
+                try:
+                    self._ensure_context_within_budget(packet, effective_tools, context_limit)
+                except RuntimeError as overflow:
+                    return failed(overflow)
             exposed_names = {tool["function"]["name"] for tool in effective_tools}
             if tool_exposure is not None and iteration > 1 and exposed_names - previous_exposed_names:
                 _loaded_tool_obligation = frozenset(exposed_names - previous_exposed_names)

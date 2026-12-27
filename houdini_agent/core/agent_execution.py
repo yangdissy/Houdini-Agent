@@ -20,7 +20,7 @@ class ExecutionEvents:
     attempt: Optional[Callable[[bool], None]] = None
 
 
-def _single_agent_resume_callback(evidence=None):
+def _single_agent_resume_callback(evidence=None, exposure=None):
     previous = -1
     reviews = 0
 
@@ -32,7 +32,13 @@ def _single_agent_resume_callback(evidence=None):
         previous = revision
         reviews += 1
         if evidence is not None:
-            return evidence.review_prompt()
+            prompt = evidence.review_prompt()
+            if (isinstance(exposure, ToolExposureState) and evidence.writes == evidence.executed == 1
+                    and not evidence.uncertain and not evidence.checks
+                    and (evidence.last_write or {}).get("tool") == "create_nodes_batch"):
+                # Identity, never a model-supplied string, marks this host review turn.
+                exposure.batch_review = (prompt, evidence)
+            return prompt
         return (
             "[Execution Check] Re-check the user's original request against the tool results. "
             "If every requested change is complete and verified, give the final answer now. "
@@ -97,7 +103,7 @@ def execute_agent_request(client, request: AgentRequest, *, mode: str, model: st
         options = dict(run_limits, on_plan_incomplete=plan_resume)
     elif mode == 'agent':
         options = dict(run_limits)
-        options['on_incomplete'] = _single_agent_resume_callback(evidence)
+        options['on_incomplete'] = _single_agent_resume_callback(evidence, tool_exposure)
     else:
         raise ValueError('Unknown execution mode: %s' % mode)
     if mode in ('agent', 'plan_executing') and auto_visual_review:

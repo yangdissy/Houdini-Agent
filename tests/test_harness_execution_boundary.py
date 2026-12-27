@@ -1046,6 +1046,143 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     tab._request_tool_confirmation.assert_not_called()
                 self.assertEqual(box["parameters"]["size"], 2)
 
+    def test_batch_review_only_after_verified_whole_request_and_budget_failure(self):
+        import json
+        import threading
+        from unittest.mock import Mock
+        from houdini_agent.core.agent_execution import execute_agent_request
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.utils.ai_client import AIClient
+
+        tool = "create_nodes_batch"
+        prompt = build_budgeted_system_prompt(False, True).prompt
+
+        def call(key, name, **args):
+            fn = dict(name=name, arguments=json.dumps(args))
+            return [dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn)), done]
+
+        done = dict(type="done", usage={})
+        finish = [dict(type="content", content="Report the changes and remaining checks. " * 20), done]
+        for confirm in (False, True):
+            for case in ("null", "box", "unfinished", "missing", "unknown", "large", "fits"):
+                text = {"box": "Create a size 2 box and a null",
+                        "unfinished": "Create two Nulls and then create a box"}.get(case, "创建两个 Null")
+                tab, request, load = self._idle_input(text, confirm)
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                tab._cached_prompt_no_think = prompt
+                tab._run_progress = RunProgress(False)
+                tab._add_tool_result = tab._on_content_with_limit = Mock()
+                args = dict(parent_path="/obj/lab", nodes=[dict(id="a", type="null"), dict(id="b", type="null")])
+                if case == "box":
+                    args["nodes"][0].update(type="box", parameters={"size": 2})
+                paths = ["/obj/lab/a", "/obj/lab/b"]
+                check = dict(status="verified", parent_path="/obj/lab", expected_node_count=2,
+                             expected_connection_count=0, created_paths=paths)
+                receipt = dict(success=True, result="已创建 2 个节点: a, b", verification=check,
+                               _undo_snapshot=dict(created_nodes=[dict(path=p) for p in paths]))
+                if case == "unknown":
+                    check["status"] = "applied_unknown"
+                if case == "large":
+                    receipt.update(audit_status="degraded", result="x1." * 4600)
+
+                def execute(name, payload):
+                    if name != tool:
+                        return dict(success=True)
+                    if case != "missing":
+                        tab._run_progress.evidence.observe(name, payload, receipt, frame=1.0, version="20.0.688",
+                                                           scene="offline", hou=None, receipt="offline-operation")
+                    return receipt
+
+                tab._execute_tool_in_main_thread.side_effect = execute
+                client = object.__new__(AIClient)
+                client._stop_event = threading.Event()
+                client._tool_executor = tab._execute_tool_with_todo
+                client._smart_compress_in_loop = lambda messages, *a, **kw: messages
+                discovery = call("find", "search_tool_contracts", query=tool, load=True, limit=1)
+                streams = [discovery, call("batch", tool, **args), finish, finish]
+                client.chat_stream = Mock(side_effect=list(map(iter, streams)))
+                results = []
+
+                def run(_, payload, **kwargs):
+                    results.append(execute_agent_request(client, payload, **kwargs))
+                    return results[-1]
+
+                limit = 64000 if case == "fits" else 8192
+                request(text, existing=True, runner=run, options=dict(context_limit=limit))
+                result, = results
+                raw = [m for m in result["new_messages"] if m["role"] == "tool"]
+                self.assertEqual([m["tool_call_id"] for m in raw], ["find", "batch"])
+                first = result["tool_calls_history"][0]["result"]
+                if first.get("error_code") == "tool_schema_budget":
+                    self.assertGreater(first["required_schema_tokens"], limit // 3)
+                    self.assertEqual(result["tool_calls_history"][1]["result"]["error_code"], "tool_not_exposed")
+                    tab._execute_tool_in_main_thread.assert_not_called()
+                    continue
+                tab._execute_tool_in_main_thread.assert_called_once()
+                self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+                self.assertNotIn("retry_turn", tab._sessions[tab._session_id])
+                if case in ("unfinished", "missing", "unknown", "large"):
+                    self.assertFalse(result["ok"], case)
+                    self.assertFalse(result["verification_complete"])
+                    self.assertFalse(result["replay_safe"])
+                    self.assertEqual(result["write_status"], "unknown" if case == "unknown" else "executed")
+                    self.assertLess(client.chat_stream.call_count, 4)
+                    continue
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(client.chat_stream.call_count, 4)
+                last = client.chat_stream.call_args.kwargs
+                sent, tools = last["messages"], last["tools"]
+                self.assertLessEqual(client._estimate_messages_tokens(sent, tools), limit)
+                self.assertEqual([m for m in sent if m["role"] == "tool"], raw)
+                self.assertEqual(tab._run_progress.evidence.report()["status"], "review_required")
+                if case == "fits":
+                    self.assertIn(tool, tab._tool_exposure.exposed_names())
+                    continue
+                prior = client.chat_stream.call_args_list[1].kwargs["tools"]
+                self.assertEqual(tools, [t for t in prior if t["function"]["name"] != tool])
+                self.assertIn("Read-only review", sent[-1]["content"])
+                self.assertNotIn("Correct only", sent[-1]["content"])
+                self.assertFalse(load(tool)["success"])
+                denied = tab._execute_tool_with_todo("create_node", node_type="null", parent_path="/obj/lab")
+                self.assertEqual(denied["error_code"], "policy_denied")
+                tab._execute_tool_in_main_thread.assert_called_once()
+                self._check_review_protocols(client, sent, tools, text, raw)
+                self.assertTrue(tab._execute_tool_with_todo("get_network_structure", path="/obj/lab")["success"])
+                tab._start_agent_run.reset_mock()
+                tab._agent_session_id = None
+                tab._retry_last_request()
+                tab._start_agent_run.assert_not_called()
+                tab._agent_session_id = tab._session_id
+                request("Create a null")
+                self.assertTrue(load("create_node")["success"])
+                self.assertTrue(tab._execute_tool_with_todo("create_node", node_type="null",
+                                                            parent_path="/obj/lab")["success"])
+                self.assertEqual([c.args[0] for c in tab._execute_tool_in_main_thread.call_args_list],
+                                 [tool, "get_network_structure", "create_node"])
+
+    def _check_review_protocols(self, client, messages, tools, text, raw):
+        from houdini_agent.utils.ai_client import AnthropicRequestAdapter
+        chat = client._openai_payload(messages, "openai", "offline", 0.1, None, tools, "auto", None)
+        claude = AnthropicRequestAdapter(client.requires_temperature_one).build_payload(
+            messages=messages, model="offline", provider="kimi_coding", temperature=0.1, max_tokens=256,
+            tools=tools, tool_choice="auto", enable_thinking=False, stream=True)
+        responses = client._of3d_response_payload(messages, "offline", None, tools, "auto", False, None)
+        blocks = [b for m in claude["messages"] if isinstance(m["content"], list) for b in m["content"]]
+        items = responses["input"]
+        self.assertEqual(chat["messages"], messages)
+        for payload in (chat, claude, responses):
+            self.assertEqual([s.get("function", s)["name"] for s in payload["tools"]],
+                             [t["function"]["name"] for t in tools])
+            self.assertIn(text, str(payload))
+        ids = [m["tool_call_id"] for m in raw]
+        self.assertEqual([b["id"] for b in blocks if b["type"] == "tool_use"], ids)
+        self.assertEqual([m["call_id"] for m in items if m.get("type") == "function_call"], ids)
+        pairs = [(m["tool_call_id"], m["content"]) for m in raw]
+        self.assertEqual([(b["tool_use_id"], b["content"]) for b in blocks if b["type"] == "tool_result"], pairs)
+        self.assertEqual([(m["call_id"], m["output"]) for m in items if m.get("type") == "function_call_output"], pairs)
+
     def test_dual_null_budget_preserves_full_contracts_or_refuses_before_dispatch(self):
         import threading
         from unittest.mock import Mock

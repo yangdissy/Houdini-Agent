@@ -209,8 +209,10 @@ class TaskEvidence:
         return ("Host observations only. Recheck before editing. Never repeat uncertain writes. "
                 + json.dumps(facts, ensure_ascii=False))
 
-    def review_prompt(self):
+    def review_prompt(self, *, read_only=False):
         report = self.report()
+        correction = ("Read-only review. Do not correct or repeat writes." if read_only else
+                      "Correct only confirmed discrepancies within the original authorization, then read back.")
         issues = [dict(c, evidence=(c['evidence'] or {}).get('actual'))
                   for c in report['checks'] if c['status'] != 'passed']
         return (
@@ -219,7 +221,7 @@ class TaskEvidence:
             "Compare the original request to post-edit observations. Use safe read-only checks for gaps. "
             "Use get_parameter_schema for scalar parameters and get_geometry_summary for counts. "
             "Respect cook restrictions. Never replay uncertain writes or change frames just to pass checks. "
-            "Correct only confirmed discrepancies within the original authorization, then read back. "
+            f"{correction} "
             "Report scope, missing evidence and subjective decisions separately. If blocked, stop and explain."
         )
 
