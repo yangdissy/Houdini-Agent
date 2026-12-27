@@ -803,11 +803,13 @@ _BOUND_EDITS = {"connect_nodes", "create_named_null", "create_node", "create_nod
 
 def _creation_count(command):
     match = re.fullmatch(r"(?:(?:请)?(?:创建|新建)\s*(两|二|\d+)\s*个?\s*([a-z_]\w*)\s*(?:节点)?|"
-                         r"(?:please )?(?:create|add|make|build) (two|\d+) ([a-z_]\w*?)(?: nodes?| sops?|s)?)",
+                         r"(?:please )?(?:create|add|make|build) (two|\d+|(?:a|one|another) pair of) "
+                         r"([a-z_]\w*?)(?: nodes?| sops?|s)?)",
                          command, re.ASCII)
     if match:
         number, kind = match.group(1, 2) if match[1] else match.group(3, 4)
-        return ("2" if number in ("two", "两", "二") else number), kind
+        # All non-numeric quantifiers above denote one pair.
+        return (number if number.isdecimal() else "2"), kind
 
 
 def _independent_creation(text, *, plural=False):

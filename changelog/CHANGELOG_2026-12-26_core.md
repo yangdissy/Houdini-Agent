@@ -648,3 +648,11 @@ Windows CPython 3.8，隔离目录轮换三版，表中为毫秒中位数。独�
 - 专项命令 `python -m pytest -q tests/test_harness_execution_boundary.py -k "wiring_after_pause or batch_references_stop or independent_creation or equivalent_network"`。中文原句与英文对照在回退计量 8,192 和 64,000、实际分词 64,000 各交叉确认开关，共 12 组各派发一次，同请求换别名均拦重。五项必要定义回退计量 2,176，实际分词 2,996，实际分词 8,192 的 4 组均超过 2,730 工具上限，按 `tool_schema_budget` 写前拒发。另测原 24 组预算，两种计量均通过。
 
 按物理行和去空行、整行注释统计，产品文件为 927 → 936 和 807 → 814，测试为 3,805 → 3,859 和 3,507 → 3,557。未启动宿主或真实模型。按第十二轮命令离线全量回归，回退计量 2,108 项通过（143.65 秒），实际分词 2,108 项通过（166.98 秒），各排除 21 项宿主测试。
+
+## 第三十五轮 · 同会话再次明确创建一对节点
+
+- 在 `32aa2ea` 撤回待办后依次提交 `Create two Null nodes and connect them`、`Create another pair of Null nodes and connect them`。两句都能识别末尾的连线指令，但第二句因数量解析不识别成对量词，被判为 `confirm_plan`。64,000 窗口双确认、双计量共 4 组第二批均未加载，强提返回 `tool_not_exposed`。
+- 仅扩展完整创建命令的共用数量解析。将 a、one 或 another 加 pair of 解析为 2，保留显式创建动词、节点类型及同句连线要求。未调整暂停、审批、重放、端点和计量规则。仅有 `Connect them` 或“连接它们”不能解除暂停。独立的 `Connect the previous pair of Null nodes` 沿用基线的一般编辑分类，不计作新建组。对此类指令强提批建仍可到达模拟适配器，本次未改一般编辑的工具范围。
+- 真实请求组装、流式工具加载、主线程执行器及 MCP 配模拟 HOM。回退计量两种窗口及实际分词 64,000，交叉两种确认共 6 组，第二批均由累计 2 节点、1 线、1 个外层撤销组变为 4、2、2。每批别名重提均返回 `write_replay_blocked`。实际分词 8,192 两组的两批均因必要定义 2,996 超过上限 2,730 写前拒发。未改原探针，未启动宿主或真实模型。
+
+专项命令 `python -m pytest -q tests/test_harness_execution_boundary.py -k "wiring_after_pause or batch_references_stop or independent_creation or equivalent_network"`。按物理行和剔除空行、整行注释统计，产品文件为 936 → 938 和 814 → 815，测试为 3,859 → 3,875 和 3,557 → 3,573。按第十二轮命令离线全量回归，回退计量 2,108 项通过（172.30 秒），实际分词 2,108 项通过（200.00 秒），各排除 21 项宿主测试。

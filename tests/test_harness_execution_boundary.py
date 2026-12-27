@@ -981,6 +981,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 budget=64000, tool="create_nodes_batch"), (False, False, 0))
 
     def test_wiring_after_pause_needs_a_group_in_the_new_command(self):
+        from itertools import product
         from houdini_agent.core.turn_constraints import new_user_goal
 
         stop = "撤销刚才的待办，不要继续操作。"
@@ -990,13 +991,18 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             return dict(nodes=[dict(type="null", id=k) for k in (a, b)],
                         connections=[{"from": a, "to": b, "input": 0}])
 
+        cases = (("请创建两个 Null 节点并连接它们",),
+                 ("Create two Null nodes and connect them", "Create another pair of Null nodes and connect them"))
         for confirm in (False, True):
-            for text in ("请创建两个 Null 节点并连接它们", "Create two Null nodes and connect them"):
-                for budget in (8192, 64000):
-                    tab, request, load = self._idle_input(stop, confirm)
-                    tab._on_send()
-                    state = tab._sessions[tab._session_id]
-                    self.assertTrue(state["writes_paused"])
+            for commands, budget in product(cases, (8192, 64000)):
+                tab, request, load = self._idle_input(stop, confirm)
+                tab._on_send()
+                state = tab._sessions[tab._session_id]
+                self.assertTrue(state["writes_paused"])
+                for text in commands:
+                    tab._agent_session_id = None
+                    tab._execute_tool_in_main_thread.reset_mock()
+                    tab._request_tool_confirmation.reset_mock()
                     tab.input_edit.toPlainText.return_value = text
                     tab._on_send()
                     self.assertNotIn("writes_paused", state)
@@ -1006,7 +1012,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     exposure = tab._tool_exposure
                     required = exposure.registry._expand_tool_dependencies({tool, "search_tool_contracts"})
                     cost = exposure._counter([], tools=exposure._schemas(sorted(required)))
-                    self.assertEqual(found["success"], cost <= budget // 3)
+                    self.assertEqual(found["success"], cost <= budget // 3, text)
                     if not found["success"]:
                         self.assertEqual(found["error_code"], "tool_schema_budget")
                         tab._execute_tool_in_main_thread.assert_not_called()
@@ -1019,6 +1025,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     tab._execute_tool_in_main_thread.assert_called_once_with(tool, pair("a", "b"))
                     self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
             for text in ("连接它们", "仅连接它们", "Connect them", "先查看参数再连接它们",
+                         "Another pair of Null nodes and connect them", "Create another pair and connect them",
+                         "Do not create another pair of Null nodes and connect them",
+                         "Create another pair of Null nodes and connect them after my approval",
                          "创建一个 Null 并连接它们", "不要创建两个 Null 节点并连接它们",
                          "Create 1 Null node and connect them", "创建两个 Null 并删除它们",
                          "请创建两个 Null 节点并连接它们，等我批准", "创建两个 Null 并连接它们？",
@@ -1033,6 +1042,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 budget=64000, tool=tool, payload=pair("a", "b"))[-1], 0)
         self.assertTrue(new_user_goal("新建 2 个 Grid 节点并且连接它们。"))
         self.assertTrue(new_user_goal("Create a Null and a Grid and connect them"))
+        self.assertTrue(new_user_goal("Please add a pair of Grid SOPs and connect them"))
 
     def test_sized_box_list_checks_the_entire_batch_before_confirmation(self):
         from houdini_agent.core.turn_constraints import task_intent
@@ -1115,6 +1125,11 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         self.assertFalse(covers_creation_request("Create a null, a size 3 box and a null", call))
         call["arguments"]["nodes"] = [dict(type="box"), null, dict(null, parameters={"size": 2})]
         self.assertFalse(covers_creation_request(text, call))
+        pair = "Create another pair of Null nodes"
+        check.update(expected_node_count=2, created_paths=check["created_paths"][:2])
+        call["arguments"]["nodes"] = [null, null]
+        self.assertTrue(covers_creation_request(pair, call))
+        self.assertFalse(covers_creation_request("Connect the previous pair of Null nodes", call))
 
     def test_batch_review_only_after_verified_whole_request_and_budget_failure(self):
         import json
@@ -1553,6 +1568,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         wired = dict(nodes=nodes, connections=[{"from": "a", "to": "b", "input": 0}])
         for confirm in (False, True):
             for text in ("Create two Null nodes", "创建两个 Null", "请创建两个 Null 节点",
+                         "Create another pair of Null nodes",
                          "Create a Null and a Null", "Create two Null nodes named IN and OUT",
                          "Create a Null and a Box", "Create two Null nodes under /obj/lab"):
                 tab, request, load = self._idle_input(text, confirm)
