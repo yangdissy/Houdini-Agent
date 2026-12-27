@@ -937,6 +937,86 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **target)["success"])
             tab._execute_tool_in_main_thread.assert_called_once_with("connect_nodes", target)
 
+    def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
+        import json
+        from unittest.mock import Mock
+        from tests.test_ai_client_thinking import AIClientThinkingHintTest
+
+        def call(key, name, **args):
+            fn = dict(name=name, arguments=json.dumps(args))
+            return iter([dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn)),
+                         dict(type="done", usage={})])
+
+        def pair(a, b):
+            return dict(parent_path="/obj/geo1", nodes=[dict(type="null", id=a), dict(type="null", id=b)],
+                        connections=[{"from": a, "to": b}])
+
+        ports = dict(from_path="/obj/src", to_path="/obj/dst", input_index=1)
+        for text, tool, first, second in (
+            ("请创建两个 Null 节点", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
+            ("连接 /obj/src 到 /obj/dst 的第二个输入", "connect_nodes", ports,
+             dict(ports, replace=True, output_index=0)),
+        ):
+            for confirm in (False, True):
+                for unknown in (False, True):
+                    tab, request, _ = self._idle_input(text, confirm)
+                    tab._on_send()
+                    tab._agent_session_id = tab._session_id
+                    request(text, existing=True)
+                    tab._execute_tool_in_main_thread.return_value = (
+                        dict(success=False, scene_consistency="unknown", error="interrupted")
+                        if unknown else dict(success=True, result="first receipt"))
+                    client = AIClientThinkingHintTest._loop_client([])
+                    del client._get_streaming_tool_executor
+                    client._tool_executor = tab._execute_tool_with_todo
+                    client.chat_stream = Mock(side_effect=[
+                        call("find", "search_tool_contracts", query=tool, load=True, limit=1),
+                        call("first", tool, **first), call("second", tool, **second),
+                        iter([dict(type="content", content="Review"), dict(type="done", usage={})])])
+                    payload = tab._offline_payload
+                    result = client.agent_loop_stream(messages=payload.messages, tools_override=payload.tools,
+                        tool_exposure=tab._tool_exposure, model="offline", provider="offline",
+                        context_limit=64000, max_iterations=5)
+                    history = result["tool_calls_history"]
+                    status = "unknown" if unknown else "executed"
+                    self.assertEqual(client._write_status(history), status)
+                    self.assertEqual([m["tool_call_id"] for m in result["new_messages"] if m["role"] == "tool"],
+                                     ["find", "first", "second"])
+                    self.assertEqual(history[1]["result"]["success"], not unknown)
+                    blocked = history[2]["result"]
+                    self.assertEqual(blocked["previous_write_status"], status)
+                    self.assertEqual(blocked["execution_stage"], "not_started")
+                    self.assertFalse(blocked["success"])
+                    tab._execute_tool_in_main_thread.assert_called_once_with(tool, first)
+                    self.assertLessEqual(tab._request_tool_confirmation.call_count, 1)
+
+    def test_replay_scope_excludes_unstarted_dry_run_changed_and_new_requests(self):
+        text = "请创建两个 Null 节点"
+        tab, request, load = self._offline_request()
+        tool = "create_nodes_batch"
+        nodes = [dict(type="null", id=i) for i in ("a", "b")]
+        request(text)
+        self.assertTrue(load(tool)["success"])
+        tab._execute_tool_in_main_thread.side_effect = [
+            dict(success=True, dry_run=True), dict(success=False, execution_stage="not_started"),
+            dict(success=True), dict(success=True), dict(success=True)]
+        run = tab._execute_tool_with_todo
+        self.assertTrue(run(tool, nodes=nodes, dry_run=True)["success"])
+        self.assertFalse(run(tool, nodes=nodes)["success"])
+        self.assertTrue(run(tool, nodes=nodes)["success"])
+        self.assertFalse(run(tool, nodes=nodes, connections=[], dry_run=False)["success"])
+        self.assertTrue(run(tool, nodes=nodes, parent_path="/obj/other")["success"])
+        request(text)
+        self.assertTrue(load(tool)["success"])
+        self.assertTrue(run(tool, nodes=nodes)["success"])
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 5)
+        request("修改 /obj/geo 的参数")
+        self.assertTrue(load("set_node_parameter")["success"])
+        tab._execute_tool_in_main_thread.side_effect = None
+        for value in (1, 2, 1):
+            self.assertTrue(run("set_node_parameter", node_path="/obj/geo", param_name="tx", value=value)["success"])
+        self.assertEqual(tab._execute_tool_in_main_thread.call_count, 8)
+
     def test_box_vectors_axes_staging_and_other_nodes(self):
         for text, kind, params in (
             ("创建一个盒子，尺寸为 2", "box", {"sizex": 2, "sizey": 2.0, "sizez": 2}),

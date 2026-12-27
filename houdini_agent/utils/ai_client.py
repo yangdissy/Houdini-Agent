@@ -3152,23 +3152,18 @@ class AIClient:
     @staticmethod
     def _write_status(history):
         """Classify receipts, not streamed requests or model claims."""
-        from ..core.turn_constraints import conflicts
+        from ..core.turn_constraints import conflicts, write_receipt_status
         from .tool_registry import get_tool_registry
 
         status = "not_started"
         for call in history:
             name, result = call["tool_name"], call["result"]
-            if (result.get("execution_stage") == "not_started" or result.get("dry_run") is True
-                    or result.get("error_code") in {"tool_not_exposed", "policy_denied", "confirmation_cancelled",
-                                                   "confirmation_unavailable", "audit_unavailable"}):
+            current = write_receipt_status(result)
+            if current == "not_started":
                 continue
             if not conflicts(name, call["arguments"], get_tool_registry().get_meta(name), {"*", "create_plan"}):
                 continue
-            verification = result.get("verification")
-            if (result.get("success") is not True or result.get("partial") or result.get("thread_still_running")
-                    or result.get("scene_consistency") == "unknown"
-                    or result.get("execution_status") in ("unknown", "running")
-                    or (isinstance(verification, dict) and verification.get("status") == "applied_unknown")):
+            if current == "unknown":
                 return "unknown"
             status = "executed"
         return status

@@ -648,7 +648,7 @@ _SET_LATER = re.compile(r"(?:再|然后|后|then |and )\s*(?:设置|调整|修�
 _SIZE_AXES = {"sizex", "sizey", "sizez"}
 
 
-def _wire_proposal(name, args, text):
+def _wire_mismatch(name, args, text):
     # A batch connection references newly created ids, never existing absolute paths.
     mismatch = ""
     # Segment on prose, not node names such as /obj/then. Keep original offsets.
@@ -663,7 +663,7 @@ def _wire_proposal(name, args, text):
         if len(paths) < 2:
             continue
         if len(paths) > 2:
-            return None, "连线目标不唯一"
+            return "连线目标不唯一"
         source, dest = paths
         between = clause[source.end():dest.start()]
         # The verb may precede both nodes (连接 A 到 B) or sit between them.
@@ -672,7 +672,7 @@ def _wire_proposal(name, args, text):
         if not link:
             continue
         if name != "connect_nodes":
-            return None, "批建不能代替指定路径的连线"
+            return "批建不能代替指定路径的连线"
         edge = (source.group(), dest.group())
         if (args.get("from_path"), args.get("to_path")) != edge:
             wrong = "from_path" if args.get("from_path") != edge[0] else "to_path"
@@ -683,17 +683,17 @@ def _wire_proposal(name, args, text):
             if not numbers:
                 continue
             if len(numbers) != 1:
-                return None, f"{key} 端口编号有歧义"
+                return f"{key} 端口编号有歧义"
             ordinal, number, suffix = numbers[0]
             index = int(number) if number.isdecimal() else "零一二三四五六七八九十".index(number)
             index -= bool(ordinal or suffix)
             actual = args.get(key, 0)
             if index < 0:
-                return None, f"{key} 序数必须从第一开始"
+                return f"{key} 序数必须从第一开始"
             if type(actual) is not int or actual != index:
-                return None, f"{key} 应为索引 {index}，提议的端口不符"
-        return edge, ""
-    return None, mismatch
+                return f"{key} 应为索引 {index}，提议的端口不符"
+        return ""
+    return mismatch
 
 
 def _size_proposal(name, args, text, attempted):
@@ -784,7 +784,7 @@ def proposal_conflict(name, args, context, *, consume=False):
     attempted = context.get("explicit_writes")
     key, reason = None, ""
     if name == "connect_nodes" or (name == "create_nodes_batch" and args.get("connections")):
-        key, reason = _wire_proposal(name, args, text)
+        reason = _wire_mismatch(name, args, text)
     if name != "connect_nodes" and not reason:
         key, reason = _size_proposal(name, args, _PATH.sub(" ", text), attempted or {})
     if reason:
@@ -815,6 +815,21 @@ def preflight_proposals(batch, context):
                         for i, (tool, _) in enumerate(batch)
                         if tool in _BOUND_EDITS or _effects(tool, {}, registry.get_meta(tool))}
     return {}
+
+
+def write_receipt_status(result):
+    """Classify a mutating tool's receipt, never the model's description of it."""
+    if (result.get("execution_stage") == "not_started" or result.get("execution_status") == "not_started"
+            or result.get("dry_run") is True
+            or result.get("error_code") in {"tool_not_exposed", "policy_denied", "confirmation_cancelled",
+                                            "confirmation_unavailable", "audit_unavailable"}):
+        return "not_started"
+    verification = result.get("verification")
+    if (result.get("success") is not True or result.get("partial") or result.get("thread_still_running")
+            or result.get("scene_consistency") == "unknown" or result.get("execution_status") in ("unknown", "running")
+            or (isinstance(verification, dict) and verification.get("status") == "applied_unknown")):
+        return "unknown"
+    return "executed"
 
 
 def conflicts_with_turn(name, args, meta, context):

@@ -48,6 +48,34 @@ def build_tool_retry_key(tool_name: str, args: Optional[Dict[str, Any]]) -> str:
     return f"{tool_name}:{digest}"
 
 
+def _network_write_key(name, args):
+    """Match adapter semantics across model rounds, independently of call and batch-local ids."""
+    if name == "connect_nodes":
+        return build_tool_retry_key(name, {field: args.get(field, 0) for field in (
+            "from_path", "to_path", "input_index", "output_index")})
+    if name != "create_nodes_batch" or args.get("dry_run"):
+        return None
+    nodes, links, ids = [], [], {}
+    for i, spec in enumerate(args.get("nodes") or ()):
+        if not isinstance(spec, dict):
+            return build_tool_retry_key(name, args)
+        identifier = spec.get("id") or spec.get("name") or f"node_{i+1}"
+        if not isinstance(identifier, str) or identifier in ids:
+            return build_tool_retry_key(name, args)
+        ids[identifier] = i
+        params = spec.get("parameters")
+        nodes.append((spec.get("type") or spec.get("node_type"), spec.get("name"),
+                      spec.get("parms", {}) if params is None else params))
+    for conn in args.get("connections") or ():
+        if not isinstance(conn, dict):
+            return build_tool_retry_key(name, args)
+        src, dst = conn.get("from") or conn.get("src"), conn.get("to") or conn.get("dst")
+        if not isinstance(src, str) or not isinstance(dst, str) or src not in ids or dst not in ids:
+            return build_tool_retry_key(name, args)
+        links.append((ids[src], ids[dst], conn.get("input", 0)))
+    return build_tool_retry_key(name, dict(parent=args.get("parent_path"), nodes=nodes, links=links))
+
+
 def redact_secrets(value: Any) -> Any:
     """Redact sensitive text from tool outputs before UI/LLM reuse."""
     if isinstance(value, str):
@@ -815,17 +843,26 @@ class GovernedToolExecutor:
 
         # Only an actual scene read releases the inspection requirement. An identical
         # partial batch remains unsafe to replay for the rest of the run.
-        batch_key = None
-        if tool_name in {"create_nodes_batch", "batch_set_parameters"} and not (
-                tool_name == "create_nodes_batch" and exec_args.get("dry_run")):
+        write_key = _network_write_key(tool_name, exec_args)
+        batch_key = write_key if tool_name == "create_nodes_batch" else None
+        if tool_name == "batch_set_parameters":
             batch_key = build_tool_retry_key(tool_name, {
                 key: value for key, value in exec_args.items() if key not in {"dry_run", "expected_plan"}
             })
-            if batch_key in self._partial_batches:
-                self._record_decision(tool_name, "deny", "partial_batch_replay")
-                return {"success": False, "error_code": "partial_batch_replay", "replay_safe": False,
-                        "execution_stage": "not_started", "recommended_next_action": "collect_evidence",
-                        "error": "此批次已部分完成，禁止整批重放。请回读现场，只处理未完成项。"}
+        if batch_key and batch_key in self._partial_batches:
+            self._record_decision(tool_name, "deny", "partial_batch_replay")
+            return {"success": False, "error_code": "partial_batch_replay", "replay_safe": False,
+                    "execution_stage": "not_started", "recommended_next_action": "collect_evidence",
+                    "error": "此批次已部分完成，禁止整批重放。请回读现场，只处理未完成项。"}
+        writes = context.get("explicit_writes")
+        if write_key and writes and write_key in writes:
+            status = writes[write_key]
+            prior = "已有执行回执" if status == "executed" else "执行结果未知"
+            self._record_decision(tool_name, "deny", "write_replay_blocked")
+            return {"success": False, "error_code": "write_replay_blocked", "replay_safe": False,
+                    "execution_stage": "not_started", "previous_write_status": status,
+                    "recommended_next_action": "collect_evidence",
+                    "error": f"本轮同一操作{prior}，未重复执行。请回读现场并核对原回执。"}
 
         previous_failure = self._execution_failures.get(tool_name)
         if (
@@ -951,6 +988,11 @@ class GovernedToolExecutor:
         except Exception:
             result = {"success": False, "error": "Tool execution adapter failed"}
         result = sanitize_tool_result(result)
+        if write_key and writes is not None:
+            from .turn_constraints import write_receipt_status
+            status = write_receipt_status(result)
+            if status != "not_started":
+                writes[write_key] = status
         verification_status = (
             str((result.get("verification") or {}).get("status") or "")
             if isinstance(result.get("verification"), dict)
