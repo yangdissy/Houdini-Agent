@@ -68,6 +68,16 @@ _DEPENDENCY = re.compile(
     re.I | re.ASCII)
 _STEPS = re.compile(r"[,，;；。\n]|\.(?=\s|$)|然后|(?<!最)后(?=再|请|确认|核对|检查|修改|设置|把)|再|并且?|"
                     r"\b(?:and|then)\b", re.I | re.ASCII)
+# Only join complete creation objects. Unknown continuations must still be
+# checked as separate instructions, including requests to wait for a signal.
+_NODE_NOUN = r"(?:(?:null|box|sphere|grid|merge|tube|line|circle|curve|transform)(?: node| sop)?|[a-z_]\w* node)"
+_NODE_ID = r"(?:named target|target|[a-z]|[a-z_]\w*[_0-9]\w*|(?-i:[A-Z]{2,3}))"
+_NODE_ITEM = rf"(?:(?:an?|one|another) )?{_NODE_NOUN}(?: {_NODE_ID})?"
+_NODE_LIST = re.compile(
+    rf"(?:now )?(?:please )?(?:create|add|make|build) (?:"
+    rf"{_NODE_ITEM}(?:, {_NODE_ITEM})*,? and (?:{_NODE_ITEM}|another named target)|"
+    rf"(?:(?:two|2) )?{_NODE_NOUN}s?:? {_NODE_ID} and {_NODE_ID})"
+    r"(?: (?:in|under|at) target)?", re.I | re.ASCII)
 _NOTE = re.compile(
     r"(?:^|(?<=[,，;；。\n]))\s*(?:"
     r"谢谢|thanks|thank you|换个任务|另一个任务|重新开始|现在|now"
@@ -172,7 +182,8 @@ def _plan_intent(original, plain):
     body = _NOTE.sub("", TEST_LABEL.sub(" ", text))
     if _EXPLANATION.search(body):
         return "answer"
-    for part in map(str.strip, _STEPS.split(body)):
+    steps = [body] if _NODE_LIST.fullmatch(" ".join(body.split())) else _STEPS.split(body)
+    for part in map(str.strip, steps):
         if not part:
             continue
         if not conditional and _FULFILLED.fullmatch(part):

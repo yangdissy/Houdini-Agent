@@ -545,3 +545,27 @@ Windows CPython 3.8，隔离目录轮换三版，表中为毫秒中位数。独�
 专项命令 `python -m pytest -q tests/test_agent_request_assembly.py tests/test_harness_execution_boundary.py -k "leading_wire or equivalent_network or replay_scope or dual_null or tight_discovery or grid_emitter or repeated_description"`。沿用第二十三轮口径，依次按物理行和去除空行及整行注释后的有效行统计。三步产品代码净增分别为 2/0、52/48、14/13。四个产品文件合计 7,493 → 7,561、6,330 → 6,391。两个测试文件 3,716 → 3,917、3,390 → 3,581。
 
 按第十二轮离线命令，估算 97.60 秒、实际分词 125.95 秒，各通过 2,097 项，各排除 21 项宿主测试。未调用真实模型、Houdini、GUI 或生产镜头，实际场景及 Undo/Redo 栈仍需宿主复验。
+
+## 第二十七轮 · 英文并列创建和双 Null 计量复核
+
+### 并列创建
+
+基线 `351ccdd` 的 `_STEPS` 将 `and` 后的第二个名词当作独立且未明确的指令，令整句进入 `confirm_plan`。本次仅在完整匹配英文创建动词和并列对象时保留整句，继续经过原审批、否定和暂停检查。覆盖常见节点类型、带 node 的类型、显式命名、短编号和末尾父路径。自由描述、无标记长名称或混合未知从句仍可能需澄清，未扩大授权范围到任意后缀。
+
+同组输入对照，`Create a Null`、`Create two Null nodes` 保持 2/2，六条并列创建从 0/6 到 6/6，七条否定、询问或待许可指令两版均 0/7 获得立即编辑意图。以 64,000 窗口隔离预算影响，双确认与暂停开关下 32 组正例均成功加载并模拟派发一次，28 组反例和两组暂停后的名词片段均未派发。另测跨轮新 ID 等价提议，保留两次配对且成功和状态未知均只调用一次适配器。
+
+### 双 Null 的五份必需定义
+
+沿用第二十六轮的五份完整定义，`requests 2.32.4` 禁用环境配置，以合成请求调用 `AIClient.chat` 和 `chat_stream`，在 `Session.send` 截获 `PreparedRequest.body` 并返回本地模拟响应，禁止套接字访问。六份 JSON 请求体均等于解析后默认 `json.dumps` 重编码。工具数组只出现一次，逐项核对名称、描述和参数树，每个参数对象只序列化一次。每份数组中 1,090 个 Unicode 转义，无二次转义。
+
+| 协议 | 工具数组字节 | cl100k 对实际数组文本分词 | 同数组改用未转义表示 |
+| --- | ---: | ---: | ---: |
+| OpenAI Chat | 9,731 | 4,762 | 1,957 |
+| Anthropic Messages | 9,611 | 4,730 | 1,925 |
+| OF3D Responses | 9,746 | 4,767 | 1,962 |
+
+当前工具估计按原描述 820、参数 JSON 2,026、结构开销 150 各计一次，共 2,996。仅参数改用 `ensure_ascii=False` 得 988，共 1,958，既不符合传输表示，也低于 OF3D 未转义整数组的 1,962。无法证明不会低估，未改算法或上限。8,192 窗口下实际分词仍超过 2,730，双确认均写前拒发并返回 `tool_schema_budget`。回退模式两组均写一次，末包分别为 8,145 和 8,114。以上仅为本地序列化与分词，不代表服务端上下文计量或计费。
+
+专项命令 `python -m pytest -q tests/test_harness_execution_boundary.py -k "english_creation or equivalent_network or dual_null"`。沿用第二十三轮预算矩阵，两种计量各 24/24，最大末包 8,157 和 8,192。按物理行和去除空行及整行注释后的行数，`turn_constraints.py` 852 → 863、742 → 751，`test_harness_execution_boundary.py` 3,171 → 3,206、2,913 → 2,946。
+
+第十二轮离线命令在回退计量、实际分词下各通过 2,098 项，耗时 124.64 秒和 129.96 秒，各排除 21 项宿主测试。未启动 Houdini、GUI、真实模型或生产镜头。

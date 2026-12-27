@@ -944,6 +944,40 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         return iter([dict(type="tool_call", tool_call=dict(id=key, type="function", function=fn)),
                      dict(type="done", usage={})])
 
+    def test_english_creation_objects_share_one_verb_but_not_a_permission_gate(self):
+        from houdini_agent.core.turn_constraints import task_intent
+
+        for confirm in (False, True):
+            for text, kinds in (
+                ("Create a Null", ("null",)),
+                ("Create two Null nodes", ("null", "null")),
+                ("Create a Null and a Null", ("null", "null")),
+                ("Create two Null nodes named IN and OUT", ("null", "null")),
+                ("Create two Null SOPs A and B in /obj/lab", ("null", "null")),
+                ("Create Null A and Null B", ("null", "null")),
+                ("Please create a box and a sphere", ("box", "sphere")),
+                ("Add a Box, a Grid and a Merge under /obj/lab", ("box", "grid", "merge")),
+            ):
+                self.assertEqual(task_intent(text), "edit", text)
+                nodes = [dict(id=str(i), type=kind) for i, kind in enumerate(kinds)]
+                for paused in (False, True):
+                    _, loaded, writes = self._node_request(text, confirm, paused=paused, budget=64000,
+                        tool="create_nodes_batch", payload=dict(parent_path="/obj/lab", nodes=nodes))
+                    self.assertEqual((loaded, writes), (True, 1), text)
+            for text in (
+                "Do not create a Box and a Sphere", "Create a Box and a Sphere?",
+                "Create a Null and wait for my signal", "Create two Null nodes named A and WAIT",
+                "Create a Null and a Grid only after I sign", "Create a Null and a Box, pending my review",
+                "Create a Null and a Sphere and await further instructions",
+            ):
+                self.assertNotEqual(task_intent(text), "edit", text)
+                for paused in (False, True):
+                    _, loaded, writes = self._node_request(text, confirm, paused=paused, budget=64000,
+                        tool="create_nodes_batch", payload=dict(nodes=[dict(id="a", type="null")]))
+                    self.assertEqual((loaded, writes), (False, 0), text)
+            self.assertEqual(self._node_request("A Grid and a Merge", confirm, paused=True,
+                budget=64000, tool="create_nodes_batch"), (False, False, 0))
+
     def test_dual_null_budget_preserves_full_contracts_or_refuses_before_dispatch(self):
         import threading
         from unittest.mock import Mock
@@ -1001,6 +1035,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         ports = dict(from_path="/obj/src", to_path="/obj/dst", input_index=1)
         for text, tool, first, second in (
             ("请创建两个 Null 节点", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
+            ("Create a Null and a Null", "create_nodes_batch", pair("a", "b"), pair("left", "right")),
             ("连接 /obj/src 到 /obj/dst 的第二个输入", "connect_nodes", ports,
              dict(ports, replace=True, output_index=0)),
         ):
