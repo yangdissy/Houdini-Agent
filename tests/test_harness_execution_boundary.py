@@ -1046,6 +1046,22 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     tab._request_tool_confirmation.assert_not_called()
                 self.assertEqual(box["parameters"]["size"], 2)
 
+    def test_independent_creation_review_checks_multiplicity_and_parameter_owner(self):
+        from houdini_agent.core.turn_constraints import covers_creation_request
+        box = dict(type="sop/box", parameters={"size": 2})
+        null = dict(type="null")
+        check = dict(status="verified", expected_node_count=3, expected_connection_count=0,
+                     created_paths=["/obj/lab/a", "/obj/lab/b", "/obj/lab/c"])
+        call = dict(tool_name="create_nodes_batch", arguments=dict(nodes=[box, null, null]),
+                    result=dict(success=True, verification=check))
+        text = "Add a Null, a size 2 Box SOP and another Null"
+        self.assertTrue(covers_creation_request(text, call))
+        self.assertEqual(box["parameters"]["size"], 2)
+        self.assertFalse(covers_creation_request("Create a null, a sphere and a box", call))
+        self.assertFalse(covers_creation_request("Create a null, a size 3 box and a null", call))
+        call["arguments"]["nodes"] = [dict(type="box"), null, dict(null, parameters={"size": 2})]
+        self.assertFalse(covers_creation_request(text, call))
+
     def test_batch_review_only_after_verified_whole_request_and_budget_failure(self):
         import json
         import threading
@@ -1065,8 +1081,9 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         done = dict(type="done", usage={})
         finish = [dict(type="content", content="Report the changes and remaining checks. " * 20), done]
         for confirm in (False, True):
-            for case in ("null", "box", "unfinished", "missing", "unknown", "large", "fits"):
+            for case in ("null", "box", "reversed", "wired", "unfinished", "missing", "unknown", "large", "fits"):
                 text = {"box": "Create a size 2 box and a null",
+                        "reversed": "Create a null and a size 2 box",
                         "unfinished": "Create two Nulls and then create a box"}.get(case, "创建两个 Null")
                 tab, request, load = self._idle_input(text, confirm)
                 tab._on_send()
@@ -1075,11 +1092,13 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 tab._run_progress = RunProgress(False)
                 tab._add_tool_result = tab._on_content_with_limit = Mock()
                 args = dict(parent_path="/obj/lab", nodes=[dict(id="a", type="null"), dict(id="b", type="null")])
-                if case == "box":
+                if case in ("box", "reversed"):
                     args["nodes"][0].update(type="box", parameters={"size": 2})
+                if case == "wired":
+                    args["connections"] = [{"from": "a", "to": "b", "input": 0}]
                 paths = ["/obj/lab/a", "/obj/lab/b"]
                 check = dict(status="verified", parent_path="/obj/lab", expected_node_count=2,
-                             expected_connection_count=0, created_paths=paths)
+                             expected_connection_count=len(args.get("connections", [])), created_paths=paths)
                 receipt = dict(success=True, result="已创建 2 个节点: a, b", verification=check,
                                _undo_snapshot=dict(created_nodes=[dict(path=p) for p in paths]))
                 if case == "unknown":
@@ -1123,7 +1142,12 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 tab._execute_tool_in_main_thread.assert_called_once()
                 self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
                 self.assertNotIn("retry_turn", tab._sessions[tab._session_id])
-                if case in ("unfinished", "missing", "unknown", "large"):
+                if case in ("box", "reversed"):
+                    applied = dict(args, nodes=[dict(args["nodes"][0], parameters={"size": [2] * 3}), args["nodes"][1]])
+                    tab._execute_tool_in_main_thread.assert_called_once_with(tool, applied)
+                    self.assertEqual(result["tool_calls_history"][1]["arguments"], args)
+                    self.assertEqual(check["created_paths"], ["/obj/lab/a", "/obj/lab/b"])
+                if case in ("wired", "unfinished", "missing", "unknown", "large"):
                     self.assertFalse(result["ok"], case)
                     self.assertFalse(result["verification_complete"])
                     self.assertFalse(result["replay_safe"])

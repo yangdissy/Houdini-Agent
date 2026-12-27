@@ -858,11 +858,13 @@ def covers_creation_request(text, call):
         number, kind = count.group(1, 2) if count[1] else count.group(3, 4)
         return (str(len(nodes)) == ("2" if number in ("two", "两", "二") else number)
                 and all(k == kind for k in kinds))
-    if not _NODE_LIST.fullmatch(command):
+    if not _NODE_LIST.fullmatch(command) or proposal_conflict(call["tool_name"], dict(args), {"user_message": command}):
         return False
+    # Independent creations may be proposed in a different order. Compare
+    # counts by type, never reorder the actual specs, parameters or receipts.
     items = re.split(r",? and |, ", _SIZE.sub("", command))
-    return len(items) == len(nodes) and all(
-        re.search(rf"\b{re.escape(kind)}(?: node| sop)?$", item) for item, kind in zip(items, kinds))
+    nouns = [re.search(rf"\b{_NODE_NOUN}$", item, re.ASCII) for item in items]
+    return all(nouns) and sorted(noun[0].split()[0] for noun in nouns) == sorted(kinds)
 
 
 def write_receipt_status(result):
