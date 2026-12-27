@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from .plan_runtime import PlanQualityGate, PlanRuntime
-from .tool_schemas import _boolean, _choice, _integer, _string, _string_array, _tool
+from .schema_builders import _boolean, _choice, _integer, _string, _string_array, _tool
 from ..core.task_evidence import CHECK_SCHEMA, describe_checks, validate_checks
 
 
