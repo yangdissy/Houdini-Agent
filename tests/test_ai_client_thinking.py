@@ -458,6 +458,21 @@ class AIClientThinkingHintTest(unittest.TestCase):
                     if success:
                         self.assertEqual(result[-1]['usage']['completion_tokens'], 4)
 
+    def test_untrusted_finish_reason_is_not_a_diagnostic(self):
+        for native in (True, False):
+            for reason in ("length", "private example"):
+                body, end = self._wire_attempt("openai", ["stale"] if native else [],
+                    text="" if native else '```json\n{"tool":"inspect_node","args":{}}\n```')
+                body[-1]["choices"][0]["finish_reason"] = reason
+                client = self._wire_client([body + end])
+                run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                result = run(messages=[dict(role="user", content="inspect")], tools_override=[],
+                             provider="openai", model="test", max_iterations=1)
+                self.assertFalse(result["ok"])
+                self.assertIn("length" if reason == "length" else "unknown", result["error"])
+                self.assertNotIn("private example", str(result))
+                client._get_streaming_tool_executor.return_value.execute_round.assert_not_called()
+
     def test_json_dispatch_rejects_incomplete_or_failed_round(self):
         cmd = {'type': 'content', 'content': '```json\n{"tool":"inspect_node","args":{}}\n```'}
         for end in ([], [{'type': 'stopped'}], [{'type': 'done', 'finish_reason': 'length'}],

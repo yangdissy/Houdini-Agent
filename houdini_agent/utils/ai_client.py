@@ -607,6 +607,13 @@ _LIMIT_WRAP_UP_HINT = (
 _TOOL_LIMIT_SKIPPED_RESULT = "[未执行] 已达到本次运行的工具调用次数上限，此调用未执行。"
 
 
+def _incomplete_tool_call(reason):
+    # A finish reason also comes from the wire, even on a successful HTTP response.
+    if reason not in ("length", "content_filter", "max_tokens", "refusal"):
+        reason = "unknown"
+    return f"工具调用未完成 ({reason})"
+
+
 def _stream_error_flags(chunk):
     if "error_flags" in chunk:
         return chunk["error_flags"]
@@ -2523,7 +2530,7 @@ class AIClient:
         events = []
         decoder = json.JSONDecoder()
         if calls and done['finish_reason'] not in ('tool_calls', 'function_call', 'stop'):
-            return [{'type': 'error', 'error': f"工具调用未完成 ({done['finish_reason']})"}]
+            return [{'type': 'error', 'error': _incomplete_tool_call(done['finish_reason'])}]
         try:
             for call in calls:
                 fn = call['function']
@@ -4580,7 +4587,7 @@ class AIClient:
             # 解析 JSON 工具调用
             tool_calls = self._parse_json_tool_calls(cleaned_content)
             if tool_calls and finish_reason not in ('stop', 'end_turn', 'stop_sequence'):
-                return failed(f'JSON 工具调用未完成 ({finish_reason})')
+                return failed('JSON ' + _incomplete_tool_call(finish_reason))
             if _loaded_tool_obligation and any(
                 call['name'] in _loaded_tool_obligation for call in tool_calls
             ):
