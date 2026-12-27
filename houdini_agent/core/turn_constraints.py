@@ -602,13 +602,40 @@ def _matches_exception(limit, name, args, effects):
             and all(isinstance(t, str) and t in paths for t in targets))
 
 
+_WIRE_ONLY = "existing-wire-only"
+_EXISTING = re.compile(
+    r"已有|现有|已存在|上一对|刚才|之前|(?:仅|只)(?:需|要)?(?:连接|接线|连线)|"
+    r"\b(?:existing|previous|last pair|already created|only (?:connect|wire|link))\b", re.I)
+
+
+def _existing_wire_only(text):
+    """A request to wire existing nodes cannot inherit an earlier creation."""
+    if not _ACTIONS["wire"].search(text):
+        return False
+    found = False
+    for part in map(str.strip, _STEPS.split(_PATH.sub(" target ", text))):
+        if not part or _NEGATION.search(part) or _VERIFY.match(part):
+            continue
+        wire = _ACTIONS["wire"].search(part)
+        if wire and not re.search(r"断开|断线|disconnect", part, re.I):
+            if _ACTIONS["create"].search(part[:wire.start()]):
+                return False
+            if _EXISTING.search(part) or part.split().count("target") >= 2:
+                found = True
+        elif _action_request(part, has_target=True):
+            return False  # A separate edit has its own constraints.
+    return found
+
+
 def restrictions(user_message, *, intent=None):
-    """Compile only denials. Keep no user text in run state or audit records."""
+    """Compile turn limits. Keep no user text in run state or audit records."""
     if intent is None:
         intent = task_intent(user_message)
     if intent in READ_ONLY_INTENTS or intent == "answer":
         return frozenset({"*", "create_plan"})
     denied = {"*"} if intent in {"draft", "replace_plan"} else set()
+    if _existing_wire_only(user_message):
+        denied.add(_WIRE_ONLY)
     if intent == "no_plan":
         denied.add("create_plan")
     clauses = (_PATH_CLAUSE if _PATH.search(user_message) else _CLAUSE).split(user_message)
@@ -656,6 +683,8 @@ def conflicts(name, args, meta, denied):
     effects = _effects(name, args or {}, meta)
     if not effects:
         return False
+    if _WIRE_ONLY in denied and name != "connect_nodes":
+        return True
     if "*" in denied or "unknown" in effects or name in denied or effects & denied:
         return True
     return any(isinstance(limit, _PathLimit) and ("*" in limit.blocked or effects & limit.blocked)
@@ -668,9 +697,9 @@ _SET_LATER = re.compile(r"(?:再|然后|后|then |and )\s*(?:设置|调整|修�
 _SIZE_AXES = {"sizex", "sizey", "sizez"}
 
 
-def _wire_mismatch(name, args, text):
+def _wire_mismatch(name, args, text, *, existing=False):
     # A batch connection references newly created ids, never existing absolute paths.
-    mismatch = ""
+    mismatch = "请明确已有节点的上下游路径及方向" if existing and name == "connect_nodes" else ""
     # Segment on prose, not node names such as /obj/then. Keep original offsets.
     masked = _PATH.sub(lambda m: " " * len(m[0]), text)
     start = 0
@@ -823,13 +852,19 @@ def _independent_creation(text, *, plural=False):
 
 def proposal_conflict(name, args, context, *, consume=False):
     """Check the current submission only. Tool replies cannot amend it."""
+    original = context.get("user_message") or ""
+    existing = _existing_wire_only(original)
+    if existing and name != "connect_nodes":
+        from ..utils.tool_registry import get_tool_registry
+        if conflicts(name, args, get_tool_registry().get_meta(name), {_WIRE_ONLY}):
+            return "本轮只连接已有节点。未执行，请移除其他写入或向用户澄清。"
     if name not in _BOUND_EDITS:
         return ""
     blocked = preflight_connections(name, args)
     if blocked:
         return blocked["error"]
     text = _QUOTE.sub(lambda m: m[0][1:-1] if _PATH.fullmatch(m[0][1:-1]) else " ",
-                      context.get("user_message") or "")
+                      original)
     attempted = context.get("explicit_writes")
     key, reason = None, ""
     if (name == "connect_nodes" or (name == "create_nodes_batch" and args.get("connections"))
@@ -838,7 +873,7 @@ def proposal_conflict(name, args, context, *, consume=False):
                 and not (name == "create_nodes_batch" and args.get("dry_run") is True)):
             return "本轮只要求创建节点，未指定连线。未执行，请移除额外连接或向用户确认连线要求。"
         if name != "create_named_null":
-            reason = _wire_mismatch(name, args, text)
+            reason = _wire_mismatch(name, args, text, existing=existing)
     if name not in ("connect_nodes", "create_named_null") and not reason:
         key, reason = _size_proposal(name, args, _PATH.sub(" ", text), attempted or {})
     if reason:
@@ -857,8 +892,9 @@ def preflight_proposals(batch, context):
         return {}
     if not isinstance(context, dict):
         context = {}  # Structural checks need no conversation or user intent.
+    existing = _existing_wire_only(context.get("user_message") or "")
     for name, args in batch:
-        if name in _BOUND_EDITS:
+        if name in _BOUND_EDITS or existing:
             try:
                 reason = proposal_conflict(name, dict(args or {}), context)
             except (TypeError, ValueError, ArithmeticError):

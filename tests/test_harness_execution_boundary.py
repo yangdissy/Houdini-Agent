@@ -891,7 +891,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab, request, load = self._offline_request()
         target = dict(from_path="/obj/up", to_path="/obj/down")
         request("请把 /obj/up 的第一个输出接到 /obj/down 的第二个输入，回归测试 8")
-        self.assertTrue(load("create_nodes_batch")["success"])
+        self.assertFalse(load("create_nodes_batch")["success"])
         batch = dict(nodes=[dict(id=x, type="null") for x in ("a", "b")],
                      connections=[{"from": "a", "to": "b", "input": 1}])
         self.assertFalse(tab._execute_tool_with_todo("create_nodes_batch", **batch)["success"])
@@ -979,6 +979,109 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     self.assertEqual((loaded, writes), (False, 0), text)
             self.assertEqual(self._node_request("A Grid and a Merge", confirm, paused=True,
                 budget=64000, tool="create_nodes_batch"), (False, False, 0))
+
+    def test_existing_pair_cannot_reuse_creation_scope(self):
+        from itertools import product
+        from queue import Queue
+        from unittest.mock import MagicMock, Mock
+        from houdini_agent.core.houdini_main_thread_executor import HoudiniMainThreadExecutor
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.mcp import client, hou_core
+
+        batch = "create_nodes_batch"
+        pair = dict(parent_path="/obj/lab", nodes=[dict(id=k, type="null") for k in ("a", "b")])
+        wired = dict(pair, connections=[{"from": "a", "to": "b", "input": 0}])
+        wire = dict(from_path="/obj/lab/a", to_path="/obj/lab/b")
+        commands = (("请连接上一对已有的 Null 节点", "请连接已有节点 /obj/lab/a 到 /obj/lab/b"),
+                    ("Connect the previous pair of Null nodes", "Connect /obj/lab/a to /obj/lab/b"),
+                    ("Connect the previous pair of existing Null nodes",
+                     "Connect existing /obj/lab/a to /obj/lab/b"))
+        for (previous, directed), confirm, budget in product(commands, (False, True), (64000, 8192)):
+            tab, request, load = self._idle_input("撤销刚才的待办，不要继续操作。", confirm)
+            tab._on_send()
+            host, parent, a, b = (MagicMock() for _ in range(4))
+            host.isUIAvailable.return_value = False
+            host.node.side_effect = {"/obj/lab": parent, "/obj/lab/a": a, "/obj/lab/b": b}.get
+            category = parent.childTypeCategory.return_value
+            category.name.return_value = "Sop"
+            category.nodeTypes.return_value = {"null": None}
+            parent.createNode.side_effect = [a, b]
+            for node, key in ((a, "a"), (b, "b")):
+                node.path.return_value = "/obj/lab/" + key
+                node.name.return_value = key
+                node.type.return_value.maxNumInputs.return_value = 1
+                node.type.return_value.name.return_value = "null"
+                node.type.return_value.category.return_value = category
+                node.inputLabel.return_value = "Input"
+            b.input.side_effect = lambda index: a if b.setInput.called else None
+            mcp = client.HoudiniMCP()
+            executor = HoudiniMainThreadExecutor(Mock(), Mock(), Queue())
+            tab._execute_tool_in_main_thread.side_effect = lambda name, args: executor.run_in_main_thread(
+                name, args, mcp.execute_tool, Mock(), Mock(), Mock(), Mock(), {name}, str)
+            api = object.__new__(AIClient)
+            run = api._tool_executor = tab._execute_tool_with_todo
+            stream = api._get_streaming_tool_executor()
+
+            def submit(text):
+                tab._agent_session_id = None
+                tab.input_edit.toPlainText.return_value = text
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                request(text, existing=True, options=dict(context_limit=budget))
+                return tab._tool_exposure
+
+            def propose(*calls):
+                return stream.execute_round([(str(i), name, args, {}) for i, (name, args) in enumerate(calls)],
+                    tool_exposure=exposure, exposed_names=exposure.exposed_names())["results_ordered"]
+
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch.object(hou_core, "layout_nodes"), patch("houdini_agent.utils.fx_versions.records", return_value={}):
+                exposure = submit("Create two Null nodes")
+                found = load(batch)
+                if found["success"]:
+                    self.assertTrue(propose((batch, pair))[0]["success"])
+                    self.assertEqual(parent.createNode.call_count, 2)
+                else:
+                    self.assertEqual((budget, found["error_code"]), (8192, "tool_schema_budget"))
+                    parent.createNode.assert_not_called()  # Model the existing scene independently below.
+                parent.children.return_value = [a, b]
+                tab._request_tool_confirmation.reset_mock()
+                for text in (previous, directed):
+                    exposure = submit(text)
+                    self.assertTrue(load("get_node_connections")["success"])
+                    read = run("get_node_connections", node_path=wire["to_path"])
+                    self.assertTrue(read["success"], read)
+                    self.assertTrue(load("connect_nodes")["success"])
+                    tab._execute_tool_in_main_thread.reset_mock()
+                    before = (host.setUpdateMode.call_count, host.undos.beginGroup.call_count,
+                              host.undos.group.call_count, parent.createNode.call_count)
+                    for name, args in ((batch, pair), (batch, wired), ("create_node", dict(node_type="null")),
+                                       ("delete_node", dict(node_path=wire["from_path"])),
+                                       ("create_named_null", dict(name="OUT", connect_from=wire["from_path"]))):
+                        self.assertNotIn(name, exposure.exposed_names())
+                        denied = load(name)
+                        self.assertFalse(denied["success"])
+                        self.assertNotEqual(denied.get("error_code"), "tool_schema_budget")
+                        self.assertEqual(propose((name, args))[0]["error_code"], "tool_not_exposed")
+                        self.assertEqual(run(name, **args)["error_code"], "policy_denied")
+                    mixed = propose(("connect_nodes", wire), (batch, wired))
+                    self.assertTrue(all(not r["success"] for r in mixed))
+                    if text == previous:
+                        self.assertIn("澄清", run("connect_nodes", **wire)["error"])
+                    else:
+                        self.assertFalse(run("connect_nodes", **dict(wire, to_path="/obj/other"))["success"])
+                    tab._request_tool_confirmation.assert_not_called()
+                    tab._execute_tool_in_main_thread.assert_not_called()
+                    b.setInput.assert_not_called()
+                    self.assertEqual(before, (host.setUpdateMode.call_count, host.undos.beginGroup.call_count,
+                                             host.undos.group.call_count, parent.createNode.call_count))
+                result = propose(("connect_nodes", wire))[0]
+                self.assertTrue(result["success"], result)
+                self.assertEqual(result["verification"]["status"], "verified")
+                self.assertEqual(run("connect_nodes", **wire)["error_code"], "write_replay_blocked")
+                b.setInput.assert_called_once_with(0, a, 0)
+                self.assertEqual(parent.createNode.call_count, before[-1])
+                self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
 
     def test_wiring_after_pause_needs_a_group_in_the_new_command(self):
         from itertools import product
@@ -2806,6 +2909,11 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             "set_node_parameter", node_path="/obj/geo2", param_name="tx", value=10)["success"])
         request("不要连接 /obj/A，连接 /obj/B 和 /obj/C")
         self.assertTrue(load("connect_nodes")["success"])
+        unclear = tab._execute_tool_with_todo("connect_nodes", from_path="/obj/B", to_path="/obj/C")
+        self.assertFalse(unclear["success"])
+        self.assertIn("澄清", unclear["error"])
+        request("不要连接 /obj/A，连接 /obj/B 到 /obj/C")
+        self.assertTrue(load("connect_nodes")["success"])
         for src, dst, allowed in (("/obj/A", "/obj/B", False), ("/obj/B", "/obj/A", False),
                                   ("/obj/B", "/obj/C/child", False), ("/obj/B", "/obj/C", True)):
             result = tab._execute_tool_with_todo("connect_nodes", from_path=src, to_path=dst)
@@ -3371,7 +3479,10 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 ("connect_nodes", wire),
                 ("create_nodes_batch", dict(batch, dry_run=True)),
             ])
-            self.assertEqual([r["success"] for r in results], [False, True, True, True], results)
+            self.assertEqual([r["success"] for r in results], [False, True, False, True], results)
+            self.assertIn("澄清", results[2]["error"])
+            tab._current_user_message = "不要建新节点，只连接已有节点 /obj/src 到 /obj/dst"
+            self.assertTrue(tab._execute_tool_with_todo("connect_nodes", **wire)["success"])
             self.assertEqual(tab._execute_tool_impl.call_count, 3)
             tab._current_user_message = "换个任务，创建一个节点，不要接线"
             self.assertTrue(tab._execute_tool_with_todo("create_node", node_type="null")["success"])
