@@ -2017,12 +2017,19 @@ class AIClientThinkingHintTest(unittest.TestCase):
 
                     client.chat_stream = capture_stream
                     run = client.agent_loop_stream if native else client.agent_loop_json_mode
+                    events = []
                     result = run(messages=[{"role": "user", "content": "Inspect the scene"}],
+                                 on_tool_call=lambda name, args: events.append(("call", name, args)),
+                                 on_tool_result=lambda name, args, res: events.append(("result", name, args, res)),
                                  model="test-model", provider="test-provider", tools_override=[])
 
                     self.assertTrue(result["ok"])
                     self.assertEqual(len(sent_contents), len(streams))
                     self.assertIn(reason or "Complete.", result["content"])
+                    self.assertEqual(events, [event for entry in result["tool_calls_history"] for event in (
+                        ("call", entry["tool_name"], entry["arguments"]),
+                        ("result", entry["tool_name"], entry["arguments"], entry["result"]),
+                    )])
                     self.assertEqual(
                         [(entry["tool_name"], entry["result"]["result"]) for entry in result["tool_calls_history"]],
                         [(name, text) for _, name, text in expected],

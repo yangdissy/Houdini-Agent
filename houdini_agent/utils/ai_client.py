@@ -1010,6 +1010,55 @@ class AIClient:
         return None
 
     @staticmethod
+    def _record_tool_receipt(history, on_call, on_result, name, args, result, *, call_id=None, log_failure=False):
+        """Publish one already executed result, including the tail after a loop breaker."""
+        if on_call:
+            on_call(name, args)
+        entry = {"tool_call_id": call_id} if call_id is not None else {}
+        entry.update(tool_name=name, arguments=args, result=result)
+        history.append(entry)
+        if log_failure and not result.get('success'):
+            print(f"[AI Client] ⚠️ 工具执行失败: {name}")
+            print(f"[AI Client]   错误详情: {result.get('error', '未知错误')[:200]}")
+        if on_result:
+            on_result(name, args, result)
+
+    def _tool_loop_feedback(self, tracker, tool_name, arguments, mode=""):
+        """Observe once. Both transports use the same breaker and guidance."""
+        repeat, window, consecutive = tracker.observe(tool_name, arguments)
+        reason = self._tool_loop_abort_reason(tool_name, repeat, window, consecutive)
+        if reason is not None:
+            print(f"[AI Client] ⛔ {mode}循环检测硬熔断：{tool_name}"
+                  f"（连续相同 {repeat} 次 / 窗口内 {window} 次 / 同工具 {consecutive} 次）")
+            return reason, ""
+        hint = ""
+        if repeat >= _LOOP_SOFT_HINT_THRESHOLD:
+            print(f"[AI Client] ⚠️ {mode}循环检测：{tool_name} 已连续 {repeat} 次相同调用，注入换策略提示")
+            hint = (
+                f"[循环检测] 你已连续 {repeat} 次用相同参数调用 {tool_name}，"
+                "继续重试不会得到不同结果。请立即停止重试此工具，改用其他工具（如 search_node_types、"
+                "search_local_doc、execute_python）或直接向用户说明无法找到相关信息。"
+            )
+        elif consecutive >= _LOOP_SAME_TOOL_SOFT_HINT:
+            print(f"[AI Client] ⚠️ {mode}循环检测：{tool_name} 已连续 {consecutive} 次调用（参数在变），注入换策略提示")
+            # 区分查询类和写操作类工具，给不同的引导文案
+            if tool_name in self._loop_guidance_query_tools():
+                hint = (
+                    f"[循环检测] 你已连续 {consecutive} 次调用 {tool_name}（参数在变化但工具没换）。"
+                    "反复用不同参数查同一工具通常说明返回结果被截断或方向有误。"
+                    "请检查结果中的[分页提示]——若需看后续内容请用 offset 翻页，而非换 pattern 重试；"
+                    "或改用其他工具（如 search_node_types、search_local_doc、execute_python）。"
+                )
+            else:
+                hint = (
+                    f"[循环检测] 你已连续 {consecutive} 次调用 {tool_name}（参数在变化）。"
+                    "如果是批量操作（如连续设置多个节点参数），请继续但注意效率；"
+                    "若是在反复尝试同一操作却得不到预期结果，请检查参数值是否正确、"
+                    "节点路径是否存在，或改用 execute_python 一次性完成批量操作。"
+                )
+        return None, hint
+
+    @staticmethod
     def _missing_write_tool_correction(content: str, exposed_names: set) -> Optional[str]:
         """纠正模型在场景写工具已暴露时错误声称缺少修改能力。"""
         text = content or ""
@@ -3960,7 +4009,6 @@ class AIClient:
                 else:
                     consecutive_fully_cached_rounds = 0
 
-                should_break_tool_limit = False
                 _loop_abort_reason = None  # 非 None 表示因循环检测硬熔断
                 _viewport_messages = []
                 for i, (tool_id, tool_name, arguments, _tc) in enumerate(parsed_calls):
@@ -3969,77 +4017,19 @@ class AIClient:
                         'error': '工具执行器返回索引越界'
                     }
                     _record_visual_result(visual_gate, capture, result, tool_name, tool_calls_history)
-                    # 防止死循环：检测重复工具调用
                     total_tool_calls += 1
-                    consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
-                        tool_name, arguments,
-                    )
-
-                    _loop_abort_reason = self._tool_loop_abort_reason(
-                        tool_name,
-                        consecutive_same_calls,
-                        _window_same_count,
-                        consecutive_same_tool,
-                    )
+                    _loop_abort_reason, hint = self._tool_loop_feedback(tool_loop_tracker, tool_name, arguments)
                     if _loop_abort_reason is not None:
-                        print(
-                            f"[AI Client] ⛔ 循环检测硬熔断：{tool_name}"
-                            f"（连续相同 {consecutive_same_calls} 次 / 窗口内 {_window_same_count} 次 / "
-                            f"同工具 {consecutive_same_tool} 次）"
-                        )
-                        should_break_tool_limit = True
                         break
-
-                    # ★ 循环检测软提示：连续相同调用或同工具连续调用达软阈值 → 注入换策略提示
-                    _loop_inject = False
-                    _loop_hint = ""
-                    if consecutive_same_calls >= _LOOP_SOFT_HINT_THRESHOLD:
-                        print(f"[AI Client] ⚠️ 循环检测：{tool_name} 已连续 {consecutive_same_calls} 次相同调用，注入换策略提示")
-                        _loop_hint = (
-                            f"\n\n[循环检测] 你已连续 {consecutive_same_calls} 次用相同参数调用 {tool_name}，"
-                            "继续重试不会得到不同结果。请立即停止重试此工具，改用其他工具（如 search_node_types、"
-                            "search_local_doc、execute_python）或直接向用户说明无法找到相关信息。"
-                        )
-                        _loop_inject = True
-                    elif consecutive_same_tool >= _LOOP_SAME_TOOL_SOFT_HINT:
-                        print(f"[AI Client] ⚠️ 循环检测：{tool_name} 已连续 {consecutive_same_tool} 次调用（参数在变），注入换策略提示")
-                        # 区分查询类和写操作类工具，给不同的引导文案
-                        if tool_name in self._loop_guidance_query_tools():
-                            _loop_hint = (
-                                f"\n\n[循环检测] 你已连续 {consecutive_same_tool} 次调用 {tool_name}（参数在变化但工具没换）。"
-                                "反复用不同参数查同一工具通常说明返回结果被截断或方向有误。"
-                                "请检查结果中的[分页提示]——若需看后续内容请用 offset 翻页，而非换 pattern 重试；"
-                                "或改用其他工具（如 search_node_types、search_local_doc、execute_python）。"
-                            )
-                        else:
-                            _loop_hint = (
-                                f"\n\n[循环检测] 你已连续 {consecutive_same_tool} 次调用 {tool_name}（参数在变化）。"
-                                "如果是批量操作（如连续设置多个节点参数），请继续但注意效率；"
-                                "若是在反复尝试同一操作却得不到预期结果，请检查参数值是否正确、"
-                                "节点路径是否存在，或改用 execute_python 一次性完成批量操作。"
-                            )
-                        _loop_inject = True
-
-                    if on_tool_call:
-                        on_tool_call(tool_name, arguments)
-
-                    tool_calls_history.append({
-                        'tool_call_id': tool_id,
-                        'tool_name': tool_name,
-                        'arguments': arguments,
-                        'result': result,
-                    })
-
-                    if on_tool_result:
-                        on_tool_result(tool_name, arguments, result)
-
+                    self._record_tool_receipt(tool_calls_history, on_tool_call, on_tool_result,
+                                              tool_name, arguments, result, call_id=tool_id)
                     result_content = self._compress_tool_result(tool_name, result)
 
                     if i < len(dedup_flags) and dedup_flags[i]:
                         result_content = f"[缓存] 本轮已用相同参数调用过此工具，以下是之前的结果（无需再次调用）:\n{result_content}"
 
-                    if _loop_inject:
-                        result_content += _loop_hint
+                    if hint:
+                        result_content += "\n\n" + hint
 
                     message = {
                         'role': 'tool',
@@ -4076,7 +4066,7 @@ class AIClient:
                     loop_stop_reason = 'no_progress'
                     break
 
-                if should_break_tool_limit:
+                if _loop_abort_reason is not None:
                     # 本轮工具已全部执行（含触发熔断的那个），必须如实回填结果，否则清洗会补"被中断"占位误导模型重做
                     for _j in range(i, len(parsed_calls)):
                         _tid, _tname, _targs, _ = parsed_calls[_j]
@@ -4084,11 +4074,8 @@ class AIClient:
                             'success': False,
                             'error': '工具执行器返回索引越界'
                         }
-                        if on_tool_call:
-                            on_tool_call(_tname, _targs)
-                        tool_calls_history.append({'tool_name': _tname, 'arguments': _targs, 'result': _res})
-                        if on_tool_result:
-                            on_tool_result(_tname, _targs, _res)
+                        self._record_tool_receipt(tool_calls_history, on_tool_call, on_tool_result,
+                                                  _tname, _targs, _res)
                         _append_working_message({
                             'role': 'tool',
                             'tool_call_id': _tid,
@@ -4797,7 +4784,6 @@ class AIClient:
             exec_results = execution['results_ordered']
 
             # 统一处理结果
-            should_break_limit = False
             _loop_abort_reason = None  # 非 None 表示因循环检测硬熔断
             for i, tc in enumerate(tool_calls):
                 tool_name = tc['name']
@@ -4806,87 +4792,23 @@ class AIClient:
                 _record_visual_result(visual_gate, capture, result, tool_name, tool_calls_history)
 
                 total_tool_calls += 1
-                consecutive_same_calls, _window_same_count, consecutive_same_tool = tool_loop_tracker.observe(
-                    tool_name, arguments,
-                )
-
-                _loop_abort_reason = self._tool_loop_abort_reason(
-                    tool_name,
-                    consecutive_same_calls,
-                    _window_same_count,
-                    consecutive_same_tool,
-                )
+                _loop_abort_reason, hint = self._tool_loop_feedback(tool_loop_tracker, tool_name, arguments, "JSON模式")
                 if _loop_abort_reason is not None:
-                    print(
-                        f"[AI Client] ⛔ JSON模式循环检测硬熔断：{tool_name}"
-                        f"（连续相同 {consecutive_same_calls} 次 / 窗口内 {_window_same_count} 次 / "
-                        f"同工具 {consecutive_same_tool} 次）"
-                    )
-                    should_break_limit = True
                     break
-
-                # ★ 循环检测软提示：连续相同调用或同工具连续调用达软阈值 → 注入换策略提示
-                _json_loop_hint = ""
-                if consecutive_same_calls >= _LOOP_SOFT_HINT_THRESHOLD:
-                    print(f"[AI Client] ⚠️ JSON模式循环检测：{tool_name} 已连续 {consecutive_same_calls} 次相同调用，注入换策略提示")
-                    _json_loop_hint = (
-                        f"[循环检测] 你已连续 {consecutive_same_calls} 次用相同参数调用 {tool_name}，"
-                        "继续重试不会得到不同结果。请立即停止重试此工具，改用其他工具（如 search_node_types、"
-                        "search_local_doc、execute_python）或直接向用户说明无法找到相关信息。"
-                    )
-                elif consecutive_same_tool >= _LOOP_SAME_TOOL_SOFT_HINT:
-                    print(f"[AI Client] ⚠️ JSON模式循环检测：{tool_name} 已连续 {consecutive_same_tool} 次调用（参数在变），注入换策略提示")
-                    # 区分查询类和写操作类工具，给不同的引导文案
-                    if tool_name in self._loop_guidance_query_tools():
-                        _json_loop_hint = (
-                            f"[循环检测] 你已连续 {consecutive_same_tool} 次调用 {tool_name}（参数在变化但工具没换）。"
-                            "反复用不同参数查同一工具通常说明返回结果被截断或方向有误。"
-                            "请检查结果中的[分页提示]——若需看后续内容请用 offset 翻页，而非换 pattern 重试；"
-                            "或改用其他工具（如 search_node_types、search_local_doc、execute_python）。"
-                        )
-                    else:
-                        _json_loop_hint = (
-                            f"[循环检测] 你已连续 {consecutive_same_tool} 次调用 {tool_name}（参数在变化）。"
-                            "如果是批量操作（如连续设置多个节点参数），请继续但注意效率；"
-                            "若是在反复尝试同一操作却得不到预期结果，请检查参数值是否正确、"
-                            "节点路径是否存在，或改用 execute_python 一次性完成批量操作。"
-                        )
-
-                if on_tool_call:
-                    on_tool_call(tool_name, arguments)
-
-                tool_calls_history.append({
-                    'tool_name': tool_name,
-                    'arguments': arguments,
-                    'result': result
-                })
-
-                if not result.get('success'):
-                    error_detail = result.get('error', '未知错误')
-                    print(f"[AI Client] ⚠️ 工具执行失败: {tool_name}")
-                    print(f"[AI Client]   错误详情: {error_detail[:200]}")
-
-                if on_tool_result:
-                    on_tool_result(tool_name, arguments, result)
-
+                self._record_tool_receipt(tool_calls_history, on_tool_call, on_tool_result,
+                                          tool_name, arguments, result, log_failure=True)
                 compressed = self._compress_tool_result(tool_name, result)
-                if result.get('success'):
-                    suffix = f"\n{_json_loop_hint}" if _json_loop_hint else ""
-                    tool_results.append(f"{tool_name}:{compressed}{suffix}")
-                else:
-                    suffix = f"\n{_json_loop_hint}" if _json_loop_hint else ""
-                    tool_results.append(f"{tool_name}:错误:{compressed}{suffix}")
+                suffix = f"\n{hint}" if hint else ""
+                error = "" if result.get("success") else "错误:"
+                tool_results.append(f"{tool_name}:{error}{compressed}{suffix}")
 
-            if should_break_limit:
+            if _loop_abort_reason is not None:
                 # 本轮工具已全部执行，如实记录剩余结果
                 for _j in range(i, len(tool_calls)):
                     _tname, _targs = tool_calls[_j]['name'], tool_calls[_j]['arguments']
                     _res = exec_results[_j]
-                    if on_tool_call:
-                        on_tool_call(_tname, _targs)
-                    tool_calls_history.append({'tool_name': _tname, 'arguments': _targs, 'result': _res})
-                    if on_tool_result:
-                        on_tool_result(_tname, _targs, _res)
+                    self._record_tool_receipt(tool_calls_history, on_tool_call, on_tool_result,
+                                              _tname, _targs, _res)
                 _abort_msg = _visual_final_text(visual_gate, tool_calls_history, _loop_abort_reason,
                                                 on_content if visual_gate is not None else None)
                 return {
