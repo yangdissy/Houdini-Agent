@@ -405,6 +405,7 @@ class ContextAssembly:
     history_rounds: List[List[Dict[str, Any]]] = field(default_factory=list)
     dynamic_sections: List[DynamicContextSection] = field(default_factory=list)
     summary_message: Optional[Dict[str, Any]] = None
+    operation_note: str = ""
 
     def suffix_messages(self) -> List[Dict[str, Any]]:
         return [msg for section in self.dynamic_sections for msg in section.messages]
@@ -558,6 +559,18 @@ def prune_context_assembly_to_token_target(
         section.messages.clear()
         total = count()
     return ContextPruneResult(removed, total, target_tokens)
+
+
+class InternalPrompt(dict):
+    """Mark a provider copy without transmitting private history fields."""
+
+
+def join_internal_rounds(rounds):
+    """Attach host continuations to their turn. User prose never identifies a prompt."""
+    for i in range(len(rounds) - 1, 0, -1):
+        first = rounds[i][0]
+        if first.get("role") == "user" and (first.get("_agent_internal") is True or isinstance(first, InternalPrompt)):
+            rounds[i - 1].extend(rounds.pop(i))
 
 
 def plan_context_rounds(

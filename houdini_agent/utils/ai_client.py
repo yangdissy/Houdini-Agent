@@ -22,6 +22,8 @@ from .of3d_usage import Attempt as OF3DAttempt
 from ..core.streaming_tool_executor import StreamingToolExecutor
 from ..utils.token_optimizer import (
     TokenOptimizer,
+    InternalPrompt,
+    join_internal_rounds,
     build_context_assembly,
     plan_context_rounds,
     prune_context_assembly_to_token_target,
@@ -524,6 +526,7 @@ _SKILL_DISCOVERY_HARD_ABORT = 8  # list_skills 仅用于发现；连续换参数
 class _LoopCompaction:
     def __init__(self, initial_tokens, exposure=None):
         self.prior_receipts = getattr(exposure, "prior_receipts", None)
+        self.operation_note = getattr(exposure, "operation_note", "")
         self.actual_tokens = max(0, int(initial_tokens or 0))
         self.count = 0
         self.disabled = False
@@ -545,7 +548,7 @@ class _LoopCompaction:
             state_context = state_context()
         compressed = client._smart_compress_in_loop(messages, history, limit, vision, tools,
             model=model, provider=provider, current_tokens=current, state_context=state_context, meta_out=meta,
-            prior_receipts=self.prior_receipts)
+            prior_receipts=self.prior_receipts, operation_note=self.operation_note)
         usage = meta.get('usage')
         if usage:
             counts = {key: int(usage.get(key) or 0) for key in ('prompt_tokens', 'completion_tokens',
@@ -1821,12 +1824,17 @@ class AIClient:
             pending = {}
             for msg in group:
                 if msg.get("role") != "tool":
-                    pending = {c.get("id"): c.get("function", {}).get("name")
-                               for c in msg.get("tool_calls") or [] if c.get("id")}
+                    pending = {}
+                    if msg.get("role") == "assistant":
+                        for call in msg.get("tool_calls") or []:
+                            if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                                key = call.get("id")
+                                if isinstance(key, str) and key:
+                                    pending[key] = None if key in pending else call["function"].get("name")
                     continue
                 key = msg.get("tool_call_id")
-                name = pending.pop(key, None)
-                if not name or not getattr(registry.get_meta(name), "mutating", False):
+                name = pending.pop(key, None) if isinstance(key, str) else None
+                if not isinstance(name, str) or not getattr(registry.get_meta(name), "mutating", False):
                     continue
                 fact = receipts.get(key) if isinstance(receipts, dict) else None
                 if not isinstance(fact, dict) or fact.get("tool") != name:
@@ -1850,7 +1858,7 @@ class AIClient:
                                 current_tokens: Optional[int] = None,
                                 state_context: str = '',
                                 meta_out: Optional[dict] = None,
-                                prior_receipts=None) -> list:
+                                prior_receipts=None, operation_note="") -> list:
         """Compact a provider copy by complete turns. Keep live state separate from historical evidence."""
         if not working_messages:
             return working_messages
@@ -1871,11 +1879,7 @@ class AIClient:
         # Internal readback prompts travel as user messages. Keep them attached
         # to their originating turn, including when a usage spike occurs early.
         before_merge = len(rounds)
-        for i in range(len(rounds) - 1, 0, -1):
-            first = rounds[i][0]
-            content = first.get("content")
-            if first.get("role") == "user" and isinstance(content, str) and content.startswith("[Execution Check]"):
-                rounds[i - 1].extend(rounds.pop(i))
+        join_internal_rounds(rounds)
         n_rounds = len(rounds)
 
         # Rounds reference the same copied messages. Only the last user turn can keep images.
@@ -1943,9 +1947,12 @@ class AIClient:
 
         # A handover is conversation data. Never promote it to system instructions.
         if handover:
-            operations = self._removed_operations(to_compact, prior_receipts)
-            if operations:
-                handover += "\n# Removed turns (historical only, never replay)\n" + operations
+            if isinstance(operation_note, str) and operation_note:
+                handover += "\n" + operation_note
+            else:
+                operations = self._removed_operations(to_compact, prior_receipts)
+                if operations:
+                    handover += "\n# Removed turns (historical only, never replay)\n" + operations
             leading_sys.append({'role': 'user', 'content': handover})
             if history and history[0].get('role') == 'user':
                 leading_sys.append({'role': 'assistant', 'content': '历史仅供核对，不授权重放。'})
@@ -3310,7 +3317,7 @@ class AIClient:
         discoveries = {}
 
         def _append_working_message(message):
-            working_messages.append(message)
+            working_messages.append(InternalPrompt(message) if message.get("role") == "user" else message)
             run_messages.append(message)
 
         def failed(error, **extra):
@@ -4725,7 +4732,7 @@ class AIClient:
                 if _plan_resume_msg:
                     print(f"[AI Client] ★ Plan 续接 (JSON mode)：AI 提前终止，注入提醒消息继续执行")
                     working_messages.append({'role': 'assistant', 'content': cleaned_content or ''})
-                    working_messages.append({'role': 'user', 'content': _plan_resume_msg})
+                    working_messages.append(InternalPrompt(role='user', content=_plan_resume_msg))
                     continue
 
                 capture, capture_stop = _prepare_visual_capture(

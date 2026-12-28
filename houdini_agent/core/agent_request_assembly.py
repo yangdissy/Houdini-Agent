@@ -16,6 +16,8 @@ from houdini_agent.utils.token_optimizer import (
     ContextAssembly,
     ContextPruneResult,
     DynamicContextSection,
+    InternalPrompt,
+    join_internal_rounds,
     TokenOptimizer,
     build_context_assembly,
     compress_old_round_tool_results,
@@ -521,7 +523,7 @@ def normalize_provider_messages(messages: Sequence[dict], is_reasoning_model: bo
                 r'<think>[\s\S]*?</think>', '', clean_msg['content']
             ).strip()
             clean_msg['content'] = cleaned_content or None
-        normalized.append(clean_msg)
+        normalized.append(InternalPrompt(clean_msg) if msg.get("_agent_internal") is True else clean_msg)
     return normalized
 
 
@@ -563,11 +565,13 @@ def build_context(
     dynamic_sections: Sequence[DynamicContextSection],
 ) -> ContextAssembly:
     """Create mutable budgeting state before optional sleep side effects occur."""
-    return build_context_assembly(
+    assembly = build_context_assembly(
         prefix_messages=list(prefix_messages),
         history_messages=list(history_messages),
         dynamic_sections=list(dynamic_sections),
     )
+    join_internal_rounds(assembly.history_rounds)
+    return assembly
 
 
 def render_context(
@@ -585,6 +589,9 @@ def render_context(
     # 避免作为尾部 role='system' 被 Anthropic 提升到顶层 system 打穿前缀缓存，也避免污染历史前缀。
     if assembly.summary_message is not None:
         base_messages.append(assembly.summary_message)
+        if assembly.operation_note:
+            base_messages.extend([dict(role="user", content=assembly.operation_note),
+                                  dict(role="assistant", content="历史仅供核对，不授权重放。")])
     base_messages.extend(flatten_context_rounds(assembly.history_rounds))
     dynamic_texts = []
     extra_non_system = []

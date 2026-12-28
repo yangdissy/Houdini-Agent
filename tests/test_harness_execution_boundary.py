@@ -1152,23 +1152,28 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
 
         actual = _get_encoding("offline") is not None
         for trigger in ("none", "natural", 2, 3):
-            tab, request, _ = self._idle_input("", True)
-            sid = tab._session_id
-            history = tab._agent_history
-            tab._cached_prompt_no_think = build_budgeted_system_prompt(False, True).prompt
-            tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
-            tab._agent_response = tab._current_response = None
-            tab._agent_token_stats = tab._token_stats = Counter()
-            tab._finish_run_output = Mock(return_value=True)
-            tab._add_tool_result = tab._on_content_with_limit = tab._on_append_content = Mock()
-            tab._update_token_stats_display = tab._update_context_stats = tab._maybe_generate_title = Mock()
-            tab.model_combo = Mock()
-            tab.model_combo.currentText.return_value = "offline"
-            tab._set_running = tab._append_harness_trace_records = Mock()
-            tab._auto_save_cache = True
-            root = Path(tab._cache_dir)
-            tab._save_session_workspace = lambda: save_workspace(
-                root, {sid: SessionState.from_legacy_dict(sid, tab._sessions[sid])}, [(sid, "A")], sid)
+            def prepare():
+                tab, request, _ = self._idle_input("", True)
+                sid = tab._session_id
+                history = tab._agent_history
+                tab._cached_prompt_no_think = build_budgeted_system_prompt(False, True).prompt
+                tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
+                tab._agent_response = tab._current_response = None
+                tab._agent_token_stats = tab._token_stats = Counter()
+                tab._finish_run_output = Mock(return_value=True)
+                tab._add_tool_result = tab._on_content_with_limit = tab._on_append_content = Mock()
+                tab._update_token_stats_display = tab._update_context_stats = tab._maybe_generate_title = Mock()
+                tab.model_combo = Mock()
+                tab.model_combo.currentText.return_value = "offline"
+                tab._set_running = tab._append_harness_trace_records = Mock()
+                tab._auto_save_cache = True
+                root = Path(tab._cache_dir)
+                tab._save_session_workspace = lambda: save_workspace(
+                    root, {sid: SessionState.from_legacy_dict(sid, tab._sessions[sid])}, [(sid, "A")], sid)
+
+                return tab, request, sid, history, root
+
+            tab, request, sid, history, root = prepare()
             host, parent, a, b = self._wire_scene(tab, "/obj/geo1", "null1", "null2")
             parent.children.side_effect = lambda: [a, b][:parent.createNode.call_count]
             dispatch = tab._execute_tool_in_main_thread.side_effect
@@ -1208,6 +1213,11 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     cost = api._estimate_messages_tokens(packet["messages"], packet["tools"])
                     self.assertLessEqual(cost, limit)
                     self.assertFalse(any("_operation" in m or "_agent_internal" in m for m in packet["messages"]))
+                    if prefix.startswith("next"):
+                        lines = "\n".join(str(m.get("content", "")) for m in packet["messages"])
+                        self.assertEqual(lines.count("#1 create_nodes_batch call=originalwrite verified request_ref=" + "a" * 32), 1)
+                        self.assertEqual(lines.count("#2 create_nodes_batch call=secondwrite not_started"), 1)
+                        self.assertNotIn("secondwrite verified", lines)
                     packets.append(cost)
                     return iter(streams[len(packets) - 1])
                 api.chat_stream = send
@@ -1217,6 +1227,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 request(text, existing=True, runner=run, options=dict(context_limit=limit))
                 result = tab._pending_terminal_events.queue[0][2]
                 self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(len(packets), len(streams))
                 tab._on_agent_done(result)
                 tab._pending_terminal_events.get_nowait()
                 record = load_restore_plan(root).sessions[0][2]
@@ -1296,6 +1307,33 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 cold._sessions[sid]["writes_paused"] = True
                 cold._retry_last_request()
                 self.assertTrue(cold._sessions[sid]["writes_paused"])
+
+                for prefix in ("next47", "next48"):
+                    tab, request, sid, history, root = prepare()
+                    history.extend(record.conversation_history)
+                    old = list(history)
+                    tab._retry_last_request()
+                    tab._start_agent_run.assert_not_called()
+                    api = object.__new__(AIClient)
+                    api._stop_event = threading.Event()
+                    api._tool_executor = tab._execute_tool_with_todo
+                    result, record = turn("继续", prefix, wired, 8192)
+                    self.assertEqual(history[:len(old)], old)
+                    self.assertNotIn("Historical only", str(history))
+                    calls.extend([prefix + "find", prefix + "write"])
+                    self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], calls)
+                    self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], calls)
+                    tab._request_tool_confirmation.assert_not_called()
+                    tab._execute_tool_in_main_thread.assert_not_called()
+                    self.assertEqual(parent.createNode.call_count, 2)
+                    b.setInput.assert_not_called()
+
+                fresh, issue, _ = self._idle_input("继续", True)
+                fresh._on_send()
+                fresh._agent_session_id = fresh._session_id
+                issue("继续", existing=True, options=dict(context_limit=8192))
+                self.assertNotIn("a" * 32, str(fresh._offline_payload.messages))
+                self.assertFalse(fresh._tool_exposure.prior_receipts)
 
     def test_existing_pair_cannot_reuse_creation_scope(self):
         from itertools import product

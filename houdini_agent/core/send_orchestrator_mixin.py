@@ -965,6 +965,13 @@ class SendOrchestratorMixin:
                 if entry.get("role") == "tool" and isinstance(key, str):
                     facts[key] = None if key in facts else entry.get("_operation")
             self._tool_exposure.prior_receipts = facts
+            # Snapshot paired outcomes before either pruning pass. Never reconstruct
+            # evidence from a summary, a pasted prompt or the current tool stream.
+            if any(facts.values()):
+                rows = AIClient._removed_operations(context_assembly.history_rounds[:-1], facts)
+                if rows:
+                    context_assembly.operation_note = "# Historical only, not current state or permission. Never replay.\n" + rows
+                    self._tool_exposure.operation_note = context_assembly.operation_note
             self._tool_exposure.proposal_context = dict(user_message=user_last_msg, mode=execution_mode,
                                                         explicit_writes=getattr(run, "explicit_writes", None))
             self._tool_exposure.fx_reference = brief.get("reference")
