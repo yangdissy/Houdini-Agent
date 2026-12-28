@@ -2262,6 +2262,108 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 tab._execute_tool_in_main_thread.assert_called_once_with(name, good)
                 self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
 
+    def test_single_create_receipts_block_replay_in_both_transports(self):
+        import json
+        from itertools import product
+        from tests.test_ai_client_thinking import AIClientThinkingHintTest
+        from houdini_agent.utils.mcp import client
+
+        name = "create_node"
+        args = dict(node_type="box", node_name="box1", parent_path="/obj/geo1")
+        for native, confirm in product((True, False), repeat=2):
+            text = "请在 /obj/geo1 创建一个名为 box1 的 Box 节点。"
+            tab, request, _ = self._idle_input(text, confirm)
+            tab._on_send()
+            tab._agent_session_id = tab._session_id
+            request(text, existing=True)
+            tab._start_agent_run.reset_mock()
+            host, parent, a, b = self._wire_scene(tab, "/obj/geo1", "box1", "box2")
+            live = []
+            parent.children.side_effect = lambda: list(live)
+            def create(*args, **kwargs):
+                live.append(a)
+                return a
+
+            parent.createNode.side_effect = create
+            host.undos.performUndo.side_effect = lambda: bool(live.pop())
+            host.sopNodeTypeCategory.return_value = parent.childTypeCategory.return_value
+            for node in (a, b):
+                node.type.return_value.name.return_value = "box"
+                node.parent.return_value = parent
+
+            def call(key, tool, payload):
+                if native:
+                    return list(self._model_call(key, tool, **payload))
+                body = json.dumps(dict(tool=tool, args=payload))
+                return [dict(type="content", content="```json\n" + body + "\n```"), dict(type="done", usage={})]
+
+            api = AIClientThinkingHintTest._loop_client([
+                call("find", "search_tool_contracts", dict(query=name, load=True, limit=1)),
+                call("first", name, args), call("second", name, args),
+                [dict(type="content", content="Review."), dict(type="done", usage={})]])
+            del api._get_streaming_tool_executor
+            api._tool_executor = tab._execute_tool_with_todo
+            run = api.agent_loop_stream if native else api.agent_loop_json_mode
+            payload = tab._offline_payload
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch("houdini_agent.utils.fx_versions.records", return_value={}):
+                result = run(messages=payload.messages, tools_override=payload.tools,
+                             tool_exposure=tab._tool_exposure, model="offline", provider="offline",
+                             context_limit=64000, max_iterations=5)
+            history = result["tool_calls_history"]
+            self.assertTrue(result["ok"])
+            self.assertEqual([c["tool_name"] for c in history], ["search_tool_contracts", name, name])
+            self.assertEqual(history[1]["result"]["verification"]["status"], "verified")
+            blocked = history[2]["result"]
+            self.assertEqual(blocked["error_code"], "write_replay_blocked")
+            self.assertEqual(blocked["previous_write_status"], "executed")
+            self.assertEqual(blocked["execution_stage"], "not_started")
+            if native:
+                self.assertEqual([m["tool_call_id"] for m in result["new_messages"] if m["role"] == "tool"],
+                                 ["find", "first", "second"])
+            self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+            self.assertEqual((parent.createNode.call_count, host.undos.group.call_count, len(live)), (1, 1, 1))
+            tab._agent_session_id = None
+            tab._retry_last_request()
+            tab._start_agent_run.assert_not_called()
+            tab._agent_session_id = tab._session_id
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch("houdini_agent.utils.fx_versions.records", return_value={}):
+                request("请对场景执行一次 Undo。")
+                self.assertTrue(tab._tool_exposure.load("undo_redo", limit=1)["success"])
+                self.assertTrue(tab._execute_tool_with_todo("undo_redo", action="undo")["success"])
+                self.assertEqual(live, [])
+                request(text)
+                self.assertTrue(tab._tool_exposure.load(name, limit=1)["success"])
+                self.assertTrue(tab._execute_tool_with_todo(name, **args)["success"])
+                self.assertEqual((parent.createNode.call_count, host.undos.group.call_count, len(live)), (2, 2, 1))
+
+    def test_create_replay_respects_multiplicity_and_execution_status(self):
+        name, args = "create_node", dict(node_type="null", parent_path="/obj/geo1")
+        for confirm in (False, True):
+            for text in ("Create two Null nodes", "Create a null and a null", "请创建两个 Null 节点", "创建一个空节点和一个空节点"):
+                tab, request, load = self._idle_input(text, confirm)
+                tab._agent_session_id = tab._session_id
+                request(text)
+                self.assertTrue(load(name)["success"])
+                tab._execute_tool_in_main_thread.return_value = dict(success=True)
+                for _ in range(2):
+                    self.assertTrue(tab._execute_tool_with_todo(name, **args)["success"], text)
+                self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+            tab, request, load = self._idle_input("Create a Null node", confirm)
+            tab._agent_session_id = tab._session_id
+            request("Create a Null node")
+            self.assertTrue(load(name)["success"])
+            tab._execute_tool_in_main_thread.side_effect = [
+                dict(success=False, execution_stage="not_started", error="busy"),
+                dict(success=False, scene_consistency="unknown", error="interrupted")]
+            run = tab._execute_tool_with_todo
+            self.assertFalse(run(name, **args)["success"])
+            self.assertFalse(run(name, **args)["success"])
+            blocked = run(name, parameters={}, **args)
+            self.assertEqual(blocked["previous_write_status"], "unknown")
+            self.assertEqual(tab._execute_tool_in_main_thread.call_count, 2)
+
     def test_equivalent_network_writes_keep_both_receipts_without_replay(self):
         from unittest.mock import Mock
         from tests.test_ai_client_thinking import AIClientThinkingHintTest

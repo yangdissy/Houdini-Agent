@@ -49,8 +49,14 @@ def build_tool_retry_key(tool_name: str, args: Optional[Dict[str, Any]]) -> str:
     return f"{tool_name}:{digest}"
 
 
-def _network_write_key(name, args):
+def _network_write_key(name, args, context):
     """Match adapter semantics across model rounds, independently of call and batch-local ids."""
+    if name == "create_node":
+        from .turn_constraints import single_node_creation
+        if context.get("mode") == "agent" and single_node_creation(context.get("user_message") or ""):
+            return build_tool_retry_key(name, (args.get("parent_path"), args.get("node_type"),
+                                               args.get("node_name") or None, args.get("parameters") or {}))
+        return None
     if name == "connect_nodes":
         return build_tool_retry_key(name, {field: args.get(field, 0) for field in (
             "from_path", "to_path", "input_index", "output_index")})
@@ -844,7 +850,7 @@ class GovernedToolExecutor:
 
         # Only an actual scene read releases the inspection requirement. An identical
         # partial batch remains unsafe to replay for the rest of the run.
-        write_key = _network_write_key(tool_name, exec_args)
+        write_key = _network_write_key(tool_name, exec_args, context)
         batch_key = write_key if tool_name == "create_nodes_batch" else None
         if tool_name == "batch_set_parameters":
             batch_key = build_tool_retry_key(tool_name, {

@@ -841,9 +841,25 @@ def _creation_count(command):
         return (number if number.isdecimal() else "2"), kind
 
 
-def _independent_creation(text, *, plural=False):
+def _creation_command(text):
     visible = _NAME.sub(r"\1target", _PATH.sub(" target ", text))
-    command = " ".join(visible.split()).rstrip(".!。！")
+    return " ".join(visible.split()).rstrip(".!。！")
+
+
+def single_node_creation(text):
+    """Limit replay protection to a single requested object, not a network or list."""
+    command = _creation_command(text)
+    if re.search(r"和|与|及|并|另|再", command):
+        return False
+    return bool(re.fullmatch(
+        rf"(?:please )?(?:create|add|make|build) (?:{_NODE_ITEM}|1 {_NODE_NOUN})(?: (?:in|under|at) target)?|"
+        r"(?:请)?(?:帮我)?(?:在 target (?:下|中)?\s*)?(?:创建|新建)\s*(?:一|1)\s*个\s*"
+        r"(?:名为\s*target\s*的?\s*)?(?:[a-z_]\w*|[\u4e00-\u9fff]+)\s*(?:节点)?",
+        command, re.I | re.ASCII))
+
+
+def _independent_creation(text, *, plural=False):
+    command = _creation_command(text)
     count = _creation_count(re.sub(r" (?:in|under|at) target$", "", command.lower()))
     if plural and count and count[0].lstrip("0") in ("", "1"):
         return False
