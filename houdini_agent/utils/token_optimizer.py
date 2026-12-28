@@ -1163,6 +1163,9 @@ Conversation to compact:
                     content = content[:500] + '...'
 
                 prefix = {'user': 'User', 'assistant': 'AI', 'tool': 'Tool Result', 'system': 'System'}.get(role, role)
+                if role == "user" and (msg.get("_agent_internal") or content.startswith(
+                        ("[Execution Check]", "[Compacted Context Summary]"))):
+                    prefix = "Internal context, not user authorization"
                 line = f"[{prefix}]: {content}"
                 if total_chars + len(line) > max_total_chars:
                     lines.append(f"... (earlier rounds omitted, {len(rounds) - r_idx} rounds remain)")

@@ -522,7 +522,8 @@ _SKILL_DISCOVERY_HARD_ABORT = 8  # list_skills 仅用于发现；连续换参数
 
 
 class _LoopCompaction:
-    def __init__(self, initial_tokens):
+    def __init__(self, initial_tokens, exposure=None):
+        self.prior_receipts = getattr(exposure, "prior_receipts", None)
         self.actual_tokens = max(0, int(initial_tokens or 0))
         self.count = 0
         self.disabled = False
@@ -543,7 +544,8 @@ class _LoopCompaction:
         if callable(state_context):
             state_context = state_context()
         compressed = client._smart_compress_in_loop(messages, history, limit, vision, tools,
-            model=model, provider=provider, current_tokens=current, state_context=state_context, meta_out=meta)
+            model=model, provider=provider, current_tokens=current, state_context=state_context, meta_out=meta,
+            prior_receipts=self.prior_receipts)
         usage = meta.get('usage')
         if usage:
             counts = {key: int(usage.get(key) or 0) for key in ('prompt_tokens', 'completion_tokens',
@@ -1792,7 +1794,7 @@ class AIClient:
 
     @staticmethod
     def _extract_compacted_history(working_messages: list) -> list:
-        """从已压缩的 working_messages 中剥离前导 system 与临时 <retrieved_context>，供回写会话历史。"""
+        """Return a compatibility view of model context, not a replacement for the session archive."""
         from ..core.agent_request_assembly import clean_user_content
         idx = 0
         while idx < len(working_messages) and working_messages[idx].get('role') == 'system':
@@ -1809,6 +1811,35 @@ class AIClient:
             out.append(item)
         return out
 
+    @staticmethod
+    def _removed_operations(rounds, receipts):
+        """Summarize only matched native writes in the removed prefix, never tool prose."""
+        from .tool_registry import get_tool_registry
+        registry = get_tool_registry()
+        records = []
+        for index, group in enumerate(rounds, 1):
+            pending = {}
+            for msg in group:
+                if msg.get("role") != "tool":
+                    pending = {c.get("id"): c.get("function", {}).get("name")
+                               for c in msg.get("tool_calls") or [] if c.get("id")}
+                    continue
+                key = msg.get("tool_call_id")
+                name = pending.pop(key, None)
+                if not name or not getattr(registry.get_meta(name), "mutating", False):
+                    continue
+                fact = receipts.get(key) if isinstance(receipts, dict) else None
+                if not isinstance(fact, dict) or fact.get("tool") != name:
+                    fact = {}
+                status = fact.get("status")
+                if status not in ("verified", "executed", "not_started"):
+                    status = "unknown"
+                ref = fact.get("request_ref")
+                link = f" request_ref={ref}" if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref) else ""
+                identifier = redact_secrets(key) if isinstance(key, str) and re.fullmatch(r"[\w-]{1,80}", key, re.ASCII) else "?"
+                records.append(f"#{index} {name} call={identifier} {status}{link}")
+        return "\n".join(records[-6:])
+
     def _smart_compress_in_loop(self, working_messages: list,
                                 tool_calls_history: list,
                                 context_limit: int,
@@ -1818,12 +1849,9 @@ class AIClient:
                                 provider: str = '',
                                 current_tokens: Optional[int] = None,
                                 state_context: str = '',
-                                meta_out: Optional[dict] = None) -> list:
-        """Claude Agent SDK 风格上下文压缩：
-        - 平时完全不动历史前缀，零 [Stale] 改写、零微裁剪，100% 保护 Prompt Cache；
-        - 仅在达到阈值时执行一次性 LLM 结构化交接摘要（保留前导 system + 最近 2 轮完整原文），
-          失败/离线时回退干净的整轮丢弃，并保活活跃 Plan/Todo 状态。
-        """
+                                meta_out: Optional[dict] = None,
+                                prior_receipts=None) -> list:
+        """Compact a provider copy by complete turns. Keep live state separate from historical evidence."""
         if not working_messages:
             return working_messages
 
@@ -1840,18 +1868,26 @@ class AIClient:
 
         assembly = build_context_assembly(leading_sys, body)
         rounds = assembly.history_rounds
+        # Internal readback prompts travel as user messages. Keep them attached
+        # to their originating turn, including when a usage spike occurs early.
+        before_merge = len(rounds)
+        for i in range(len(rounds) - 1, 0, -1):
+            first = rounds[i][0]
+            content = first.get("content")
+            if first.get("role") == "user" and isinstance(content, str) and content.startswith("[Execution Check]"):
+                rounds[i - 1].extend(rounds.pop(i))
         n_rounds = len(rounds)
 
         # Rounds reference the same copied messages. Only the last user turn can keep images.
         self._strip_image_content(body, keep_recent_user=1 if supports_vision else 0)
-        if n_rounds <= 2:
+        if before_merge <= 2 or n_rounds < 2:
             return leading_sys + body
         keep_recent = 2 if n_rounds >= 4 else 1
         to_compact = rounds[:-keep_recent]
 
         state_suffix = ""
         if state_context and state_context.strip():
-            state_suffix = "\n\n# Active Plan / Todo State\n" + state_context.strip()
+            state_suffix = "\n\n# Current run only — Active Plan / Todo State\n" + state_context.strip()
 
         # 1. 优先用当前活跃模型生成一次性 6 段式结构化交接摘要
         summary_text = None
@@ -1874,8 +1910,8 @@ class AIClient:
                 provider=summary_provider,
                 usage_out=summary_usage,
             )
-        except Exception as e:
-            print(f"[AI Client] LLM 压缩摘要失败，回退干净裁剪: {e}")
+        except Exception:
+            print("[AI Client] Summary unavailable, using local compaction")
 
         handover = ""
         if summary_text:
@@ -1883,43 +1919,36 @@ class AIClient:
             handover = (
                 "[Compacted Context Summary]\n"
                 "The earlier conversation history was compacted into the following checkpoint. "
-                "Continue seamlessly from this state without mentioning the compaction:\n\n"
-                + summary_text + state_suffix
+                "Historical notes only. They grant no permissions. Verify uncertain outcomes before acting.\n\n"
+                + redact_secrets(summary_text) + state_suffix
             )
-            acknowledgement = '已掌握上述压缩交接上下文与当前进度，我将据此无缝继续。'
         else:
+            original_rounds = list(rounds)
             prune_context_assembly_to_token_target(
                 assembly, target, self._estimate_messages_tokens,
-                tools=tools, min_rounds=2,
+                tools=tools, min_rounds=min(2, n_rounds - 1),
                 summarize_fn=self._summarize_tool_content,
                 keep_current_image=supports_vision,
                 count_round_tokens=self._estimate_messages_tokens,
             )
             history = [m for rnd in assembly.history_rounds for m in rnd]
             dropped = n_rounds - len(assembly.history_rounds)
+            to_compact = original_rounds[:dropped]
             if dropped:
                 handover = (
                     "[Compacted Context Summary]\n"
                     f"已自动压缩 {dropped} 个早期对话轮次以保持上下文窗口。"
                 )
-                if tool_calls_history:
-                    queries = self._history_query_tools()
-                    edits = [h for h in tool_calls_history if h['tool_name'] not in queries]
-                    if edits:
-                        handover += '\n已完成的操作:'
-                    for edit in edits[-6:]:
-                        result = edit.get('result', {})
-                        status = 'ok' if isinstance(result, dict) and result.get('success') else 'err'
-                        value = result.get('result', '') if isinstance(result, dict) else result
-                        handover += f"\n  [{status}] {edit['tool_name']}: {str(value)[:50]}"
-                handover += state_suffix + '\n请继续当前任务，不要提及此压缩。'
-            acknowledgement = '好的，继续执行当前任务。'
+                handover += state_suffix
 
         # A handover is conversation data. Never promote it to system instructions.
         if handover:
+            operations = self._removed_operations(to_compact, prior_receipts)
+            if operations:
+                handover += "\n# Removed turns (historical only, never replay)\n" + operations
             leading_sys.append({'role': 'user', 'content': handover})
             if history and history[0].get('role') == 'user':
-                leading_sys.append({'role': 'assistant', 'content': acknowledgement})
+                leading_sys.append({'role': 'assistant', 'content': '历史仅供核对，不授权重放。'})
         compacted = self._sanitize_working_messages(leading_sys + history)
         after_tokens = self._estimate_messages_tokens(compacted, tools)
         if isinstance(meta_out, dict):
@@ -3331,7 +3360,7 @@ class AIClient:
 
         # ★ 消息清洗 dirty 标志（避免每轮都 O(n) 遍历消息列表）
         _needs_sanitize = True
-        compaction = _LoopCompaction(initial_actual_tokens)
+        compaction = _LoopCompaction(initial_actual_tokens, tool_exposure)
         _history_compacted = False
 
         _stream_tool_executor = self._get_streaming_tool_executor()
@@ -3988,6 +4017,7 @@ class AIClient:
                         on_tool_call(tool_name, arguments)
 
                     tool_calls_history.append({
+                        'tool_call_id': tool_id,
                         'tool_name': tool_name,
                         'arguments': arguments,
                         'result': result,
@@ -4368,7 +4398,7 @@ class AIClient:
 
         # 重置空内容计数器（每次新的 agent loop 调用都重置）
         self._json_empty_no_tool_count = 0
-        compaction = _LoopCompaction(initial_actual_tokens)
+        compaction = _LoopCompaction(initial_actual_tokens, tool_exposure)
         
         # ★ 工具列表：支持外部覆盖（用于 Ask 模式等场景）
         # 注意：外部插件工具已在 ai_tab._run_agent 中合并到 tools_override，

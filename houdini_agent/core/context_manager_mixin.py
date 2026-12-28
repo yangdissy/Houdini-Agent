@@ -216,6 +216,11 @@ class ContextManagerMixin:
                 self._addStatus.emit(f"Note: {reason}")
             return
 
+        # Native call chains are an audit record. Automatic trimming for these
+        # sessions runs on the request copy, including after a cold restore.
+        if any(m.get("tool_calls") or m.get("tool_call_id") for m in history):
+            return
+
         self._append_session_diagnostics_records([
             {
                 'event_type': 'context_compress',

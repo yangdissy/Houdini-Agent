@@ -24,13 +24,47 @@ def run_admission_closed(tab):
             or getattr(tab, '_host_recovery_required', False) is True)
 
 
-def _history_message(message):
+def _history_message(message, calls=None):
     clean = message.copy()
     clean.pop("reasoning_content", None)
     clean.pop("thinking_blocks", None)
+    clean.pop("_operation", None)
+    if clean.get("role") == "user":
+        # Prompts generated inside a run are never new submissions.
+        clean["_agent_internal"] = True
+    if clean.get("role") == "tool" and calls:
+        fact = calls.get(clean.get("tool_call_id"))
+        if fact:
+            clean["_operation"] = fact
     if clean.get("role") == "assistant" and isinstance(clean.get("content"), str):
         clean["content"] = strip_memory_usage(clean["content"]).strip()
     return clean
+
+
+def _operation_facts(calls):
+    """Keep typed outcomes locally. Tool text is not a reliable receipt."""
+    from .turn_constraints import write_receipt_status
+    from ..utils.tool_registry import get_tool_registry
+    facts = {}
+    for call in calls:
+        key, result = call.get("tool_call_id"), call.get("result")
+        if not isinstance(key, str) or not key or not isinstance(result, dict):
+            continue
+        if not getattr(get_tool_registry().get_meta(call.get("tool_name")), "mutating", False):
+            continue
+        status = write_receipt_status(result)
+        check = result.get("verification")
+        if status == "executed" and isinstance(check, dict) and check.get("status") == "verified":
+            status = "verified"
+        fact = {"tool": call.get("tool_name"), "status": status}
+        receipt = result.get("operation_receipt")
+        ref = result.get("request_ref") or result.get("operation_id")
+        if isinstance(receipt, dict):
+            ref = receipt.get("request_ref") or receipt.get("operation_id") or ref
+        if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+            fact["request_ref"] = ref
+        facts[key] = None if key in facts else fact
+    return facts
 
 
 class RuntimeStateMixin:
@@ -462,24 +496,20 @@ class RuntimeStateMixin:
 
         tool_calls_history = result.get('tool_calls_history', [])
         new_messages = result.get('new_messages', [])
-        compacted_history = result.get('compacted_history')
-        if result.get('compacted') and isinstance(compacted_history, list) and compacted_history:
-            history[:] = []
-            for message in compacted_history:
-                if not isinstance(message, dict):
-                    continue
-                history.append(_history_message(message))
+        # The compacted view belongs to the provider, never the session archive.
+        if result.get('compacted'):
             target_sid = self._agent_session_id or self._session_id
             if target_sid == self._session_id:
                 self._ctx_anchor = None
                 self._ctx_ratio = 1.0
             if target_sid in getattr(self, '_sessions', {}):
                 self._sessions[target_sid]['context_anchor'] = None
-        elif new_messages:
+        if new_messages:
+            facts = _operation_facts(tool_calls_history)
             for message in new_messages:
                 if message is new_messages[-1] and message.get('role') == 'assistant' and not message.get('tool_calls'):
                     continue
-                history.append(_history_message(message))
+                history.append(_history_message(message, facts))
 
         final_content = result.get('final_content', '')
         if not final_content or not final_content.strip():
@@ -593,7 +623,7 @@ class RuntimeStateMixin:
                 if isinstance(rec, dict) and int(rec.get('input_tokens') or 0) > 0:
                     last_valid_rec = rec
                     break
-            if last_valid_rec is not None:
+            if last_valid_rec is not None and not result.get("compacted"):
                 rec_in = int(last_valid_rec.get('input_tokens') or 0)
                 rec_out = int(last_valid_rec.get('output_tokens') or 0)
                 rec_reason = int(last_valid_rec.get('reasoning_tokens') or 0)
@@ -755,7 +785,8 @@ class RuntimeStateMixin:
             # Keep only actual call/result messages, never a retry prompt,
             # an image injected as user text or an uncommitted final answer.
             history = self._agent_history if self._agent_history is not None else self._conversation_history
-            history.extend(_history_message(m) for m in error.get("new_messages", [])
+            facts = _operation_facts(error.get("tool_calls_history", []))
+            history.extend(_history_message(m, facts) for m in error.get("new_messages", [])
                            if m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")))
             status = error.get("write_status")
             progress = getattr(self, "_run_progress", None)

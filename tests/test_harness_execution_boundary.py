@@ -1130,6 +1130,167 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                 self.assertEqual(parent.createNode.call_count, 0 if case in presets else 2)
                 self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
 
+    def test_compaction_preserves_the_native_tool_record_across_reopen(self):
+        import threading
+        from collections import Counter
+        from pathlib import Path
+        from unittest.mock import Mock
+        from houdini_agent.core.agent_execution import execute_agent_request
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.core.session_state import SessionState
+        from houdini_agent.core.workspace_persistence import save_workspace, load_restore_plan
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.mcp import client, hou_core
+        from houdini_agent.utils.token_optimizer import LLMSummarizer, _get_encoding
+
+        actual = _get_encoding("offline") is not None
+        for trigger in ("none", "natural", 2, 3):
+            tab, request, _ = self._idle_input("", True)
+            sid = tab._session_id
+            history = tab._agent_history
+            tab._cached_prompt_no_think = build_budgeted_system_prompt(False, True).prompt
+            tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
+            tab._agent_response = tab._current_response = None
+            tab._agent_token_stats = tab._token_stats = Counter()
+            tab._finish_run_output = Mock(return_value=True)
+            tab._add_tool_result = tab._on_content_with_limit = tab._on_append_content = Mock()
+            tab._update_token_stats_display = tab._update_context_stats = tab._maybe_generate_title = Mock()
+            tab.model_combo = Mock()
+            tab.model_combo.currentText.return_value = "offline"
+            tab._set_running = tab._append_harness_trace_records = Mock()
+            tab._auto_save_cache = True
+            root = Path(tab._cache_dir)
+            tab._save_session_workspace = lambda: save_workspace(
+                root, {sid: SessionState.from_legacy_dict(sid, tab._sessions[sid])}, [(sid, "A")], sid)
+            host, parent, a, b = self._wire_scene(tab, "/obj/geo1", "null1", "null2")
+            parent.children.side_effect = lambda: [a, b][:parent.createNode.call_count]
+            dispatch = tab._execute_tool_in_main_thread.side_effect
+
+            def execute(name, args):
+                receipt = dispatch(name, args)
+                tab._run_progress.evidence.observe(name, args, receipt, frame=1.0, version="20.0.688",
+                                                   scene="offline", hou=None, receipt="a" * 32)
+                receipt["operation_receipt"] = {"request_ref": "a" * 32}
+                return receipt
+
+            tab._execute_tool_in_main_thread.side_effect = execute
+            api = object.__new__(AIClient)
+            api._stop_event = threading.Event()
+            api._tool_executor = tab._execute_tool_with_todo
+            batch = "create_nodes_batch"
+            pair = dict(parent_path="/obj/geo1", nodes=[dict(id=k, type="null") for k in ("a", "b")])
+
+            def turn(text, prefix, args, limit):
+                tab._agent_session_id = None
+                tab.input_edit.toPlainText.return_value = text
+                tab._on_send()
+                tab._agent_session_id = sid
+                tab._run_progress = RunProgress(False)
+                reply = "Synthetic answer" + (" status" * 110 if prefix == "second" and trigger == "natural" else "")
+                if actual and prefix == "original":
+                    reply += " Read back the created paths before doing further work." * 65
+                streams = [list(self._model_call(prefix + "find", "search_tool_contracts", query=batch, load=True, limit=1)),
+                           list(self._model_call(prefix + "write", batch, **args)),
+                           [dict(type="content", content=reply), dict(type="done", usage={})],
+                           [dict(type="content", content="Finished."), dict(type="done", usage={})]]
+                if prefix == "second" and isinstance(trigger, int):
+                    streams[trigger - 1][-1]["usage"] = dict(prompt_tokens=7000, completion_tokens=1)
+                packets = []
+
+                def send(**packet):
+                    cost = api._estimate_messages_tokens(packet["messages"], packet["tools"])
+                    self.assertLessEqual(cost, limit)
+                    self.assertFalse(any("_operation" in m or "_agent_internal" in m for m in packet["messages"]))
+                    packets.append(cost)
+                    return iter(streams[len(packets) - 1])
+                api.chat_stream = send
+
+                def run(_, payload, **kwargs):
+                    return execute_agent_request(api, payload, **kwargs)
+                request(text, existing=True, runner=run, options=dict(context_limit=limit))
+                result = tab._pending_terminal_events.queue[0][2]
+                self.assertTrue(result["ok"], result.get("error"))
+                tab._on_agent_done(result)
+                tab._pending_terminal_events.get_nowait()
+                record = load_restore_plan(root).sessions[0][2]
+                self.assertEqual(record.conversation_history, history)
+                return result, record
+
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch.object(hou_core, "layout_nodes"), patch("houdini_agent.utils.fx_versions.records", return_value={}), \
+                    patch.object(LLMSummarizer, "summarize_rounds", return_value=""):
+                first, record = turn("Create two Null nodes", "original", pair, 64000 if actual else 8192)
+                old = record.conversation_history
+                wired = dict(pair, connections=[{"from": "a", "to": "b", "input": 0}])
+                result, record = turn("Connect the previous pair of existing Null nodes", "second", wired, 8192)
+                self.assertEqual(history[:len(old)], old)
+                self.assertEqual(len(history), 16)
+                tab._auto_optimize = True
+                with patch.object(tab.token_optimizer, "should_compress", return_value=(True, "forced")):
+                    tab._manage_context()
+                tab._auto_optimize = False
+                self.assertEqual(history, record.conversation_history)
+                self.assertIn("/obj/geo1/null1", next(m["content"] for m in history
+                                                       if m.get("tool_call_id") == "originalwrite"))
+                self.assertEqual(tab._latest_user_message(), "Connect the previous pair of existing Null nodes")
+                self.assertEqual(result["tool_calls_history"][1]["result"]["error_code"], "tool_not_exposed")
+                self.assertEqual(bool(result.get("compacted")), isinstance(trigger, int) or trigger == "natural" and not actual)
+                if result.get("compacted"):
+                    summary = result["compacted_history"][0]["content"]
+                    self.assertIn("call=originalwrite verified request_ref=" + "a" * 32, summary)
+                    self.assertNotIn("secondwrite", summary)
+                    self.assertNotIn("已完成的操作", summary)
+                calls = ["originalfind", "originalwrite", "secondfind", "secondwrite"]
+                self.assertEqual([c["id"] for m in history for c in m.get("tool_calls", [])], calls)
+                self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], calls)
+                self.assertFalse(any(str(m.get("content")).startswith("[Compacted") for m in history))
+                tab._agent_session_id = None
+                tab._start_agent_run.reset_mock()
+                tab._retry_last_request()
+                retry = tab._latest_user_message()
+                tab._start_agent_run.assert_called_once_with(user_message=retry)
+                tab._agent_session_id = sid
+                request(retry, existing=True, options=dict(context_limit=64000))
+                self.assertFalse(tab._execute_tool_with_todo(batch, **wired)["success"])
+                self.assertEqual(parent.createNode.call_count, 2)
+                tab._request_tool_confirmation.assert_called_once()
+                b.setInput.assert_not_called()
+                cold, issue, load = self._idle_input("继续", True)
+                cold._agent_history.extend(record.conversation_history)
+                cold._cached_prompt_core_no_think = tab._cached_prompt_core_no_think
+                cold._retry_last_request()
+                cold._start_agent_run.assert_not_called()
+                cold._on_send()
+                cold._agent_session_id = sid
+                issue("继续", existing=True, options=dict(context_limit=8192))
+                self.assertFalse(load(batch)["success"])
+                self.assertFalse(cold._execute_tool_with_todo(batch, **wired)["success"])
+                cold._request_tool_confirmation.assert_not_called()
+                cold._execute_tool_in_main_thread.assert_not_called()
+                self.assertEqual(cold._agent_history[:len(history)], history)
+
+                # The next compaction starts with the restored source, including the rejection.
+                previous = record.conversation_history
+                later = [dict(role="user", content="read only"), dict(role="assistant", content="reply")] * 2
+                facts = cold._tool_exposure.prior_receipts
+                self.assertEqual(facts["secondwrite"]["status"], "not_started")
+                for generated in ("", "handover"):
+                    with patch.object(LLMSummarizer, "summarize_rounds", return_value=generated):
+                        view = api._smart_compress_in_loop(previous + later, [], 512, provider="offline",
+                                                           model="offline", prior_receipts=facts)
+                    summary = view[0]["content"]
+                    self.assertIn("#1 create_nodes_batch call=originalwrite verified", summary)
+                    self.assertIn("#2 create_nodes_batch call=secondwrite not_started", summary)
+                    self.assertNotIn("secondwrite verified", summary)
+                    self.assertEqual(record.conversation_history, history)
+                self.assertIn("unknown", api._removed_operations([old], {}))
+                self.assertNotIn("verified", api._removed_operations([old], {"originalwrite": None}))
+                cold._agent_session_id = None
+                cold._sessions[sid]["writes_paused"] = True
+                cold._retry_last_request()
+                self.assertTrue(cold._sessions[sid]["writes_paused"])
+
     def test_existing_pair_cannot_reuse_creation_scope(self):
         from itertools import product
         from houdini_agent.utils.ai_client import AIClient

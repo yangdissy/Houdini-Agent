@@ -39,13 +39,14 @@ from houdini_agent.utils.plan_manager import (
 )
 
 
-_HOST_CONTEXT = ('[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ')
+_HOST_CONTEXT = ('[Auto-read: ', '[Network structure]\n', '[Selected nodes]\n', '[Plan Confirmed] ',
+                 '[Execution Check]', '[Compacted Context Summary]')
 
 
 def _last_submission(history):
     """Host-supplied context and tool receipts are never user submissions."""
     for entry in reversed(history):
-        if entry.get('role') == 'user':
+        if entry.get('role') == 'user' and not entry.get('_agent_internal'):
             content = entry.get('content')
             if not (isinstance(content, str) and content.startswith(_HOST_CONTEXT)):
                 return entry
@@ -262,7 +263,7 @@ def _previous_task(history, anchor=None, current='', inherited=None):
                 return ''
             replied = replied or bool(reply)
             proposed.extend(_PROPOSAL.findall(reply[:2000]))
-        if message.get('role') != 'user':
+        if message.get('role') != 'user' or message.get('_agent_internal'):
             continue
         previous = strip_ephemeral_context(message_content_text(content)).strip()
         if previous.startswith(_HOST_CONTEXT):
@@ -958,6 +959,12 @@ class SendOrchestratorMixin:
                 denied_effects=discovery_limits, run_state=run,
             )
             self._tool_exposure.fx_message = fx_message
+            facts = {}
+            for entry in history:
+                key = entry.get("tool_call_id")
+                if entry.get("role") == "tool" and isinstance(key, str):
+                    facts[key] = None if key in facts else entry.get("_operation")
+            self._tool_exposure.prior_receipts = facts
             self._tool_exposure.proposal_context = dict(user_message=user_last_msg, mode=execution_mode,
                                                         explicit_writes=getattr(run, "explicit_writes", None))
             self._tool_exposure.fx_reference = brief.get("reference")

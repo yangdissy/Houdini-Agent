@@ -26,7 +26,7 @@ from houdini_agent.utils.token_optimizer import (
 
 
 _INTERNAL_FIELDS = frozenset({
-    '_reply_content', '_tool_summary', 'thinking',
+    '_reply_content', '_tool_summary', '_operation', 'thinking',
     'python_shells', 'system_shells',
 })
 
