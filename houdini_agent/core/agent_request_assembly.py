@@ -60,6 +60,8 @@ class ToolExposureState:
         self.registry = registry
         self._run_state = run_state
         self.batch_review = None
+        self.review_evidence = None
+        self.read_only_review = False
         self.proposal_context = None
         self._allow_history = allow_history
         self._denied_effects = frozenset(denied_effects)
@@ -190,17 +192,40 @@ class ToolExposureState:
 
     def restrict_batch_review(self, messages, history):
         """On overflow, retire only the completed write. Keep its calls, results and read dependencies."""
-        from .turn_constraints import covers_creation_request
+        from .turn_constraints import covers_creation_request, proposal_conflict
 
-        if (self.mode != "agent" or self._run_state is None or not self.batch_review
-                or not messages or messages[-1].get("role") != "user"
-                or messages[-1].get("content") is not self.batch_review[0]
-                or not history or any(c["tool_name"] != "search_tool_contracts" or not c["result"].get("success")
-                                      for c in history[:-1])
-                or not self.proposal_context
-                or not covers_creation_request(self.proposal_context.get("user_message", ""), history[-1])):
+        evidence = self.review_evidence
+        text = (self.proposal_context or {}).get("user_message", "")
+        if (self.mode != "agent" or self._run_state is None or not messages or not history
+                or evidence is None or not evidence.writes == evidence.executed == 1
+                or evidence.uncertain or evidence.checks or not evidence.last_read
+                or (evidence.last_write or {}).get("tool") != "create_nodes_batch"
+                or not covers_creation_request(text, history[-1])):
+            return False
+        corrected = False
+        for call in history[:-1]:
+            name, result = call["tool_name"], call["result"]
+            if name == "search_tool_contracts" and result.get("success") is True:
+                continue
+            # Reproduce the local preflight denial. A stop, cancellation, uncertain
+            # result or a receipt with additional effects is not a correction.
+            if name != "create_nodes_batch" or not isinstance(call.get("arguments"), dict):
+                return False
+            reason = proposal_conflict(name, dict(call["arguments"]), {"user_message": text})
+            if not reason or result != dict(success=False, error_code="policy_denied",
+                                            execution_stage="not_started", error=reason):
+                return False
+            corrected = True
+        last = messages[-1]
+        review = (last.get("role") == "user" and self.batch_review is not None
+                  and last.get("content") is self.batch_review)
+        # A correction can exhaust the window one packet before the host review.
+        if not review and not (corrected and last.get("role") == "tool" and last.get("tool_call_id")
+                               and last["tool_call_id"] == history[-1].get("tool_call_id")):
             return False
         with self._lock:
+            if "create_nodes_batch" not in self._names:
+                return False
             readonly = set(self._names) - {"create_nodes_batch"}
             if not all(self.registry.is_tool_allowed_in_mode(n, "ask") and not self.registry.get_meta(n).mutating
                        for n in readonly):
@@ -209,7 +234,9 @@ class ToolExposureState:
             self.pause_writes()
             if set(self._names) != readonly:
                 return False
-            messages[-1]["content"] = self.batch_review[1].review_prompt(read_only=True)
+            self.read_only_review = True
+            if review:
+                messages[-1] = dict(last, content=evidence.review_prompt(read_only=True))
             self.batch_review = None
             return True
 
@@ -281,10 +308,15 @@ class ToolExposureState:
             if line not in self._issued_discoveries:
                 continue
             data = json.loads(line)
+            changed = False
             for match in data["matches"]:
                 if match["description"] and descriptions.get(match["name"]) == match["description"]:
                     del match["description"]
-            packet[i] = dict(message, content=json.dumps(data, ensure_ascii=False) + newline + tail)
+                    changed = True
+            if changed:
+                separators = (",", ":") if include_previews else None
+                compact = json.dumps(data, ensure_ascii=False, separators=separators)
+                packet[i] = dict(message, content=compact + newline + tail)
         return packet
 
     def reject(self, name: str, provider_tool_call_id: str = "") -> dict:

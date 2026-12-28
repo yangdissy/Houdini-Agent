@@ -741,14 +741,12 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
                     self.assertNotIn("writes_paused", tab._sessions[tab._session_id])
                     self.assertEqual(tab._execute_tool_in_main_thread.call_count, 1)
 
-    def _check_new_task_after_restore(self, progress, history, confirm):
+    def _restore_interrupted_task(self, progress, history, confirm):
         import tempfile
         from pathlib import Path
         from houdini_agent.core.cache_mixin import _restore_interruption
-        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
         from houdini_agent.core.session_state import SessionState
         from houdini_agent.core.workspace_persistence import save_workspace, load_restore_plan
-        from houdini_agent.utils.ai_client import AIClient
 
         text = "Create a box"
         tab, request, load = self._idle_input(text, confirm)
@@ -760,6 +758,14 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         tab._agent_history.extend(record.conversation_history)
         _restore_interruption(tab._sessions[sid], record.interruption)
         self.assertTrue(tab._sessions[sid]["writes_paused"])
+        return tab, request, load
+
+    def _check_new_task_after_restore(self, progress, history, confirm):
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.utils.ai_client import AIClient
+
+        tab, request, load = self._restore_interrupted_task(progress, history, confirm)
+        text, sid = tab.input_edit.toPlainText(), tab._session_id
         tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
         tab.client._summarize_tool_content = AIClient._summarize_tool_content
         tab._on_send()
@@ -1523,6 +1529,139 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         call["arguments"]["nodes"] = [null, null]
         self.assertTrue(covers_creation_request(pair, call))
         self.assertFalse(covers_creation_request("Connect the previous pair of Null nodes", call))
+
+    def test_corrected_batch_review(self):
+        import threading
+        from itertools import product
+        from unittest.mock import Mock
+        from houdini_agent.core.agent_execution import execute_agent_request
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.mcp import client, hou_core
+        from houdini_agent.utils.token_optimizer import LLMSummarizer, _get_encoding
+
+        actual = _get_encoding("offline") is not None
+        prompt = build_budgeted_system_prompt(False, True).prompt
+        for limit, confirm, wired in product((8192, 64000), (False, True), (True, False)):
+            tab, request, _ = self._idle_input("", confirm)
+            sid = tab._session_id
+            tab._cached_prompt_no_think = prompt + "\nOffline scene. " + "Segment " * 45 + "end."
+            tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
+            tab._add_tool_result = tab._on_content_with_limit = Mock()
+            host, parent, a, b = self._wire_scene(tab, "/obj/geo1", "null1", "null2")
+            parent.children.side_effect = lambda: [a, b][:parent.createNode.call_count]
+            dispatch = tab._execute_tool_in_main_thread.side_effect
+
+            def execute(name, args):
+                receipt = dispatch(name, args)
+                tab._run_progress.evidence.observe(name, args, receipt, frame=1, version="stub",
+                                                   scene="offline", hou=None, receipt="a" * 32)
+                receipt["operation_receipt"] = {"request_ref": "a" * 32}
+                return receipt
+
+            tab._execute_tool_in_main_thread.side_effect = execute
+            api = object.__new__(AIClient)
+            api._stop_event = threading.Event()
+            api._tool_executor = tab._execute_tool_with_todo
+            batch = "create_nodes_batch"
+            text = "Create two Null nodes" + (" and connect them" if wired else "")
+            tab.input_edit.toPlainText.return_value = text
+            tab._on_send()
+            tab._agent_session_id = sid
+            tab._run_progress = RunProgress(False)
+            nodes = [dict(type="null", id=k) for k in ("left", "right")]
+            first = dict(parent_path="/obj/geo1", nodes=nodes if wired else [dict(type="null", id=k) for k in "ab"],
+                         connections=[{"from": "a", "to": "b", "input": 0}])
+            fixed = dict(parent_path="/obj/geo1", nodes=nodes)
+            if wired:
+                fixed["connections"] = [{"from": "left", "to": "right", "input": 0}]
+            # Mirror the synthetic transport's mixed JSON spacing at the window edge.
+            correction = list(self._model_call("fixed", batch, **fixed))
+            fn = correction[0]["tool_call"]["function"]
+            fn["arguments"] = fn["arguments"].replace(": ", ":", 4 if wired else 9).replace(", ", ",", 0 if wired else 4)
+            finish = [dict(type="content", content="Synthetic verification requested. Checking now too."), dict(type="done", usage={})]
+            streams = [list(self._model_call("find", "search_tool_contracts", query=batch, load=True, limit=1)),
+                       [dict(type="content", content="Synthetic draft." + " x" * (95 if wired else 86)),
+                        *self._model_call("first", batch, **first)], correction, finish, finish]
+            packets, results = [], []
+
+            def send(**packet):
+                tools = packet["tools"]
+                self.assertLessEqual(api._estimate_messages_tokens(packet["messages"], tools), limit)
+                self.assertEqual(tools, tab._tool_exposure.snapshot())
+                packets.append(packet)
+                return iter(streams[len(packets) - 1])
+            api.chat_stream = send
+
+            def run(_, payload, **kwargs):
+                results.append(execute_agent_request(api, payload, **kwargs))
+                return results[-1]
+
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch.object(hou_core, "layout_nodes"), patch("houdini_agent.utils.fx_versions.records", return_value={}), \
+                    patch.object(LLMSummarizer, "summarize_rounds", return_value=""):
+                request(text, existing=True, runner=run, options=dict(context_limit=limit))
+            result, = results
+            calls = result["tool_calls_history"]
+            raw = result["new_messages"]
+            ids = ["find", "first", "fixed"]
+            self.assertEqual([m["tool_call_id"] for m in raw if m["role"] == "tool"], ids)
+            self.assertEqual([c["id"] for m in raw for c in m.get("tool_calls", [])], ids)
+            if actual and limit == 8192:
+                self.assertEqual([c["result"]["error_code"] for c in calls],
+                                 ["tool_schema_budget", "tool_not_exposed", "tool_not_exposed"])
+                tab._execute_tool_in_main_thread.assert_not_called()
+                tab._request_tool_confirmation.assert_not_called()
+                continue
+            denial = calls[1]["result"]
+            self.assertEqual((denial["error_code"], denial["execution_stage"]), ("policy_denied", "not_started"))
+            discovery = next(m["content"] for m in raw if m.get("tool_call_id") == "find")
+            self.assertIn('"description"', discovery)
+            if limit == 8192 and not confirm:
+                sent = next(m["content"] for m in packets[2]["messages"] if m.get("tool_call_id") == "find")
+                self.assertNotIn('"description"', sent)
+                self.assertIn('"loaded_tools"', sent)
+            tab._execute_tool_in_main_thread.assert_called_once_with(batch, fixed)
+            self.assertEqual((parent.createNode.call_count, b.setInput.call_count), (2, int(wired)))
+            self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+            exposure = tab._tool_exposure
+            self.assertEqual(exposure.read_only_review, limit == 8192 and not wired)
+            if limit == 8192 and wired:
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["write_status"], "executed")
+                self.assertFalse(result["verification_complete"])
+                self.assertFalse(result["replay_safe"])
+                tab._finish_run_output = Mock(return_value=True)
+                tab._agent_response = tab._current_response = None
+                tab._set_running = lambda _: setattr(tab, "_agent_session_id", None)
+                tab._on_agent_finished()
+                history = tab._conversation_history
+                self.assertEqual([m["content"] for m in history if m["role"] == "tool"],
+                                 [m["content"] for m in raw if m["role"] == "tool"])
+                restored, _, _ = self._restore_interrupted_task(tab._sessions[sid]["recovery"], history, confirm)
+                self.assertEqual(restored._agent_history, history)
+                restored._retry_last_request()
+                restored._start_agent_run.assert_called_once()
+                self.assertFalse(restored._start_agent_run.call_args.args[0]["use_agent"])
+                restored._execute_tool_in_main_thread.assert_not_called()
+                continue
+            self.assertTrue(result["ok"], result.get("error"))
+            if limit == 8192:
+                self.assertIn("Read-only review", packets[-1]["messages"][-1]["content"])
+                self.assertNotIn(batch, exposure.exposed_names())
+                self.assertFalse(exposure.load(batch, limit=1)["success"])
+                self.assertFalse(tab._execute_tool_with_todo(batch, **fixed)["success"])
+                self.assertEqual(parent.createNode.call_count, 2)
+            elif not wired:
+                # Recreate the overflow gate after normal optional eviction.
+                exposure.drop_optional()
+                for override in ({"error_code": "confirmation_cancelled"}, {"execution_stage": "unknown"},
+                                 {"error": "Stopped"}, {"partial": True}, {"operation_receipt": {"id": "x"}}):
+                    altered = [calls[0], dict(calls[1], result=dict(denial, **override)), calls[2]]
+                    self.assertFalse(exposure.restrict_batch_review(packets[-1]["messages"], altered))
+                    self.assertIn(batch, exposure.exposed_names())
+                self.assertTrue(exposure.restrict_batch_review(list(packets[-1]["messages"]), calls))
 
     def test_batch_review_only_after_verified_whole_request_and_budget_failure(self):
         import json

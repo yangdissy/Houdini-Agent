@@ -334,8 +334,15 @@ class AgentRequestAssemblyTest(unittest.TestCase):
 
         self.assertEqual(fit(full), (tools, originals))
         self.assertEqual(fit(required), (tools, compact))
+        tight = exposure.compact_discoveries(messages, tools, trusted, include_previews=True)
+        minimum = count(tight, tools)
+        self.assertLess(minimum, required)
+        self.assertEqual(fit(minimum), (tools, tight))
+        self.assertEqual(json.loads(tight[-1]["content"].splitlines()[0]),
+                         json.loads(compact[-1]["content"].splitlines()[0]))
+        self.assertTrue(tight[-1]["content"].endswith("\n\nCheck the result."))
         with self.assertRaises(RuntimeError):
-            fit(required - 1)
+            fit(minimum - 1)
         self.assertEqual(fit(full), (tools, originals))
         self.assertEqual(messages, originals)
         other = ToolExposureState(registry, schemas, mode="ask")
@@ -378,7 +385,8 @@ class AgentRequestAssemblyTest(unittest.TestCase):
         self.assertEqual(exposure.compact_discoveries(messages, tools, trusted), messages)
         expected = copy.deepcopy(receipt)
         del expected["matches"][0]["description"]
-        self.assertEqual(compact, [dict(msg, content=json.dumps(expected, ensure_ascii=False) + "\nCheck the result.")])
+        encoded = json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(compact, [dict(msg, content=encoded + "\nCheck the result.")])
         for limit, view in ((full, messages), (cost, compact), (full, messages)):
             self.assertEqual(client._fit_followup(messages, tools, limit, exposure, [receipt], discoveries=trusted),
                              (tools, view))

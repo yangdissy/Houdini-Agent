@@ -23,6 +23,9 @@ class ExecutionEvents:
 def _single_agent_resume_callback(evidence=None, exposure=None):
     previous = -1
     reviews = 0
+    scoped = isinstance(exposure, ToolExposureState)
+    if scoped:
+        exposure.review_evidence = evidence
 
     def _check_incomplete():
         nonlocal previous, reviews
@@ -32,12 +35,12 @@ def _single_agent_resume_callback(evidence=None, exposure=None):
         previous = revision
         reviews += 1
         if evidence is not None:
+            if scoped and exposure.read_only_review:
+                return evidence.review_prompt(read_only=True)
             prompt = evidence.review_prompt()
-            if (isinstance(exposure, ToolExposureState) and evidence.writes == evidence.executed == 1
-                    and not evidence.uncertain and not evidence.checks
-                    and (evidence.last_write or {}).get("tool") == "create_nodes_batch"):
+            if scoped:
                 # Identity, never a model-supplied string, marks this host review turn.
-                exposure.batch_review = (prompt, evidence)
+                exposure.batch_review = prompt
             return prompt
         return (
             "[Execution Check] Re-check the user's original request against the tool results. "
