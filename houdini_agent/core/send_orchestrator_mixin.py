@@ -28,7 +28,6 @@ from houdini_agent.utils.token_optimizer import DynamicContextSection, message_c
 from houdini_agent.core.agent_request_assembly import (
     build_context,
     finalize_context_request,
-    finalize_tools,
     ToolExposureState,
     has_prior_completed_turn,
     prepare_history_for_request,
@@ -979,14 +978,20 @@ class SendOrchestratorMixin:
                     summarize_tool_content=self.client._summarize_tool_content,
                 )
 
+            # A preselection may fit the schema cap but not the whole request.
+            # Release optional definitions before pruning history or guidance.
+            edit_group = self._tool_exposure.sole_edit_group()
             should_compress = False
-            if self._auto_optimize:
+            if self._auto_optimize or edit_group:
                 budget_messages, _ = render_context(context_assembly, supports_vision, is_reasoning_model)
-                current_tokens = self.token_optimizer.calculate_message_tokens(
-                    budget_messages,
-                    tools=finalize_tools(tools, [], supports_vision),
-                )
-                should_compress, _ = self.token_optimizer.should_compress(current_tokens, context_limit)
+                count = self.token_optimizer.calculate_message_tokens
+                current_tokens = count(budget_messages, tools=tools)
+                if edit_group and current_tokens > context_limit:
+                    tools = self._tool_exposure.drop_optional(keep=edit_group)
+                    if self._auto_optimize:
+                        current_tokens = count(budget_messages, tools=tools)
+                if self._auto_optimize:
+                    should_compress, _ = self.token_optimizer.should_compress(current_tokens, context_limit)
             if should_compress:
                 pruning_policy = self.token_optimizer.budget.automatic_pruning_policy(
                     self._optimization_strategy

@@ -980,11 +980,158 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
             self.assertEqual(self._node_request("A Grid and a Merge", confirm, paused=True,
                 budget=64000, tool="create_nodes_batch"), (False, False, 0))
 
-    def test_existing_pair_cannot_reuse_creation_scope(self):
-        from itertools import product
+    @staticmethod
+    def _wire_scene(tab, root, src, dst):
         from queue import Queue
         from unittest.mock import MagicMock, Mock
         from houdini_agent.core.houdini_main_thread_executor import HoudiniMainThreadExecutor
+        from houdini_agent.utils.mcp import client
+
+        host, parent, a, b = (MagicMock() for _ in range(4))
+        host.isUIAvailable.return_value = False
+        host.node.side_effect = {root: parent, root + "/" + src: a, root + "/" + dst: b}.get
+        category = parent.childTypeCategory.return_value
+        category.name.return_value = "Sop"
+        category.nodeTypes.return_value = {"null": None}
+        parent.createNode.side_effect = [a, b]
+        for node, key in ((a, src), (b, dst)):
+            node.path.return_value = root + "/" + key
+            node.name.return_value = key
+            node.sessionId.return_value = 1 if node is a else 2
+            node.type.return_value.maxNumInputs.return_value = 1
+            node.type.return_value.name.return_value = "null"
+            node.type.return_value.category.return_value = category
+            node.inputLabel.return_value = "Input"
+        b.input.side_effect = lambda index: a if b.setInput.called else None
+        mcp = client.HoudiniMCP()
+        executor = HoudiniMainThreadExecutor(Mock(), Mock(), Queue())
+        tab._execute_tool_in_main_thread.side_effect = lambda name, args: executor.run_in_main_thread(
+            name, args, mcp.execute_tool, Mock(), Mock(), Mock(), Mock(), {name}, str)
+        return host, parent, a, b
+
+    def test_full_prompt_wiring_fits_before_and_after_batch_creation(self):
+        import threading
+        from itertools import product
+        from unittest.mock import Mock
+        from houdini_agent.core.agent_execution import execute_agent_request
+        from houdini_agent.core.prompt_manager import build_budgeted_system_prompt
+        from houdini_agent.core.run_recovery import RunProgress
+        from houdini_agent.utils.ai_client import AIClient
+        from houdini_agent.utils.mcp import client, hou_core
+
+        prompt = build_budgeted_system_prompt(False, True).prompt
+        presets = {"preset": ("/obj/lab", "up", "down"), "refs": ("/obj/lab", "source", "dest")}
+        for case, confirm, limits in product((*presets, "en", "zh"), (False, True),
+                                             ((8192, 8192), (64000, 64000), (64000, 8192))):
+            initial, budget = limits
+            if case in presets and initial != budget:
+                continue
+            tab, request, load = self._idle_input("撤销刚才的待办，不要继续操作。", confirm)
+            if case == "refs":
+                tab._on_send()
+            tab._cached_prompt_no_think = prompt
+            tab._cached_prompt_core_no_think = build_budgeted_system_prompt(False, False).prompt
+            tab._add_tool_result = tab._on_content_with_limit = Mock()
+            root, src, dst = presets.get(case, ("/obj/geo1", "null1", "null2"))
+            host, parent, a, b = self._wire_scene(tab, root, src, dst)
+            port = int(case == "refs")
+            b.type.return_value.maxNumInputs.return_value = port + 1
+            parent.children.side_effect = lambda: [a, b][:parent.createNode.call_count]
+            dispatch = tab._execute_tool_in_main_thread.side_effect
+
+            def execute(name, args):
+                receipt = dispatch(name, args)
+                tab._run_progress.evidence.observe(name, args, receipt, frame=1.0, version="20.0.688",
+                                                   scene="offline", hou=None, receipt="offline-operation")
+                return receipt
+
+            tab._execute_tool_in_main_thread.side_effect = execute
+            api = object.__new__(AIClient)
+            api._stop_event = threading.Event()
+            api._tool_executor = tab._execute_tool_with_todo
+            api._smart_compress_in_loop = lambda messages, *args, **kw: messages
+
+            def turn(text, tool, args, limit=budget):
+                tab._agent_session_id = None
+                tab.input_edit.toPlainText.return_value = text
+                tab._on_send()
+                tab._agent_session_id = tab._session_id
+                tab._run_progress = RunProgress(False)
+                done = [dict(type="content", content="Verified."), dict(type="done", usage={})]
+                ids = [f"{action}_{tool}_{limit}" for action in ("find", "apply")]
+                streams = iter([
+                    self._model_call(ids[0], "search_tool_contracts", query=tool, load=True, limit=1),
+                    self._model_call(ids[1], tool, **args), iter(done), iter(done)])
+                results = []
+
+                def send(**packet):
+                    cost = api._estimate_messages_tokens(packet["messages"], packet["tools"])
+                    self.assertLessEqual(cost, limit)
+                    exposed = {t["function"]["name"] for t in packet["tools"]}
+                    self.assertEqual(exposed, tab._tool_exposure.exposed_names())
+                    if tool in exposed:
+                        required = tab._tool_exposure.registry._expand_tool_dependencies({tool})
+                        self.assertTrue(required.issubset(exposed))
+                    if tool == "connect_nodes":
+                        self.assertNotIn("create_nodes_batch", exposed)
+                        if tool not in exposed:
+                            state = tab._tool_exposure
+                            initial_names = state.registry._expand_tool_dependencies(set(tab._last_selected_tool_names))
+                            self.assertGreater(state._counter([], tools=state._schemas(sorted(initial_names))),
+                                               state.max_schema_tokens)
+                        if case not in presets:
+                            prior = [m for m in packet["messages"] if m["role"] == "tool"]
+                            self.assertEqual([m["tool_call_id"] for m in prior[:2]], created_ids)
+                    return next(streams)
+
+                api.chat_stream = send
+
+                def run(_, payload, **kwargs):
+                    results.append(execute_agent_request(api, payload, **kwargs))
+                    return results[-1]
+
+                request(text, existing=True, runner=run, options=dict(context_limit=limit))
+                result, = results
+                messages = result["new_messages"]
+                self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], ids)
+                tab._agent_history.extend(messages)
+                return result
+
+            with patch.dict("sys.modules", hou=host), patch.object(client, "hou", host), \
+                    patch.object(hou_core, "layout_nodes"), patch("houdini_agent.utils.fx_versions.records", return_value={}):
+                if case not in presets:
+                    pair = dict(parent_path=root, nodes=[dict(id=k, type="null") for k in ("a", "b")])
+                    creation = turn("Create two Null nodes", "create_nodes_batch", pair, initial)
+                    first = creation["tool_calls_history"][0]["result"]
+                    if first.get("error_code") == "tool_schema_budget":
+                        self.assertEqual(initial, 8192)
+                        self.assertGreater(first["required_schema_tokens"], initial // 3)
+                        parent.createNode.assert_not_called()
+                        tab._request_tool_confirmation.assert_not_called()
+                        continue
+                    self.assertTrue(creation["ok"], creation.get("error"))
+                    self.assertEqual(parent.createNode.call_count, 2)
+                    created_ids = [m["tool_call_id"] for m in creation["new_messages"] if m["role"] == "tool"]
+                parent.children.side_effect = None
+                parent.children.return_value = [a, b]
+                tab._request_tool_confirmation.reset_mock()
+                x, y = a.path(), b.path()
+                text = f"Connect {x} output 0 to {y} input 0" if case == "en" else f"连接 {x} 的输出 0 到 {y} 的输入 0"
+                wire = dict(from_path=x, to_path=y, output_index=0, input_index=port)
+                if case == "refs":
+                    text = "连接 /obj/lab/source 到 /obj/lab/dest 的第二个输入"
+                result = turn(text, "connect_nodes", wire)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["tool_calls_history"][1]["result"]["verification"]["status"], "verified")
+                self.assertFalse(load("create_nodes_batch")["success"])
+                self.assertFalse(api._tool_executor("connect_nodes", **dict(wire, input_index=1 - port))["success"])
+                self.assertEqual(api._tool_executor("connect_nodes", **wire)["error_code"], "write_replay_blocked")
+                b.setInput.assert_called_once_with(port, a, 0)
+                self.assertEqual(parent.createNode.call_count, 0 if case in presets else 2)
+                self.assertEqual(tab._request_tool_confirmation.call_count, int(confirm))
+
+    def test_existing_pair_cannot_reuse_creation_scope(self):
+        from itertools import product
         from houdini_agent.utils.ai_client import AIClient
         from houdini_agent.utils.mcp import client, hou_core
 
@@ -999,25 +1146,7 @@ class HarnessExecutionBoundaryTest(unittest.TestCase):
         for (previous, directed), confirm, budget in product(commands, (False, True), (64000, 8192)):
             tab, request, load = self._idle_input("撤销刚才的待办，不要继续操作。", confirm)
             tab._on_send()
-            host, parent, a, b = (MagicMock() for _ in range(4))
-            host.isUIAvailable.return_value = False
-            host.node.side_effect = {"/obj/lab": parent, "/obj/lab/a": a, "/obj/lab/b": b}.get
-            category = parent.childTypeCategory.return_value
-            category.name.return_value = "Sop"
-            category.nodeTypes.return_value = {"null": None}
-            parent.createNode.side_effect = [a, b]
-            for node, key in ((a, "a"), (b, "b")):
-                node.path.return_value = "/obj/lab/" + key
-                node.name.return_value = key
-                node.type.return_value.maxNumInputs.return_value = 1
-                node.type.return_value.name.return_value = "null"
-                node.type.return_value.category.return_value = category
-                node.inputLabel.return_value = "Input"
-            b.input.side_effect = lambda index: a if b.setInput.called else None
-            mcp = client.HoudiniMCP()
-            executor = HoudiniMainThreadExecutor(Mock(), Mock(), Queue())
-            tab._execute_tool_in_main_thread.side_effect = lambda name, args: executor.run_in_main_thread(
-                name, args, mcp.execute_tool, Mock(), Mock(), Mock(), Mock(), {name}, str)
+            host, parent, a, b = self._wire_scene(tab, "/obj/lab", "a", "b")
             api = object.__new__(AIClient)
             run = api._tool_executor = tab._execute_tool_with_todo
             stream = api._get_streaming_tool_executor()

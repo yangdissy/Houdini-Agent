@@ -160,10 +160,22 @@ class ToolExposureState:
         with self._lock:
             return self._schemas(self._names)
 
-    def drop_optional(self) -> List[dict]:
-        """Make room for receipts without losing a load or restoring a revoked tool."""
+    def sole_edit_group(self) -> frozenset:
+        """Only narrow an unambiguous edit with discovery and all its helpers available."""
+        names = self.exposed_names()
+        if "search_tool_contracts" in names and len(names) > 1:
+            edits = {name for name in names if self.registry.get_meta(name).mutating}
+            if len(edits) == 1:
+                group = self.registry._expand_tool_dependencies(edits)
+                if group.issubset(names) and names - group - self._pinned:
+                    return frozenset(group)
+        return frozenset()
+
+    def drop_optional(self, *, keep=frozenset()) -> List[dict]:
+        """Release preselection without losing a load or restoring a revoked tool."""
         with self._lock:
-            self._names = [name for name in self._names if name in self._pinned and self._allowed(name)]
+            keep = self._pinned | keep
+            self._names = [name for name in self._names if name in keep and self._allowed(name)]
             return self._schemas(self._names)
 
     def exposed_names(self) -> frozenset:
