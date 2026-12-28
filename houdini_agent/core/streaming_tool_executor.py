@@ -47,28 +47,7 @@ class StreamingToolExecutor:
 
     _LEGACY_ASYNC_TOOL_NAMES = frozenset({"web_search", "fetch_webpage", "execute_shell"})
 
-    _LEGACY_BATCH_READONLY = frozenset({
-        "get_network_structure",
-        "get_node_parameters",
-        "get_parameter_schema",
-        "inspect_node",
-        "get_node_connections",
-        "suggest_connection",
-        "preview_node_operation",
-        "validate_node_network",
-        "list_children",
-        "find_nodes",
-        "get_geometry_summary",
-        "get_scene_snapshot",
-        "read_selection",
-        "search_node_types",
-        "semantic_search_nodes",
-        "check_errors",
-        "search_local_doc",
-        "get_houdini_node_doc",
-        "list_skills",
-        "preview_layout_nodes",
-    })
+    _LEGACY_BATCH_READONLY = _LEGACY_DEDUP_TOOLS
 
     _LEGACY_NETWORK_MUTATING_TOOLS = frozenset({
         "set_node_parameter", "batch_set_parameters", "execute_python",
